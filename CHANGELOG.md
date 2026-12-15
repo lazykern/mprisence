@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.10.0] - 2026-12-15
+
+### Added
+
+- Add `cover.while_artwork_loads` to choose what Discord shows while a new
+  song's cover is still loading
+  ([#118](https://github.com/lazykern/mprisence/pull/118)) by @Bot-37.
+  `icon` (default) shows the song right away with the player icon, `previous`
+  keeps the previous song until the cover is ready, and `hidden` clears the
+  activity until then. `cover.artwork_timeout_ms` (default 3000, minimum 500)
+  sets how long `previous` and `hidden` wait before falling back to the icon.
+
+### Fixed
+
+- Show the presence again after Discord restarts.
+- Update the title in polling mode for players that keep the same track ID
+  across songs, and ignore the blank title some players send during a skip.
+
 ## [1.9.2] - 2026-11-04
 
 ### Fixed
