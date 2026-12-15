@@ -53,6 +53,11 @@ pub enum DiscordError {
     #[error("Failed to set activity: {0}")]
     ActivityError(String),
 
+    /// A blocking task panicked. Separate from `ActivityError` so a panic in
+    /// metadata parsing or a cache lookup does not trigger a reconnect.
+    #[error("Background task failed: {0}")]
+    TaskJoin(String),
+
     #[error("Failed to reconnect: {0}")]
     ReconnectionError(String),
 

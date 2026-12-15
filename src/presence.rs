@@ -1,6 +1,6 @@
 use std::{
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc,
     },
     thread::JoinHandle,
@@ -16,18 +16,18 @@ use mime_guess::mime;
 use mpris::{Metadata as MprisMetadata, PlaybackStatus};
 use parking_lot::Mutex;
 use smol_str::SmolStr;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, oneshot, Notify};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     config::{
         schema::{
-            ActivityType, ActivityTypesConfig, PlayerConfig, StatusDisplayType,
+            ActivityType, ActivityTypesConfig, PlayerConfig, StatusDisplayType, WhileArtworkLoads,
             DEFAULT_PLAYER_APP_ID,
         },
         ConfigManager,
     },
-    cover::CoverManager,
+    cover::{sources::ArtSource, CoverManager},
     error::DiscordError,
     metadata::{self, MediaMetadata},
     player::{
@@ -42,7 +42,7 @@ use crate::{
 
 use health::TrackFingerprint;
 
-/// Bundled inputs to `Presence::build_and_push_activity`. Borrows everywhere
+/// Bundled inputs to `Presence::build_activity`. Borrows everywhere
 /// except the small `Copy` enums to avoid clones on the hot path.
 struct ActivityFraming<'a> {
     texts: &'a crate::template::ActivityTexts,
@@ -72,8 +72,61 @@ impl UpdateSnapshot {
 fn track_identity_changed(previous: &TrackFingerprint, current: &TrackFingerprint) -> bool {
     previous.track_id != current.track_id
         || previous.url != current.url
-        || previous.title != current.title
-        || previous.artists != current.artists
+        || title_changed(previous.title.as_deref(), current.title.as_deref())
+        || artists_changed(&previous.artists, &current.artists)
+}
+
+/// A player that blanks its title mid-skip still plays the same track, so an
+/// empty or missing title never counts as a change.
+fn title_changed(previous: Option<&str>, current: Option<&str>) -> bool {
+    match current.map(str::trim).filter(|title| !title.is_empty()) {
+        Some(current) => previous.map(str::trim) != Some(current),
+        None => false,
+    }
+}
+
+/// Same rule for artists: a missing or empty list keeps the previous artists.
+fn artists_changed(previous: &[String], current: &[String]) -> bool {
+    let present = |artists: &[String]| -> Vec<String> {
+        artists
+            .iter()
+            .map(|artist| artist.trim())
+            .filter(|artist| !artist.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let current = present(current);
+    if current.is_empty() {
+        return false;
+    }
+    present(previous) != current
+}
+
+/// Keep the last known title and artists when the player blanks them, so the
+/// next real value is not mistaken for a new track.
+fn inherit_blank_identity(
+    previous: Option<&TrackFingerprint>,
+    mut current: TrackFingerprint,
+) -> TrackFingerprint {
+    let Some(previous) = previous else {
+        return current;
+    };
+    if current
+        .title
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(|title| title.is_empty())
+    {
+        current.title = previous.title.clone();
+    }
+    if current
+        .artists
+        .iter()
+        .all(|artist| artist.trim().is_empty())
+    {
+        current.artists = previous.artists.clone();
+    }
+    current
 }
 
 fn resolve_status_display_type(player_config: &PlayerConfig) -> StatusDisplayType {
@@ -150,6 +203,205 @@ fn summarize_metadata_for_log(metadata: &MprisMetadata) -> String {
     format!("Metadata({} entries) {{{}}}", total, entries.join(", "))
 }
 
+/// Only the presence owner can consume a result or write to Discord. Dropping
+/// the receiver invalidates even a result queued immediately before a skip.
+struct PendingArtwork {
+    /// Track generation the lookup belongs to. A newer track makes the job
+    /// stale without cancelling a lookup that still belongs to the current one.
+    generation: u64,
+    decision: health::ArtDecision,
+    /// When the fallback should publish whether or not the lookup finished.
+    /// The lookup keeps running past it and still publishes for this track.
+    deadline: Option<tokio::time::Instant>,
+    /// Whether the deadline fallback already published for this job.
+    fallback_published: bool,
+    receiver: oneshot::Receiver<Option<String>>,
+    _cancel: tokio_util::sync::DropGuard,
+}
+
+impl PendingArtwork {
+    fn start<F>(
+        generation: u64,
+        decision: health::ArtDecision,
+        notify: Arc<Notify>,
+        timeout: Option<Duration>,
+        fetch: impl FnOnce(CancellationToken) -> F,
+    ) -> Self
+    where
+        F: std::future::Future<Output = Option<String>> + Send + 'static,
+    {
+        let (sender, receiver) = oneshot::channel();
+        let cancel = CancellationToken::new();
+        let task_token = cancel.clone();
+        let lookup = fetch(task_token.clone());
+        let deadline = timeout.map(|limit| tokio::time::Instant::now() + limit);
+        tokio::spawn(async move {
+            tokio::pin!(lookup);
+            let sleep = async {
+                match deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::pin!(sleep);
+            let mut deadline_reported = false;
+            loop {
+                tokio::select! {
+                    // The job was dropped; discard the result with it.
+                    _ = task_token.cancelled() => break,
+                    // The result is delivered even after the deadline passed:
+                    // the owner decides whether it is still worth publishing.
+                    result = &mut lookup => {
+                        if sender.send(result).is_ok() {
+                            notify.notify_one();
+                        }
+                        break;
+                    }
+                    // The deadline only wakes the owner; the lookup keeps
+                    // running so its cover can still publish for this track.
+                    _ = &mut sleep, if !deadline_reported => {
+                        deadline_reported = true;
+                        notify.notify_one();
+                    }
+                }
+            }
+        });
+        Self {
+            generation,
+            decision,
+            deadline,
+            fallback_published: false,
+            receiver,
+            _cancel: cancel.drop_guard(),
+        }
+    }
+}
+
+/// In-flight artwork lookup state for one player.
+struct ArtworkTracker {
+    job: Option<PendingArtwork>,
+    /// Track generation whose lookup failed or hit its deadline. Seek and
+    /// resume pushes for that generation publish at once instead of waiting
+    /// out another full timeout.
+    settled: Option<u64>,
+}
+
+impl ArtworkTracker {
+    fn new() -> Self {
+        Self {
+            job: None,
+            settled: None,
+        }
+    }
+
+    fn job_for_generation(&self, generation: u64) -> bool {
+        self.job
+            .as_ref()
+            .is_some_and(|job| job.generation == generation)
+    }
+
+    fn is_settled(&self, generation: u64) -> bool {
+        self.settled == Some(generation)
+    }
+
+    fn remember_settled(&mut self, generation: u64) {
+        self.settled = Some(generation);
+    }
+
+    /// Drop the job and its in-flight lookup. Used when the track changes or
+    /// a config reload makes the queued work obsolete.
+    fn clear(&mut self) {
+        self.job = None;
+        self.settled = None;
+    }
+}
+
+/// What the no-cover branch of a push should do, given the publication mode
+/// and the lookup state for the current track generation.
+#[derive(Debug, PartialEq, Eq)]
+enum NoCoverPush {
+    /// Publish now without cover art; the player icon shows.
+    Push,
+    /// Hold the push until the lookup resolves or the deadline passes.
+    Wait,
+    /// Clear the activity and hold the push until then.
+    ClearAndWait,
+}
+
+/// Match an artwork result against the current generation, storing its url
+/// when it carries one. The store happens before the paused/stopped early
+/// return so a cover that resolves while the player is paused still counts
+/// for the resume push instead of starting a second lookup.
+fn match_resolution(
+    stored: &mut Option<(u64, String)>,
+    resolution: &Option<(u64, Option<String>)>,
+    generation: u64,
+) -> ResolutionMatch {
+    match resolution {
+        Some((job_generation, url)) if *job_generation == generation => {
+            if let Some(url) = url {
+                *stored = Some((generation, url.clone()));
+            }
+            ResolutionMatch::Current
+        }
+        Some(_) => ResolutionMatch::Stale,
+        None => ResolutionMatch::Current,
+    }
+}
+
+/// Whether the art source moved on since the lookup started. Plasma
+/// updates `mpris:artUrl` a few seconds after the title, so a lookup
+/// started at rollover can read the previous track's image. A lookup
+/// that never reads the art URL reports no change, and neither does a
+/// player that re-sends the same art.
+fn art_source_changed(remembered: &Option<Option<ArtSource>>, current: &Option<ArtSource>) -> bool {
+    match remembered {
+        // The lookup ignores the MPRIS art URL (MusicBrainz by title and
+        // artist), so no change to it can make the lookup stale.
+        Some(None) => false,
+        Some(lookup_source) => lookup_source.as_ref() != current.as_ref(),
+        // No lookup has run for this generation yet.
+        None => false,
+    }
+}
+
+/// Whether an artwork result still describes the track being pushed.
+#[derive(Debug, PartialEq, Eq)]
+enum ResolutionMatch {
+    /// The result belongs to the current track generation.
+    Current,
+    /// The result belongs to a track the player has already left.
+    Stale,
+}
+
+/// A track change invalidates an artwork result: it describes the track the
+/// player skipped while the lookup ran. Dropping it makes the new track's
+/// push follow the configured artwork mode instead of publishing at once.
+fn resolution_after_track_change(
+    resolution: Option<(u64, Option<String>)>,
+    track_changed: bool,
+) -> Option<(u64, Option<String>)> {
+    if track_changed {
+        None
+    } else {
+        resolution
+    }
+}
+
+fn decide_no_cover_push(
+    mode: WhileArtworkLoads,
+    resolution: bool,
+    lookup_settled: bool,
+) -> NoCoverPush {
+    if resolution || lookup_settled || mode == WhileArtworkLoads::Icon {
+        NoCoverPush::Push
+    } else if mode == WhileArtworkLoads::Previous {
+        NoCoverPush::Wait
+    } else {
+        NoCoverPush::ClearAndWait
+    }
+}
+
 pub struct Presence {
     player: Player,
     /// Cached identifier for the currently active player connection.
@@ -169,32 +421,26 @@ pub struct Presence {
     needs_reconnection: AtomicBool,
     error_logged: AtomicBool,
     last_reconnect_attempt: Mutex<Instant>,
-    /// Monotonically increasing counter, incremented whenever the event-driven
-    /// or polling path detects a track change. Background cover-art tasks capture
-    /// this value and abort if it changes before their fetch completes.
-    update_generation: Arc<AtomicU64>,
-    update_notify: Arc<Notify>,
+    update_generation: u64,
+    artwork_ready: Arc<Notify>,
+    /// In-flight artwork lookup state for this player.
+    artwork: ArtworkTracker,
+    /// Art source the current lookup used. `None` until a lookup starts for
+    /// the generation; the inner option is the source itself, which is
+    /// `None` when the lookup ignores the MPRIS art URL.
+    artwork_art_source: Option<Option<ArtSource>>,
     /// Unified staleness state machine. Replaces the 6 scattered fields that
     /// previously tracked stale YouTube art, stalled position, startup confirmation, etc.
     health: parking_lot::Mutex<health::PlayerHealth>,
-    /// Tracks which generation's background cover-fetch is in flight.
-    /// 0 = no fetch in flight, non-zero = generation number of the in-flight fetch.
-    /// Shared via Arc so background tasks can atomically reset it on completion.
-    /// Used to allow newer tracks to preempt older in-flight cover fetches.
-    cover_fetch_generation: Arc<AtomicU64>,
     /// Last cover URL successfully resolved for the current update generation.
     /// Used so later same-track activity refreshes don't clear artwork.
-    last_resolved_cover_art: Arc<Mutex<Option<(u64, String)>>>,
+    last_resolved_cover_art: Option<(u64, String)>,
     /// Track identifier of the last pushed track (used in polling mode to detect
     /// track changes and bump `update_generation`).
     last_pushed_track_id: Mutex<Option<String>>,
     /// URL of the last pushed track. Used alongside `last_pushed_track_id` to
     /// detect track changes (plasma-browser-integration reuses the same track_id).
     last_pushed_track_url: Mutex<Option<String>>,
-    /// Art URL of the last pushed track. Used alongside track_id and url to
-    /// detect track changes when plasma-browser-integration updates artUrl
-    /// a few seconds after the track metadata rolls over.
-    last_pushed_art_url: Mutex<Option<String>>,
     /// Snapshot of the last rendered activity (playback_status + fingerprint).
     /// Used to skip template rendering when nothing changed between events
     /// (e.g. periodic Playing events on the same track).
@@ -217,10 +463,6 @@ pub struct Presence {
     /// Prevents `track_ended` from swallowing a freshly-discovered player.
     first_update_done: AtomicBool,
     config: Arc<ConfigManager>,
-    /// Cancellation token for background cover-art tasks. Cancelled on every
-    /// track change so in-flight provider jobs (MusicBrainz, uploads) can abort
-    /// early instead of wasting bandwidth and API quota.
-    cover_cancel_token: Arc<parking_lot::Mutex<CancellationToken>>,
     /// Cancellation flag for the per-player event listener thread (event-driven mode only).
     listener_cancel: Option<Arc<AtomicBool>>,
     /// Join handle for prompt, deterministic listener shutdown.
@@ -237,6 +479,7 @@ impl Presence {
         template_manager: Arc<TemplateManager>,
         cover_manager: Arc<CoverManager>,
         config: Arc<ConfigManager>,
+        artwork_ready: Arc<Notify>,
     ) -> Self {
         let player_bus_name = canonical_player_bus_name(player.bus_name());
         let player_config = config.get_player_config(player.identity(), &player_bus_name);
@@ -263,14 +506,14 @@ impl Presence {
             needs_reconnection: AtomicBool::new(false),
             error_logged: AtomicBool::new(false),
             last_reconnect_attempt: Mutex::new(Instant::now()),
-            update_generation: Arc::new(AtomicU64::new(0)),
-            update_notify: Arc::new(Notify::new()),
+            update_generation: 0,
+            artwork_ready,
+            artwork: ArtworkTracker::new(),
+            artwork_art_source: None,
             health,
-            cover_fetch_generation: Arc::new(AtomicU64::new(0)),
-            last_resolved_cover_art: Arc::new(Mutex::new(None)),
+            last_resolved_cover_art: None,
             last_pushed_track_id: parking_lot::Mutex::new(None),
             last_pushed_track_url: parking_lot::Mutex::new(None),
-            last_pushed_art_url: parking_lot::Mutex::new(None),
             last_rendered_snapshot: None,
             last_rendered_volume: None,
             last_activity_texts: None,
@@ -278,7 +521,6 @@ impl Presence {
             discord_activity_is_set: Arc::new(AtomicBool::new(false)),
             first_update_done: AtomicBool::new(false),
             config,
-            cover_cancel_token: Arc::new(parking_lot::Mutex::new(CancellationToken::new())),
             listener_cancel: None,
             listener_handle: None,
             listener_bus: None,
@@ -343,7 +585,20 @@ impl Presence {
     }
 
     pub fn destroy_discord_client(&mut self) -> Result<(), DiscordError> {
-        if let Some(client) = &self.discord_client {
+        self.artwork.clear();
+        self.artwork_art_source = None;
+        self.last_player_state = None;
+        self.close_discord_connection()
+    }
+
+    /// Close the IPC connection and reset its connection flags. Publication
+    /// state is left alone: an in-place app id swap reuses the current activity
+    /// and must not look like a fresh track on the next tick.
+    fn close_discord_connection(&mut self) -> Result<(), DiscordError> {
+        if let Some(client) = self.discord_client.take() {
+            self.discord_activity_is_set.store(false, Ordering::Relaxed);
+            self.needs_reconnection.store(false, Ordering::Relaxed);
+            *self.last_effective_app_id.lock() = None;
             debug!(
                 "Closing Discord connection for player: {}",
                 self.player.identity()
@@ -363,8 +618,6 @@ impl Presence {
                 })?;
             }
             trace!("Discord connection closed successfully");
-            self.discord_client = None;
-            *self.last_effective_app_id.lock() = None;
         }
         Ok(())
     }
@@ -395,22 +648,23 @@ impl Presence {
                 new_id.player_bus_name,
                 new_id.unique_name,
             );
+            self.artwork.clear();
+            self.artwork_art_source = None;
             self.player_id = new_id;
             self.player = player;
             self.last_player_state = None;
             self.cmus.reset();
             *self.last_pushed_track_id.lock() = None;
             *self.last_pushed_track_url.lock() = None;
-            *self.last_pushed_art_url.lock() = None;
-            *self.last_resolved_cover_art.lock() = None;
+            self.last_resolved_cover_art = None;
             self.last_observed_track = None;
             // Reset health on connection handoff (new underlying player).
             let is_browser =
                 Self::is_browser_source(self.player.bus_name(), self.player.identity());
             *self.health.lock() = if is_browser {
-                health::PlayerHealth::confirming(self.update_generation.load(Ordering::Relaxed))
+                health::PlayerHealth::confirming(self.update_generation)
             } else {
-                health::PlayerHealth::healthy(self.update_generation.load(Ordering::Relaxed))
+                health::PlayerHealth::healthy(self.update_generation)
             };
             // Skip Discord update this cycle; full update happens next poll.
             return Ok(());
@@ -453,7 +707,7 @@ impl Presence {
         );
         let position = self.player.get_position().unwrap_or_default();
         let now = Instant::now();
-        let generation = self.update_generation.load(Ordering::Relaxed);
+        let generation = self.update_generation;
         let is_browser = Self::is_browser_source(self.player.bus_name(), self.player.identity());
 
         let input = health::HealthCheckInput {
@@ -482,7 +736,10 @@ impl Presence {
             .last_player_state
             .as_ref()
             .map(|previous_state| {
-                new_state.has_significant_changes(previous_state)
+                self.last_observed_track.as_ref().is_some_and(|last| {
+                    title_changed(last.title.as_deref(), track.title.as_deref())
+                        || artists_changed(&last.artists, &track.artists)
+                }) || new_state.has_significant_changes(previous_state)
                     || new_state.has_position_jump(
                         previous_state,
                         Duration::from_millis(effective_interval),
@@ -516,8 +773,7 @@ impl Presence {
         match outcome {
             health::TransitionOutcome::Push { art_decision } => {
                 self.last_player_state = Some(new_state);
-                let art_gen = Some(generation);
-                self.update_activity(art_gen, art_decision, Some(playback_status)).await.map_err(|err| {
+                self.update_activity(art_decision, Some(playback_status), None).await.map_err(|err| {
                     if matches!(err, DiscordError::ActivityError(_)) {
                         if !self.error_logged.load(Ordering::Relaxed) {
                             warn!("Discord connection error, will attempt to reconnect next update");
@@ -528,12 +784,9 @@ impl Presence {
                     }
                     err
                 })?;
-                // Update previous URL/art_url reference for next tick's track-change check.
+                // Update previous URL reference for next tick's track-change check.
                 if let Some(ref url) = track.url {
                     *self.last_pushed_track_url.lock() = Some(url.clone());
-                }
-                if let Some(ref art_url) = track.art_url {
-                    *self.last_pushed_art_url.lock() = Some(art_url.clone());
                 }
             }
             health::TransitionOutcome::Clear => {
@@ -564,7 +817,7 @@ impl Presence {
         // Seed `last_player_state` so the next polling tick's diff sees no change
         // and skips re-pushing (and re-fetching cover art) for the same track.
         self.last_player_state = Some(PlaybackState::from(&self.player));
-        self.update_activity(None, health::ArtDecision::default(), None)
+        self.update_activity(health::ArtDecision::default(), None, None)
             .await
     }
 
@@ -662,12 +915,6 @@ impl Presence {
         activity_type_config.default
     }
 
-    fn generation_matches(&self, generation: Option<u64>) -> bool {
-        generation
-            .map(|gen| self.update_generation.load(Ordering::Relaxed) == gen)
-            .unwrap_or(true)
-    }
-
     fn update_snapshot_matches_current(
         &self,
         player: &Player,
@@ -720,25 +967,7 @@ impl Presence {
         true
     }
 
-    fn should_discard_stale_update(
-        &self,
-        player: &Player,
-        generation: Option<u64>,
-        snapshot: &UpdateSnapshot,
-        checkpoint: &str,
-    ) -> bool {
-        if !self.generation_matches(generation) {
-            trace!(
-                "{}: generation mismatch; discarding stale update",
-                checkpoint
-            );
-            return true;
-        }
-
-        !self.update_snapshot_matches_current(player, snapshot, checkpoint)
-    }
-
-    fn clear_discord_activity_with_reason(&self, reason: &str) -> Result<(), DiscordError> {
+    fn clear_discord_activity_with_reason(&mut self, reason: &str) -> Result<(), DiscordError> {
         // Skip redundant clears - prevents log spam from duplicate MPRIS
         // players (e.g. firefox + plasma-browser-integration) both emitting
         // frozen-position events for the same stopped track.
@@ -764,11 +993,27 @@ impl Presence {
 
     async fn update_activity(
         &mut self,
-        mut generation: Option<u64>,
         art_decision: health::ArtDecision,
         playback_status: Option<PlaybackStatus>,
+        mut resolution: Option<(u64, Option<String>)>,
     ) -> Result<(), DiscordError> {
         if self.discord_client.is_none() {
+            return Ok(());
+        }
+
+        // An artwork result belongs to the track generation that started the
+        // lookup. Its url is stored before the paused/stopped early return so
+        // a cover that resolves while paused or stopped still counts for the
+        // resume push instead of starting a second lookup. Playback state,
+        // position, length and artwork URL changes keep that generation, so
+        // they neither cancel nor restart a lookup.
+        if match_resolution(
+            &mut self.last_resolved_cover_art,
+            &resolution,
+            self.update_generation,
+        ) == ResolutionMatch::Stale
+        {
+            trace!("discarding artwork result from an older track generation");
             return Ok(());
         }
 
@@ -781,6 +1026,9 @@ impl Presence {
         };
 
         if playback_status == PlaybackStatus::Stopped || playback_status == PlaybackStatus::Paused {
+            if resolution.is_some() {
+                self.last_player_state = None;
+            }
             self.clear_discord_activity_with_reason(&format!(
                 "Clearing Discord activity - player {} is {}",
                 self.player.identity(),
@@ -805,31 +1053,30 @@ impl Presence {
             }
         };
         let update_snapshot = UpdateSnapshot::from_mpris(playback_status, &metadata);
-        self.last_observed_track = Some(update_snapshot.track.clone());
+        let metadata_changed = self.last_observed_track.as_ref().is_some_and(|previous| {
+            title_changed(
+                previous.title.as_deref(),
+                update_snapshot.track.title.as_deref(),
+            ) || artists_changed(&previous.artists, &update_snapshot.track.artists)
+        });
+        self.last_observed_track = Some(inherit_blank_identity(
+            self.last_observed_track.as_ref(),
+            update_snapshot.track.clone(),
+        ));
         debug!(
             "Raw MPRIS metadata from player: {}",
             summarize_metadata_for_log(&metadata)
         );
 
         // Detect a track change relative to the last push and bump the
-        // generation counter so any in-flight cover-art task spawned for the
-        // previous track aborts before re-pushing its (now stale) result.
-        // The event-driven handler may already have bumped this counter; this
-        // path makes the same guarantee hold for polling-mode track changes.
-        //
-        // Also compare art_url: plasma-browser-integration reuses the same
-        // track_id AND xesam:url across tracks, and updates artUrl to the
-        // correct file 2-5s after the other metadata fields. Bumping the
-        // generation on an art_url change both aborts the stale fetch that
-        // read the old file AND resets cover_fetch_generation so a correct
-        // task can spawn with the updated path.
+        // generation counter so a lookup spawned for the previous track stops
+        // publishing. Only new-track identity counts: playback state, position,
+        // length and artwork URL changes reuse the running lookup.
         let track_changed = {
             let track_id = metadata.track_id().map(|id| id.to_string());
             let track_url = metadata.url().map(|url| url.to_string());
-            let art_url = metadata.art_url();
             let mut last_id = self.last_pushed_track_id.lock();
             let mut last_url = self.last_pushed_track_url.lock();
-            let mut last_art = self.last_pushed_art_url.lock();
 
             // Stable track_id: only detect change when BOTH are Some and differ.
             // The bridge sometimes drops mpris:trackid on some update cycles;
@@ -846,26 +1093,13 @@ impl Presence {
                 (None, None) => false,
             };
 
-            // Art URL comparison: strip query params (YouTube cache-busting
-            // noise from sqp= and rs= parameters). The path alone identifies
-            // the actual image content.
-            let art_changed = match (last_art.as_deref(), art_url) {
-                (Some(last), Some(current)) => {
-                    utils::normalize_art_url(last) != utils::normalize_art_url(current)
-                }
-                (None, Some(_)) => true,  // first art URL seen
-                (Some(_), None) => false, // art URL disappeared - keep last
-                (None, None) => false,
-            };
-
-            let changed = id_changed || url_changed || art_changed;
+            // Art URL changes deliberately do not count: the running lookup
+            // keeps going and publishes for the same track generation.
+            let changed = metadata_changed || id_changed || url_changed;
             if changed {
                 debug!(
-                    "track change detected: id={} url={} art={} gen={}",
-                    id_changed,
-                    url_changed,
-                    art_changed,
-                    self.update_generation.load(Ordering::Relaxed),
+                    "track change detected: id={} url={} gen={}",
+                    id_changed, url_changed, self.update_generation,
                 );
                 // Only update stored values when meaningful.
                 // Prevents absent/present cycling from overwriting good state.
@@ -875,32 +1109,15 @@ impl Presence {
                 if let Some(ref url) = track_url {
                     *last_url = Some(url.clone());
                 }
-                if let Some(art) = art_url {
-                    // Store normalized so next poll's comparison is stable.
-                    *last_art = Some(utils::normalize_art_url(art));
-                }
             }
             changed
         };
         if track_changed {
-            let new_gen = self.update_generation.fetch_add(1, Ordering::Relaxed) + 1;
-            self.update_notify.notify_waiters();
-            // Allow the new track to spawn its own cover-art background task.
-            // Setting to 0 means "no fetch in flight" - a new track can always spawn.
-            self.cover_fetch_generation.store(0, Ordering::Release);
-            // Cancel any in-flight provider job (MusicBrainz, uploads) so
-            // bandwidth and API quota aren't wasted on a stale track.
-            {
-                let mut token = self.cover_cancel_token.lock();
-                token.cancel();
-                *token = CancellationToken::new();
-            }
-            // Re-read the bumped generation so the stale checks below don't
-            // abort this very same push. Both the polling path (update()) and
-            // the event-driven path (handle_event) can experience this: the
-            // caller loaded the pre-bump generation, but we just bumped it.
-            generation = Some(new_gen);
+            self.artwork.clear();
+            self.artwork_art_source = None;
+            self.update_generation += 1;
         }
+        resolution = resolution_after_track_change(resolution, track_changed);
 
         let player_bus_name = canonical_player_bus_name(self.player.bus_name());
         let is_cmus =
@@ -911,12 +1128,15 @@ impl Presence {
             None
         };
 
-        let metadata_source = match cmus_override_url {
-            Some(url) => {
-                metadata::MetadataSource::from_mpris_with_override(metadata.clone(), Some(url))
-            }
-            None => metadata::MetadataSource::from_mpris_with_override(metadata.clone(), None),
-        };
+        let raw_metadata = metadata.clone();
+        let metadata_source = tokio::task::spawn_blocking(move || {
+            Arc::new(metadata::MetadataSource::from_mpris_with_override(
+                raw_metadata,
+                cmus_override_url,
+            ))
+        })
+        .await
+        .map_err(|err| DiscordError::TaskJoin(err.to_string()))?;
 
         debug!("--- Raw MPRIS Metadata Start ---");
         if let Some(mpris_meta) = metadata_source.mpris_metadata() {
@@ -1014,7 +1234,7 @@ impl Presence {
                 "Effective Discord app id changed to {} (recycling IPC client)",
                 new_app_id
             );
-            self.destroy_discord_client()?;
+            self.close_discord_connection()?;
             self.initialize_discord_client_with_app_id(&new_app_id)?;
             self.ensure_connection()?;
         }
@@ -1025,6 +1245,7 @@ impl Presence {
         };
 
         if !player_config.allow_streaming && track_url_ref.is_some_and(utils::is_streaming_url) {
+            self.artwork.job = None;
             info!(
                 "Skipping Discord activity - streaming source blocked for player {}",
                 self.player.identity()
@@ -1069,13 +1290,6 @@ impl Presence {
             (None, None)
         };
 
-        // Checkpoint 1: abort before any cover lookup if a newer TrackChanged
-        // has already superseded this update.
-        if !self.generation_matches(generation) {
-            trace!("before cover lookup: generation mismatch; discarding stale update");
-            return Ok(());
-        }
-
         let activity_type = self.determine_activity_type(
             &self.config.activity_type_config(),
             &player_config,
@@ -1083,85 +1297,103 @@ impl Presence {
         );
         let status_display_type = resolve_status_display_type(&player_config);
 
-        // Fast path: try a sync, in-process cache lookup so a cached cover
-        // attaches to the very first push. Cache miss → push immediately with
-        // the player icon, then fetch the real cover in the background.
-        let current_generation =
-            generation.unwrap_or_else(|| self.update_generation.load(Ordering::Relaxed));
-        let art_source = metadata_source.art_source_with_options(art_decision.source_options);
-        let cached_cover = self.cover_manager.try_cached_cover_art(
-            &metadata_source,
-            art_source.as_ref(),
-            art_decision.read_cache,
-        );
-        if let Some(cover_url) = cached_cover.as_deref() {
-            debug!("Serving cached cover art on fast path: {}", cover_url);
-            *self.last_resolved_cover_art.lock() =
-                Some((current_generation, cover_url.to_string()));
+        let current_generation = self.update_generation;
+        let manager = self.cover_manager.clone();
+        let source = metadata_source.clone();
+        let (art_source, cached_cover) = tokio::task::spawn_blocking(move || {
+            let art = source.art_source_with_options(art_decision.source_options);
+            let cached =
+                manager.try_cached_cover_art(&source, art.as_ref(), art_decision.read_cache);
+            (art, cached)
+        })
+        .await
+        .map_err(|err| DiscordError::TaskJoin(err.to_string()))?;
+        // A lookup reads the art source captured when it started. Restart it
+        // when the source moved on, whether the job is still pending or
+        // already finished, so a late artUrl update replaces the previous
+        // track's image instead of publishing it for this track.
+        if art_source_changed(&self.artwork_art_source, &art_source) {
+            self.artwork.clear();
+            self.artwork_art_source = None;
+            self.last_resolved_cover_art = None;
         }
-
-        // Fast-path fallback: if not cached, check if mpris:artUrl is a
-        // public CDN URL (e.g. YouTube/SoundCloud) that Discord can use
-        // directly. Avoids the "no cover → background fetch → second push"
-        // delay for bridge-provided art URLs.
-        let direct_cover = if cached_cover.is_none() {
+        let cover = cached_cover.or_else(|| {
             metadata_source
-                .mpris_metadata()
-                .and_then(|m| m.art_url())
-                .filter(|url| crate::cover::CoverManager::is_direct_url_allowed(url))
-        } else {
-            None
-        };
-        if let Some(cover_url) = direct_cover {
-            debug!("Serving direct cover art URL on fast path: {}", cover_url);
-            *self.last_resolved_cover_art.lock() =
-                Some((current_generation, cover_url.to_string()));
+                .mpris_metadata()?
+                .art_url()
+                .filter(|url| CoverManager::is_direct_url_allowed(url))
+                .map(str::to_owned)
+        });
+        if let Some(url) = cover {
+            self.last_resolved_cover_art = Some((current_generation, url));
         }
-
-        // Later same-generation activity refreshes must keep the cover that
-        // the background task already resolved. Otherwise a position/timestamp
-        // refresh pushes cover_art=None and clears Discord's artwork.
-        let remembered_cover = if cached_cover.is_none() {
-            self.last_resolved_cover_art.lock().as_ref().and_then(
-                |(cover_generation, cover_url)| {
-                    (*cover_generation == current_generation).then(|| cover_url.clone())
-                },
-            )
-        } else {
-            None
-        };
-        if let Some(cover_url) = remembered_cover.as_deref() {
-            debug!(
-                "Reusing remembered cover art for current generation {}: {}",
-                current_generation, cover_url
-            );
-        }
-        let cover_for_push = cached_cover
-            .as_deref()
-            .or(direct_cover)
-            .or(remembered_cover.as_deref());
-        debug!(
-            "Artwork source for push: {}",
-            if cover_for_push.is_none() {
-                "none (placeholder)"
-            } else if cached_cover.is_some() {
-                "cached_cover"
-            } else if direct_cover.is_some() {
-                "direct_art_url"
-            } else {
-                "remembered_cover"
-            }
-        );
+        let cover_for_push = self
+            .last_resolved_cover_art
+            .as_ref()
+            .filter(|(generation, _)| *generation == current_generation)
+            .map(|(_, url)| url.clone());
 
         // Final checkpoint right before the Discord write so a stale push
         // cannot overwrite a newer song/status.
-        if self.should_discard_stale_update(
+        if !self.update_snapshot_matches_current(
             &self.player,
-            generation,
             &update_snapshot,
             "before Discord update",
         ) {
+            self.last_player_state = None;
             return Ok(());
+        }
+
+        if cover_for_push.is_some() {
+            self.artwork.job = None;
+        } else {
+            let config = self.config.cover_config();
+            let generation = self.update_generation;
+            let has_pending_job = self.artwork.job_for_generation(generation);
+            let lookup_settled = self.artwork.is_settled(generation);
+            if !has_pending_job && !lookup_settled {
+                let manager = self.cover_manager.clone();
+                let source = Arc::clone(&metadata_source);
+                self.artwork_art_source = Some(art_source.clone());
+                let waits = matches!(
+                    config.while_artwork_loads,
+                    WhileArtworkLoads::Previous | WhileArtworkLoads::Hidden
+                );
+                let timeout = waits.then(|| Duration::from_millis(config.artwork_timeout_ms));
+                self.artwork.job = Some(PendingArtwork::start(
+                    generation,
+                    art_decision,
+                    self.artwork_ready.clone(),
+                    timeout,
+                    move |token| async move {
+                        match manager
+                            .get_cover_art(art_source, &source, art_decision.read_cache, &token)
+                            .await
+                        {
+                            Ok(url) => url,
+                            Err(err) => {
+                                warn!("Artwork lookup failed: {}", err);
+                                None
+                            }
+                        }
+                    },
+                ));
+            }
+            match decide_no_cover_push(
+                config.while_artwork_loads,
+                resolution.is_some(),
+                lookup_settled,
+            ) {
+                NoCoverPush::Push => {}
+                NoCoverPush::Wait => return Ok(()),
+                NoCoverPush::ClearAndWait => {
+                    self.clear_discord_activity_with_reason(&format!(
+                        "Clearing Discord activity - waiting for artwork for {}",
+                        self.player.identity()
+                    ))?;
+                    return Ok(());
+                }
+            }
         }
 
         if !self.error_logged.load(Ordering::Relaxed) {
@@ -1176,17 +1408,23 @@ impl Presence {
                 activity_type,
             );
         }
-        Self::build_and_push_activity(
-            &discord_client,
-            &ActivityFraming {
+        let details = activity_texts.details.clone();
+        tokio::task::spawn_blocking(move || {
+            let activity = Self::build_activity(&ActivityFraming {
                 texts: &activity_texts,
                 timing: start_s.map(|s| (s, end_s)),
-                cover_art_url: cover_for_push,
+                cover_art_url: cover_for_push.as_deref(),
                 player_config: &player_config,
                 activity_type,
                 status_display_type,
-            },
-        )
+            });
+            discord_client
+                .lock()
+                .set_activity(activity)
+                .map_err(|err| DiscordError::ActivityError(err.to_string()))
+        })
+        .await
+        .map_err(|err| DiscordError::TaskJoin(err.to_string()))?
         .map_err(|err| {
             if !self.error_logged.load(Ordering::Relaxed) {
                 error!("Failed to set Discord activity: {}", err);
@@ -1199,163 +1437,67 @@ impl Presence {
             info!(
                 "Updated Discord activity for {} - {} ({:?})",
                 self.player.identity(),
-                activity_texts.details,
+                details,
                 playback_status
             );
         }
         self.error_logged.store(false, Ordering::Relaxed);
 
-        // Slow path: cache miss → background cover fetch + second push when ready.
-        // Guard: skip if a background task is already in flight for a newer or
-        // equal generation.  Uses generation-based gating so rapid track skips
-        // allow the newest track to preempt older in-flight fetches.
-        let spawn_gen = current_generation;
-        if cover_for_push.is_none() && {
-            let mut spawned = false;
-            let mut skip_reason: Option<(u64, u64)> = None;
-            loop {
-                let cur = self.cover_fetch_generation.load(Ordering::Acquire);
-                if cur != 0 && cur >= spawn_gen {
-                    // Already a fetch in flight for this or a newer generation.
-                    skip_reason = Some((cur, spawn_gen));
-                    break;
-                }
-                match self.cover_fetch_generation.compare_exchange_weak(
-                    cur,
-                    spawn_gen,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => {
-                        spawned = true;
-                        break;
-                    }
-                    Err(_) => continue, // CAS failed, retry
-                }
-            }
-            if let Some((in_flight, wanted)) = skip_reason {
-                debug!(
-                    "skipping background cover fetch: in_flight_gen={} >= spawn_gen={} for {}",
-                    in_flight,
-                    wanted,
-                    self.player.identity(),
-                );
-            }
-            spawned
-        } {
-            let cover_manager = Arc::clone(&self.cover_manager);
-            let discord_client_for_task = Arc::clone(&discord_client);
-            let update_generation = Arc::clone(&self.update_generation);
-            let cancel_token = {
-                let token = self.cover_cancel_token.lock();
-                token.clone()
-            };
-            let last_resolved_cover_art_for_task = Arc::clone(&self.last_resolved_cover_art);
-            let texts_for_task = activity_texts.clone();
-            let player_config_for_task = player_config.clone();
-            let identity_for_task = self.player.identity().to_string();
-            let metadata_source_for_task = Arc::new(metadata_source);
-            let art_source_for_task = art_source;
-            let read_cache_for_task = art_decision.read_cache;
-            let cover_fetch_gen = Arc::clone(&self.cover_fetch_generation);
-            let discord_activity_is_set_for_task = Arc::clone(&self.discord_activity_is_set);
-            // Always use the freshly-loaded generation (post-bump) so this task
-            // self-cancels on any subsequent track change in either run mode.
-            let fetch_gen = spawn_gen;
-
-            tokio::spawn(async move {
-                // Ensure the in-flight flag is always reset when the task exits.
-                struct InFlightGuard {
-                    gen: Arc<AtomicU64>,
-                    expected: u64,
-                }
-                impl Drop for InFlightGuard {
-                    fn drop(&mut self) {
-                        self.gen
-                            .compare_exchange(self.expected, 0, Ordering::AcqRel, Ordering::Acquire)
-                            .ok();
-                        // If CAS fails, a newer generation is already in flight -
-                        // leave it alone.
-                    }
-                }
-                let _guard = InFlightGuard {
-                    gen: cover_fetch_gen,
-                    expected: fetch_gen,
-                };
-                let cover_art_result = tokio::select! {
-                    result = cover_manager.get_cover_art(
-                        art_source_for_task,
-                        &metadata_source_for_task,
-                        read_cache_for_task,
-                        &cancel_token,
-                    ) => result,
-                    _ = cancel_token.cancelled() => {
-                        trace!(
-                            "background cover fetch cancelled via token: newer track for {}",
-                            identity_for_task
-                        );
-                        return;
-                    }
-                };
-
-                let cover_url = match cover_art_result {
-                    Ok(Some(url)) => url,
-                    Ok(None) => {
-                        debug!(
-                            "Background cover fetch produced no art for {}",
-                            identity_for_task
-                        );
-                        return;
-                    }
-                    Err(err) => {
-                        warn!(
-                            "Background cover fetch failed for {}: {}",
-                            identity_for_task, err
-                        );
-                        return;
-                    }
-                };
-
-                if update_generation.load(Ordering::Relaxed) != spawn_gen {
-                    trace!(
-                        "background cover result discarded: newer track for {}",
-                        identity_for_task
-                    );
-                    return;
-                }
-
-                trace!("Found cover art URL for Discord presence: {}", cover_url);
-                debug!(
-                    "Artwork source for push: background_fetch generation={} url={}",
-                    spawn_gen, cover_url
-                );
-                *last_resolved_cover_art_for_task.lock() = Some((spawn_gen, cover_url.clone()));
-                if let Err(err) = Self::build_and_push_activity(
-                    &discord_client_for_task,
-                    &ActivityFraming {
-                        texts: &texts_for_task,
-                        timing: start_s.map(|s| (s, end_s)),
-                        cover_art_url: Some(cover_url.as_str()),
-                        player_config: &player_config_for_task,
-                        activity_type,
-                        status_display_type,
-                    },
-                ) {
-                    warn!(
-                        "Failed to push cover art update for {}: {}",
-                        identity_for_task, err
-                    );
-                } else {
-                    info!(
-                        "Updated Discord cover art for {} - {}",
-                        identity_for_task, texts_for_task.details
-                    );
-                    discord_activity_is_set_for_task.store(true, Ordering::Relaxed);
-                }
-            });
-        }
-
         Ok(())
+    }
+
+    pub async fn publish_ready_artwork(&mut self) -> Result<(), DiscordError> {
+        let Some(job) = self.artwork.job.as_mut() else {
+            return Ok(());
+        };
+        let mut keep_job = false;
+        let url = match job.receiver.try_recv() {
+            Ok(url) => url,
+            Err(oneshot::error::TryRecvError::Closed) => None,
+            Err(oneshot::error::TryRecvError::Empty) => {
+                let deadline_passed = job
+                    .deadline
+                    .is_some_and(|deadline| tokio::time::Instant::now() >= deadline);
+                if !deadline_passed || job.fallback_published {
+                    return Ok(());
+                }
+                // The deadline passed while the lookup is still running:
+                // publish the fallback and keep the lookup going; its cover
+                // still publishes if it finishes for the same track.
+                keep_job = true;
+                None
+            }
+        };
+        let generation = job.generation;
+        let decision = job.decision;
+        if keep_job {
+            job.fallback_published = true;
+        } else {
+            self.artwork.job = None;
+        }
+        if generation != self.update_generation {
+            self.artwork.job = None;
+            return Ok(());
+        }
+        if url.is_none() {
+            // Remember the failed or timed-out lookup so a seek or resume for
+            // this track publishes at once instead of waiting out the timeout.
+            self.artwork.remember_settled(generation);
+            if self.config.cover_config().while_artwork_loads == WhileArtworkLoads::Icon {
+                // The default mode never waited, so the icon is showing.
+                return Ok(());
+            }
+        }
+        // Re-sample status, position, templates and the effective application.
+        // An event may still be queued when the provider finishes.
+        let result = self
+            .update_activity(decision, None, Some((generation, url)))
+            .await;
+        if matches!(result, Err(DiscordError::ActivityError(_))) {
+            self.last_player_state = None;
+            self.needs_reconnection.store(true, Ordering::Relaxed);
+        }
+        result
     }
 
     /// Render templates and populate the snapshot/volume/texts cache.
@@ -1382,23 +1524,6 @@ impl Presence {
         self.last_rendered_volume = volume;
         self.last_activity_texts = Some(texts.clone());
         Ok(texts)
-    }
-
-    /// Build a Discord `Activity` and push it. Callable from both the fast
-    /// path (event handler) and the slow path (background cover fetch task)
-    /// because it captures no `&self` state - all inputs are owned or
-    /// `Arc`-shared.
-    fn build_and_push_activity(
-        discord_client: &Arc<Mutex<DiscordIpcClient>>,
-        framing: &ActivityFraming<'_>,
-    ) -> Result<(), DiscordError> {
-        let activity = Self::build_activity(framing);
-
-        discord_client
-            .lock()
-            .set_activity(activity)
-            .map_err(|err| DiscordError::ActivityError(err.to_string()))?;
-        Ok(())
     }
 
     fn build_activity<'a>(framing: &ActivityFraming<'a>) -> Activity<'a> {
@@ -1461,6 +1586,8 @@ impl Presence {
             "Updating presence managers for player: {}",
             self.player.identity()
         );
+        self.artwork.clear();
+        self.artwork_art_source = None;
         self.template_manager = template_manager;
         self.cover_manager = cover_manager;
         self.config = config;
@@ -1470,8 +1597,7 @@ impl Presence {
         self.cmus.reset();
         *self.last_pushed_track_id.lock() = None;
         *self.last_pushed_track_url.lock() = None;
-        *self.last_pushed_art_url.lock() = None;
-        *self.last_resolved_cover_art.lock() = None;
+        self.last_resolved_cover_art = None;
         self.last_observed_track = None;
     }
 
@@ -1523,20 +1649,16 @@ impl Presence {
         });
         let is_track_change =
             previous_track.is_some_and(|previous| track_identity_changed(previous, &current_track));
-        self.last_observed_track = Some(current_track.clone());
+        self.last_observed_track = Some(inherit_blank_identity(
+            self.last_observed_track.as_ref(),
+            current_track.clone(),
+        ));
 
-        let generation = if is_track_change {
+        if is_track_change {
             self.last_player_state = None;
-            let generation = self.update_generation.fetch_add(1, Ordering::Relaxed) + 1;
-            self.update_notify.notify_waiters();
-            self.cover_fetch_generation.store(0, Ordering::Release);
-            let mut token = self.cover_cancel_token.lock();
-            token.cancel();
-            *token = CancellationToken::new();
-            Some(generation)
-        } else {
-            None
-        };
+            self.artwork.clear();
+            self.update_generation += 1;
+        }
 
         // Get current track's art decision from the health state machine.
         // For track changes, run a full health transition so the state
@@ -1548,14 +1670,13 @@ impl Presence {
             let now = Instant::now();
             let is_browser =
                 Self::is_browser_source(self.player.bus_name(), self.player.identity());
-            let gen = generation.unwrap_or(0);
             let input = health::HealthCheckInput {
                 playback_status,
                 position,
                 track: &current_track,
                 track_length: current_track.length,
                 is_browser_source: is_browser,
-                generation: gen,
+                generation: self.update_generation,
                 now,
                 last_event: now,
             };
@@ -1619,7 +1740,7 @@ impl Presence {
             art_decision = self.health.lock().art_decision(&current_track);
         }
         if let Err(err) = self
-            .update_activity(generation, art_decision, Some(playback_status))
+            .update_activity(art_decision, Some(playback_status), None)
             .await
         {
             if matches!(err, DiscordError::ActivityError(_)) {
@@ -1726,6 +1847,277 @@ mod tests {
             artists: vec!["Artist".to_string()],
             length: Some(Duration::from_secs(length)),
         }
+    }
+
+    #[tokio::test]
+    async fn uncached_artwork_notifies_owner_only_after_provider_finishes() {
+        let ready = Arc::new(Notify::new());
+        let (send_url, receive_url) = oneshot::channel();
+        let mut job = PendingArtwork::start(
+            0,
+            health::ArtDecision::default(),
+            ready.clone(),
+            None,
+            |_| async { receive_url.await.ok() },
+        );
+        assert!(matches!(
+            job.receiver.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        send_url
+            .send("https://example.test/cover.jpg".to_string())
+            .unwrap();
+        ready.notified().await;
+        assert_eq!(
+            job.receiver.try_recv().unwrap().as_deref(),
+            Some("https://example.test/cover.jpg")
+        );
+    }
+
+    #[tokio::test]
+    async fn artwork_deadline_wakes_owner_and_late_result_still_arrives() {
+        let ready = Arc::new(Notify::new());
+        let mut token = None;
+        let (send_lookup, lookup) = oneshot::channel::<Option<String>>();
+        let mut job = PendingArtwork::start(
+            0,
+            health::ArtDecision::default(),
+            ready.clone(),
+            Some(Duration::from_millis(1)),
+            |cancel| {
+                token = Some(cancel);
+                async move { lookup.await.ok().flatten() }
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(2), ready.notified())
+            .await
+            .unwrap();
+        // The deadline does not cancel the provider; the result is still
+        // delivered afterwards for the same track.
+        assert!(!token.unwrap().is_cancelled());
+        assert!(matches!(
+            job.receiver.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        send_lookup
+            .send(Some("https://example.test/late.jpg".to_string()))
+            .unwrap();
+        ready.notified().await;
+        assert_eq!(
+            job.receiver.try_recv().unwrap().as_deref(),
+            Some("https://example.test/late.jpg")
+        );
+    }
+
+    #[tokio::test]
+    async fn replacing_pending_track_cancels_work_and_discards_late_result() {
+        let (send_url, receive_url) = oneshot::channel();
+        let mut token = None;
+        let job = PendingArtwork::start(
+            0,
+            health::ArtDecision::default(),
+            Arc::new(Notify::new()),
+            None,
+            |cancel| {
+                token = Some(cancel);
+                async { receive_url.await.ok() }
+            },
+        );
+        drop(job);
+        assert!(token.unwrap().is_cancelled());
+        tokio::task::yield_now().await;
+        assert!(send_url.send("obsolete".into()).is_err());
+    }
+
+    #[test]
+    fn no_cover_push_decision_covers_each_mode() {
+        use WhileArtworkLoads::{Hidden, Icon, Previous};
+        // Fresh cache miss.
+        assert_eq!(decide_no_cover_push(Icon, false, false), NoCoverPush::Push);
+        assert_eq!(
+            decide_no_cover_push(Previous, false, false),
+            NoCoverPush::Wait
+        );
+        assert_eq!(
+            decide_no_cover_push(Hidden, false, false),
+            NoCoverPush::ClearAndWait
+        );
+        // A settled lookup (failed or timed out) publishes at once in every
+        // mode so a seek or resume does not wait out another timeout.
+        assert_eq!(decide_no_cover_push(Icon, false, true), NoCoverPush::Push);
+        assert_eq!(
+            decide_no_cover_push(Previous, false, true),
+            NoCoverPush::Push
+        );
+        assert_eq!(decide_no_cover_push(Hidden, false, true), NoCoverPush::Push);
+        // An artwork resolution publish always goes out.
+        assert_eq!(decide_no_cover_push(Icon, true, false), NoCoverPush::Push);
+        assert_eq!(
+            decide_no_cover_push(Previous, true, true),
+            NoCoverPush::Push
+        );
+        assert_eq!(decide_no_cover_push(Hidden, true, true), NoCoverPush::Push);
+    }
+
+    #[tokio::test]
+    async fn config_reload_clears_the_pending_job() {
+        let mut tracker = ArtworkTracker::new();
+        let mut token = None;
+        tracker.job = Some(PendingArtwork::start(
+            7,
+            health::ArtDecision::default(),
+            Arc::new(Notify::new()),
+            None,
+            |cancel| {
+                token = Some(cancel);
+                std::future::pending()
+            },
+        ));
+        assert!(tracker.job_for_generation(7));
+        tracker.clear();
+        assert!(tracker.job.is_none());
+        assert!(tracker.settled.is_none());
+        assert!(!tracker.job_for_generation(7));
+        // The dropped job stops its lookup without publishing anything.
+        assert!(token.unwrap().is_cancelled());
+    }
+
+    #[test]
+    fn tracker_remembers_settled_generations_until_cleared() {
+        let mut tracker = ArtworkTracker::new();
+        assert!(!tracker.is_settled(3));
+        tracker.remember_settled(3);
+        assert!(tracker.is_settled(3));
+        assert!(!tracker.is_settled(4));
+        tracker.clear();
+        assert!(!tracker.is_settled(3));
+    }
+
+    #[test]
+    fn a_cover_that_resolves_while_paused_is_kept_for_the_resume() {
+        let mut stored = None;
+        assert_eq!(
+            match_resolution(&mut stored, &Some((5, Some("u".into()))), 5),
+            ResolutionMatch::Current
+        );
+        assert_eq!(stored.as_ref().map(|(generation, _)| *generation), Some(5));
+        assert_eq!(stored.as_ref().map(|(_, url)| url.as_str()), Some("u"));
+
+        // A result for an older generation is dropped, not stored.
+        let mut stored = None;
+        assert_eq!(
+            match_resolution(&mut stored, &Some((4, Some("u".into()))), 5),
+            ResolutionMatch::Stale
+        );
+        assert!(stored.is_none());
+
+        // A failed lookup carries no url and stays current.
+        let mut stored = None;
+        assert_eq!(
+            match_resolution(&mut stored, &Some((5, None)), 5),
+            ResolutionMatch::Current
+        );
+        assert!(stored.is_none());
+    }
+
+    #[test]
+    fn a_skipped_track_drops_its_artwork_resolution() {
+        use WhileArtworkLoads::{Hidden, Previous};
+        let resolution = Some((4, Some("https://example.test/old.jpg".to_string())));
+
+        // The poll found a track change after the lookup resolved: the new
+        // track follows the mode instead of publishing the old result, and
+        // gets a fresh lookup.
+        let dropped = resolution_after_track_change(resolution.clone(), true);
+        assert!(dropped.is_none());
+        assert_eq!(
+            decide_no_cover_push(Previous, dropped.is_some(), false),
+            NoCoverPush::Wait
+        );
+        assert_eq!(
+            decide_no_cover_push(Hidden, dropped.is_some(), false),
+            NoCoverPush::ClearAndWait
+        );
+
+        // Without a track change the result still publishes at once.
+        let kept = resolution_after_track_change(resolution, false);
+        assert!(kept.is_some());
+        assert_eq!(
+            decide_no_cover_push(Previous, kept.is_some(), false),
+            NoCoverPush::Push
+        );
+    }
+
+    #[test]
+    fn tracker_restarts_the_lookup_only_when_the_art_source_changes() {
+        let art = |name: &str| {
+            Some(ArtSource::File(std::path::PathBuf::from(format!(
+                "/art/{name}"
+            ))))
+        };
+        let mut remembered: Option<Option<ArtSource>> = None;
+
+        // No lookup yet: nothing to restart.
+        assert!(!art_source_changed(&remembered, &art("cover.jpg")));
+
+        remembered = Some(art("cover.jpg"));
+        // A browser re-sending the same art keeps the lookup running.
+        assert!(!art_source_changed(&remembered, &art("cover.jpg")));
+        // A changed local file or direct art URL restarts it, pending or not.
+        assert!(art_source_changed(&remembered, &art("next.jpg")));
+        assert!(art_source_changed(&remembered, &None));
+
+        // A lookup that ignores the MPRIS art URL (MusicBrainz by title and
+        // artist) never sees a change, so a length update leaves it alone.
+        remembered = Some(None);
+        assert!(!art_source_changed(&remembered, &None));
+        assert!(!art_source_changed(&remembered, &art("cover.jpg")));
+    }
+
+    #[test]
+    fn restarting_the_lookup_for_a_new_art_source_forgets_the_old_result() {
+        let art = |name: &str| {
+            Some(ArtSource::File(std::path::PathBuf::from(format!(
+                "/art/{name}"
+            ))))
+        };
+        let remembered: Option<Option<ArtSource>> = Some(art("cover.jpg"));
+        assert!(art_source_changed(&remembered, &art("next.jpg")));
+
+        // Clearing the lookup state (as a track change or config reload
+        // does) drops the remembered source and the settled generation, so
+        // the failed lookup for the old art no longer suppresses a fresh one.
+        let mut tracker = ArtworkTracker::new();
+        tracker.remember_settled(4);
+        tracker.clear();
+        assert!(!tracker.is_settled(4));
+        assert!(!art_source_changed(&None, &art("next.jpg")));
+    }
+
+    #[test]
+    fn blank_titles_and_artists_never_count_as_a_track_change() {
+        let known = track("Song", 240);
+        assert!(!title_changed(Some("Song"), Some("Song")));
+        assert!(title_changed(Some("Song"), Some("Other")));
+        assert!(!title_changed(Some("Song"), None));
+        assert!(!title_changed(Some("Song"), Some("")));
+        assert!(!title_changed(Some("Song"), Some("   ")));
+        assert!(title_changed(None, Some("Song")));
+
+        let mut blanked = known.clone();
+        blanked.title = Some("".to_string());
+        blanked.artists = Vec::new();
+        assert!(!track_identity_changed(&known, &blanked));
+        let inherited = inherit_blank_identity(Some(&known), blanked);
+        assert_eq!(inherited.title.as_deref(), Some("Song"));
+        assert_eq!(inherited.artists, known.artists);
+
+        let mut artists_only = known.clone();
+        artists_only.artists = vec!["Other".to_string()];
+        assert!(track_identity_changed(&known, &artists_only));
+        let mut blank_artists = known.clone();
+        blank_artists.artists = vec!["  ".to_string()];
+        assert!(!track_identity_changed(&known, &blank_artists));
     }
 
     fn player_config_with(app_id: &str, status_display_type: StatusDisplayType) -> PlayerConfig {

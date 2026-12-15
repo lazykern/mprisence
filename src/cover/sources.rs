@@ -7,7 +7,7 @@ use std::fs::File;
 use std::path::PathBuf;
 use walkdir::WalkDir;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArtSource {
     Url(String),
     File(PathBuf),

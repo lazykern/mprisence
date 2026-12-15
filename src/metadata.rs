@@ -510,52 +510,81 @@ impl MetadataSource {
     }
 
     fn generate_cache_key(&self) -> String {
-        let mut hasher = Hasher::new();
-        let mut key_components = Vec::new();
+        Self::hash_cache_key_components(Self::cache_key_components(
+            self.title().filter(|t| !t.is_empty()),
+            self.artists(),
+            self.album().filter(|a| !a.is_empty()),
+            self.album_artists(),
+            self.url().filter(|u| !u.is_empty()),
+            self.track_id().filter(|t| !t.is_empty()),
+            self.mpris_metadata()
+                .and_then(|m| m.art_url())
+                .filter(|s| !s.is_empty())
+                .map(String::from),
+        ))
+    }
 
-        if let Some(title) = self.title() {
-            if !title.is_empty() {
-                key_components.push(format!("title:{}", title));
+    /// Cover cache key for a track identified only by title, url and MPRIS
+    /// track id. The ignored artwork publication e2e test seeds the cache
+    /// with it instead of restating the key format; no crate target calls
+    /// it, so the allow keeps the binary's dead-code check quiet.
+    #[allow(dead_code)]
+    pub fn cache_key_for_track(title: &str, url: &str, track_id: &str) -> String {
+        Self::hash_cache_key_components(Self::cache_key_components(
+            Some(title.to_string()),
+            None,
+            None,
+            None,
+            Some(url.to_string()),
+            Some(track_id.to_string()),
+            None,
+        ))
+    }
+
+    fn cache_key_components(
+        title: Option<String>,
+        artists: Option<Vec<String>>,
+        album: Option<String>,
+        album_artists: Option<Vec<String>>,
+        url: Option<String>,
+        track_id: Option<String>,
+        art_url: Option<String>,
+    ) -> Vec<String> {
+        let mut key_components = Vec::new();
+        if let Some(title) = title {
+            key_components.push(format!("title:{}", title));
+        }
+        if let Some(artists) = artists.as_ref().filter(|a| !a.is_empty()) {
+            let mut sorted = artists.clone();
+            sorted.sort_unstable();
+            key_components.push(format!("artists:{}", sorted.join("|")));
+        }
+        if let Some(album) = album.filter(|a| !a.is_empty()) {
+            key_components.push(format!("album:{}", album));
+            if let Some(mut album_artists) =
+                album_artists.filter(|a| !a.is_empty() && Some(a) != artists.as_ref())
+            {
+                album_artists.sort_unstable();
+                key_components.push(format!("album_artists:{}", album_artists.join("|")));
             }
         }
-        if let Some(mut artists) = self.artists() {
-            if !artists.is_empty() {
-                artists.sort_unstable();
-                key_components.push(format!("artists:{}", artists.join("|")));
-            }
+        if let Some(url) = url {
+            key_components.push(format!("url:{}", url));
         }
-        if let Some(album) = self.album() {
-            if !album.is_empty() {
-                key_components.push(format!("album:{}", album));
-                if let Some(mut album_artists) = self.album_artists() {
-                    if !album_artists.is_empty() && Some(&album_artists) != self.artists().as_ref()
-                    {
-                        album_artists.sort_unstable();
-                        key_components.push(format!("album_artists:{}", album_artists.join("|")));
-                    }
-                }
-            }
+        if let Some(track_id) = track_id {
+            key_components.push(format!("track_id:{}", track_id));
         }
-        if let Some(url) = self.url() {
-            if !url.is_empty() {
-                key_components.push(format!("url:{}", url));
-            }
-        }
-        if let Some(track_id) = self.track_id() {
-            if !track_id.is_empty() {
-                key_components.push(format!("track_id:{}", track_id));
-            }
-        }
-        if let Some(art_url) = self
-            .mpris_metadata()
-            .and_then(|m| m.art_url())
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(art_url) = art_url {
             key_components.push(format!("art_url:{}", art_url));
         }
         if key_components.is_empty() {
             key_components.push("default_mprisence_key".to_string());
         }
+        key_components
+    }
+
+    fn hash_cache_key_components(key_components: Vec<String>) -> String {
+        let mut hasher = Hasher::new();
         let combined = key_components.join("||");
         hasher.update(combined.as_bytes());
         hasher.finalize().to_hex().to_string()

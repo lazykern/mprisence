@@ -18,7 +18,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 #[global_allocator]
 static GLOBAL: System = System;
@@ -83,6 +83,7 @@ pub struct Mprisence {
     dedup_selection: HashMap<SmolStr, DedupSelection>,
     template_manager: Arc<template::TemplateManager>,
     cover_manager: Arc<CoverManager>,
+    artwork_ready: Arc<Notify>,
     config_rx: config::ConfigChangeReceiver,
     config: Arc<ConfigManager>,
 }
@@ -111,6 +112,7 @@ impl Mprisence {
             dedup_selection: HashMap::new(),
             template_manager,
             cover_manager,
+            artwork_ready: Arc::new(Notify::new()),
             config_rx: config.subscribe(),
             config,
         })
@@ -124,7 +126,7 @@ impl Mprisence {
         self.cover_manager = Arc::new(CoverManager::new(&self.config)?);
         debug!("Template and cover managers updated successfully");
 
-        for (_norm_id, presence) in self.media_players.iter_mut() {
+        for presence in self.media_players.values_mut() {
             let pid = presence.player_id();
             let url = presence.current_url();
             let title = presence.current_title();
@@ -453,6 +455,7 @@ impl Mprisence {
                     self.template_manager.clone(),
                     self.cover_manager.clone(),
                     self.config.clone(),
+                    self.artwork_ready.clone(),
                 );
                 if let Err(e) = presence.initialize_discord_client() {
                     warn!(
@@ -534,12 +537,21 @@ impl Mprisence {
         }
     }
 
+    async fn publish_ready_artwork(&mut self) {
+        for presence in self.media_players.values_mut() {
+            if let Err(err) = presence.publish_ready_artwork().await {
+                warn!("Failed to publish resolved activity: {}", err);
+            }
+        }
+    }
+
     async fn run_polling(&mut self) -> Result<(), MprisenceError> {
         let mut interval = tokio::time::interval(Duration::from_millis(self.config.interval()));
         let mut cache_cleanup_interval = tokio::time::interval(Duration::from_secs(6 * 60 * 60));
 
         loop {
             tokio::select! {
+                _ = self.artwork_ready.notified() => self.publish_ready_artwork().await,
                 _ = interval.tick() => {
                     trace!("Running periodic presence update");
                     if let Err(e) = self.update().await {
@@ -597,6 +609,7 @@ impl Mprisence {
 
         loop {
             tokio::select! {
+                _ = self.artwork_ready.notified() => self.publish_ready_artwork().await,
                 Some(evt) = event_rx.recv() => {
                     // Collapse bursts from one listener before re-reading MPRIS state.
                     let (evt, deferred) = events::drain_latest_refresh(evt, &mut event_rx);

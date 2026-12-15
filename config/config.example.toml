@@ -146,6 +146,17 @@
 # Cover Art Settings
 # ------------------
 [cover]
+# What to show while a track's cover art is still loading.
+# "icon" publishes the new track at once with the player icon and swaps in
+# the cover when it arrives (default).
+# "previous" keeps the previous activity until the cover or the timeout.
+# "hidden" clears the activity until the cover or the timeout.
+# while_artwork_loads = "icon"
+
+# How long to wait for cover art before publishing the fallback, in ms.
+# Values below 500 are raised to 500.
+# artwork_timeout_ms = 3000
+
 # List of file names (without extension) to search for local cover art.
 # Files are searched in the order listed.
 # Extensions like .jpg, .jpeg, .png, .gif are automatically checked.
