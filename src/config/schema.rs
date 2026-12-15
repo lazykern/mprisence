@@ -1433,6 +1433,17 @@ mod wildcard_tests {
     }
 
     #[test]
+    fn artwork_first_publication_is_opt_in() {
+        let legacy: CoverConfig = toml::from_str("").unwrap();
+        assert!(!legacy.wait_for_artwork);
+        assert_eq!(legacy.artwork_timeout_ms, 10_000);
+        let enabled: CoverConfig =
+            toml::from_str("wait_for_artwork = true\nartwork_timeout_ms = 37").unwrap();
+        assert!(enabled.wait_for_artwork);
+        assert_eq!(enabled.artwork_timeout_ms, 37);
+    }
+
+    #[test]
     fn cover_normalize_uploads_defaults_on_and_is_overridable() {
         let default: CoverConfig =
             toml::from_str("").expect("empty cover config should deserialize");
@@ -1586,6 +1597,13 @@ impl Default for TimeConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoverConfig {
+    /// Delay the first activity on a cache miss until artwork resolves.
+    #[serde(default)]
+    pub wait_for_artwork: bool,
+
+    #[serde(default = "default_artwork_timeout_ms")]
+    pub artwork_timeout_ms: u64,
+
     #[serde(default = "default_cover_file_names")]
     pub file_names: Vec<String>,
 
@@ -1601,6 +1619,10 @@ pub struct CoverConfig {
 
     #[serde(default)]
     pub cache: CoverCacheConfig,
+}
+
+fn default_artwork_timeout_ms() -> u64 {
+    10_000
 }
 
 fn default_cover_file_names() -> Vec<String> {
@@ -1621,6 +1643,8 @@ fn default_cover_normalize_uploads() -> bool {
 impl Default for CoverConfig {
     fn default() -> Self {
         CoverConfig {
+            wait_for_artwork: false,
+            artwork_timeout_ms: default_artwork_timeout_ms(),
             file_names: default_cover_file_names(),
             provider: CoverProviderConfig::default(),
             local_search_depth: default_cover_local_search_depth(),

@@ -146,6 +146,9 @@
 # Cover Art Settings
 # ------------------
 [cover]
+# Wait up to this long for missing album art before showing the player icon.
+wait_for_artwork = false
+artwork_timeout_ms = 10000
 # List of file names (without extension) to search for local cover art.
 # Files are searched in the order listed.
 # Extensions like .jpg, .jpeg, .png, .gif are automatically checked.

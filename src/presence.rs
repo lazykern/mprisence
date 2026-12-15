@@ -1,6 +1,6 @@
 use std::{
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc,
     },
     thread::JoinHandle,
@@ -16,7 +16,7 @@ use mime_guess::mime;
 use mpris::{Metadata as MprisMetadata, PlaybackStatus};
 use parking_lot::Mutex;
 use smol_str::SmolStr;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, oneshot, Notify};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -42,7 +42,7 @@ use crate::{
 
 use health::TrackFingerprint;
 
-/// Bundled inputs to `Presence::build_and_push_activity`. Borrows everywhere
+/// Bundled inputs to `Presence::build_activity`. Borrows everywhere
 /// except the small `Copy` enums to avoid clones on the hot path.
 struct ActivityFraming<'a> {
     texts: &'a crate::template::ActivityTexts,
@@ -150,6 +150,62 @@ fn summarize_metadata_for_log(metadata: &MprisMetadata) -> String {
     format!("Metadata({} entries) {{{}}}", total, entries.join(", "))
 }
 
+/// Only the presence owner can consume a result or write to Discord. Dropping
+/// the receiver invalidates even a result queued immediately before a skip.
+struct PendingArtwork {
+    snapshot: UpdateSnapshot,
+    decision: health::ArtDecision,
+    receiver: oneshot::Receiver<Option<String>>,
+    _cancel: tokio_util::sync::DropGuard,
+}
+
+impl PendingArtwork {
+    fn start<F>(
+        snapshot: UpdateSnapshot,
+        decision: health::ArtDecision,
+        notify: Arc<Notify>,
+        timeout: Option<Duration>,
+        fetch: impl FnOnce(CancellationToken) -> F,
+    ) -> Self
+    where
+        F: std::future::Future<Output = Option<String>> + Send + 'static,
+    {
+        let (sender, receiver) = oneshot::channel();
+        let cancel = CancellationToken::new();
+        let task_token = cancel.clone();
+        let lookup = fetch(task_token.clone());
+        tokio::spawn(async move {
+            let result = tokio::select! {
+                biased;
+                _ = task_token.cancelled() => return,
+                result = async {
+                    if let Some(limit) = timeout {
+                        match tokio::time::timeout(limit, lookup).await {
+                            Ok(result) => result,
+                            Err(_) => {
+                                debug!("Artwork deadline elapsed");
+                                task_token.cancel();
+                                None
+                            }
+                        }
+                    } else {
+                        lookup.await
+                    }
+                } => result,
+            };
+            if sender.send(result).is_ok() {
+                notify.notify_one();
+            }
+        });
+        Self {
+            snapshot,
+            decision,
+            receiver,
+            _cancel: cancel.drop_guard(),
+        }
+    }
+}
+
 pub struct Presence {
     player: Player,
     /// Cached identifier for the currently active player connection.
@@ -169,22 +225,15 @@ pub struct Presence {
     needs_reconnection: AtomicBool,
     error_logged: AtomicBool,
     last_reconnect_attempt: Mutex<Instant>,
-    /// Monotonically increasing counter, incremented whenever the event-driven
-    /// or polling path detects a track change. Background cover-art tasks capture
-    /// this value and abort if it changes before their fetch completes.
-    update_generation: Arc<AtomicU64>,
-    update_notify: Arc<Notify>,
+    update_generation: u64,
+    artwork_ready: Arc<Notify>,
+    pending_artwork: Option<PendingArtwork>,
     /// Unified staleness state machine. Replaces the 6 scattered fields that
     /// previously tracked stale YouTube art, stalled position, startup confirmation, etc.
     health: parking_lot::Mutex<health::PlayerHealth>,
-    /// Tracks which generation's background cover-fetch is in flight.
-    /// 0 = no fetch in flight, non-zero = generation number of the in-flight fetch.
-    /// Shared via Arc so background tasks can atomically reset it on completion.
-    /// Used to allow newer tracks to preempt older in-flight cover fetches.
-    cover_fetch_generation: Arc<AtomicU64>,
     /// Last cover URL successfully resolved for the current update generation.
     /// Used so later same-track activity refreshes don't clear artwork.
-    last_resolved_cover_art: Arc<Mutex<Option<(u64, String)>>>,
+    last_resolved_cover_art: Option<(u64, String)>,
     /// Track identifier of the last pushed track (used in polling mode to detect
     /// track changes and bump `update_generation`).
     last_pushed_track_id: Mutex<Option<String>>,
@@ -217,10 +266,6 @@ pub struct Presence {
     /// Prevents `track_ended` from swallowing a freshly-discovered player.
     first_update_done: AtomicBool,
     config: Arc<ConfigManager>,
-    /// Cancellation token for background cover-art tasks. Cancelled on every
-    /// track change so in-flight provider jobs (MusicBrainz, uploads) can abort
-    /// early instead of wasting bandwidth and API quota.
-    cover_cancel_token: Arc<parking_lot::Mutex<CancellationToken>>,
     /// Cancellation flag for the per-player event listener thread (event-driven mode only).
     listener_cancel: Option<Arc<AtomicBool>>,
     /// Join handle for prompt, deterministic listener shutdown.
@@ -237,6 +282,7 @@ impl Presence {
         template_manager: Arc<TemplateManager>,
         cover_manager: Arc<CoverManager>,
         config: Arc<ConfigManager>,
+        artwork_ready: Arc<Notify>,
     ) -> Self {
         let player_bus_name = canonical_player_bus_name(player.bus_name());
         let player_config = config.get_player_config(player.identity(), &player_bus_name);
@@ -263,11 +309,11 @@ impl Presence {
             needs_reconnection: AtomicBool::new(false),
             error_logged: AtomicBool::new(false),
             last_reconnect_attempt: Mutex::new(Instant::now()),
-            update_generation: Arc::new(AtomicU64::new(0)),
-            update_notify: Arc::new(Notify::new()),
+            update_generation: 0,
+            artwork_ready,
+            pending_artwork: None,
             health,
-            cover_fetch_generation: Arc::new(AtomicU64::new(0)),
-            last_resolved_cover_art: Arc::new(Mutex::new(None)),
+            last_resolved_cover_art: None,
             last_pushed_track_id: parking_lot::Mutex::new(None),
             last_pushed_track_url: parking_lot::Mutex::new(None),
             last_pushed_art_url: parking_lot::Mutex::new(None),
@@ -278,7 +324,6 @@ impl Presence {
             discord_activity_is_set: Arc::new(AtomicBool::new(false)),
             first_update_done: AtomicBool::new(false),
             config,
-            cover_cancel_token: Arc::new(parking_lot::Mutex::new(CancellationToken::new())),
             listener_cancel: None,
             listener_handle: None,
             listener_bus: None,
@@ -395,6 +440,7 @@ impl Presence {
                 new_id.player_bus_name,
                 new_id.unique_name,
             );
+            self.pending_artwork = None;
             self.player_id = new_id;
             self.player = player;
             self.last_player_state = None;
@@ -402,15 +448,15 @@ impl Presence {
             *self.last_pushed_track_id.lock() = None;
             *self.last_pushed_track_url.lock() = None;
             *self.last_pushed_art_url.lock() = None;
-            *self.last_resolved_cover_art.lock() = None;
+            self.last_resolved_cover_art = None;
             self.last_observed_track = None;
             // Reset health on connection handoff (new underlying player).
             let is_browser =
                 Self::is_browser_source(self.player.bus_name(), self.player.identity());
             *self.health.lock() = if is_browser {
-                health::PlayerHealth::confirming(self.update_generation.load(Ordering::Relaxed))
+                health::PlayerHealth::confirming(self.update_generation)
             } else {
-                health::PlayerHealth::healthy(self.update_generation.load(Ordering::Relaxed))
+                health::PlayerHealth::healthy(self.update_generation)
             };
             // Skip Discord update this cycle; full update happens next poll.
             return Ok(());
@@ -453,7 +499,7 @@ impl Presence {
         );
         let position = self.player.get_position().unwrap_or_default();
         let now = Instant::now();
-        let generation = self.update_generation.load(Ordering::Relaxed);
+        let generation = self.update_generation;
         let is_browser = Self::is_browser_source(self.player.bus_name(), self.player.identity());
 
         let input = health::HealthCheckInput {
@@ -516,8 +562,7 @@ impl Presence {
         match outcome {
             health::TransitionOutcome::Push { art_decision } => {
                 self.last_player_state = Some(new_state);
-                let art_gen = Some(generation);
-                self.update_activity(art_gen, art_decision, Some(playback_status)).await.map_err(|err| {
+                self.update_activity(art_decision, Some(playback_status), None).await.map_err(|err| {
                     if matches!(err, DiscordError::ActivityError(_)) {
                         if !self.error_logged.load(Ordering::Relaxed) {
                             warn!("Discord connection error, will attempt to reconnect next update");
@@ -564,7 +609,7 @@ impl Presence {
         // Seed `last_player_state` so the next polling tick's diff sees no change
         // and skips re-pushing (and re-fetching cover art) for the same track.
         self.last_player_state = Some(PlaybackState::from(&self.player));
-        self.update_activity(None, health::ArtDecision::default(), None)
+        self.update_activity(health::ArtDecision::default(), None, None)
             .await
     }
 
@@ -662,12 +707,6 @@ impl Presence {
         activity_type_config.default
     }
 
-    fn generation_matches(&self, generation: Option<u64>) -> bool {
-        generation
-            .map(|gen| self.update_generation.load(Ordering::Relaxed) == gen)
-            .unwrap_or(true)
-    }
-
     fn update_snapshot_matches_current(
         &self,
         player: &Player,
@@ -720,25 +759,8 @@ impl Presence {
         true
     }
 
-    fn should_discard_stale_update(
-        &self,
-        player: &Player,
-        generation: Option<u64>,
-        snapshot: &UpdateSnapshot,
-        checkpoint: &str,
-    ) -> bool {
-        if !self.generation_matches(generation) {
-            trace!(
-                "{}: generation mismatch; discarding stale update",
-                checkpoint
-            );
-            return true;
-        }
-
-        !self.update_snapshot_matches_current(player, snapshot, checkpoint)
-    }
-
-    fn clear_discord_activity_with_reason(&self, reason: &str) -> Result<(), DiscordError> {
+    fn clear_discord_activity_with_reason(&mut self, reason: &str) -> Result<(), DiscordError> {
+        self.pending_artwork = None;
         // Skip redundant clears - prevents log spam from duplicate MPRIS
         // players (e.g. firefox + plasma-browser-integration) both emitting
         // frozen-position events for the same stopped track.
@@ -764,9 +786,9 @@ impl Presence {
 
     async fn update_activity(
         &mut self,
-        mut generation: Option<u64>,
         art_decision: health::ArtDecision,
         playback_status: Option<PlaybackStatus>,
+        completed: Option<(UpdateSnapshot, Option<String>)>,
     ) -> Result<(), DiscordError> {
         if self.discord_client.is_none() {
             return Ok(());
@@ -781,6 +803,9 @@ impl Presence {
         };
 
         if playback_status == PlaybackStatus::Stopped || playback_status == PlaybackStatus::Paused {
+            if completed.is_some() {
+                self.last_player_state = None;
+            }
             self.clear_discord_activity_with_reason(&format!(
                 "Clearing Discord activity - player {} is {}",
                 self.player.identity(),
@@ -805,6 +830,15 @@ impl Presence {
             }
         };
         let update_snapshot = UpdateSnapshot::from_mpris(playback_status, &metadata);
+        if let Some((expected, url)) = &completed {
+            if *expected != update_snapshot {
+                self.last_player_state = None;
+                return Ok(());
+            }
+            if let Some(url) = url {
+                self.last_resolved_cover_art = Some((self.update_generation, url.clone()));
+            }
+        }
         self.last_observed_track = Some(update_snapshot.track.clone());
         debug!(
             "Raw MPRIS metadata from player: {}",
@@ -821,7 +855,7 @@ impl Presence {
         // track_id AND xesam:url across tracks, and updates artUrl to the
         // correct file 2-5s after the other metadata fields. Bumping the
         // generation on an art_url change both aborts the stale fetch that
-        // read the old file AND resets cover_fetch_generation so a correct
+        // read the old file AND frees its pending slot so a correct
         // task can spawn with the updated path.
         let track_changed = {
             let track_id = metadata.track_id().map(|id| id.to_string());
@@ -862,10 +896,7 @@ impl Presence {
             if changed {
                 debug!(
                     "track change detected: id={} url={} art={} gen={}",
-                    id_changed,
-                    url_changed,
-                    art_changed,
-                    self.update_generation.load(Ordering::Relaxed),
+                    id_changed, url_changed, art_changed, self.update_generation,
                 );
                 // Only update stored values when meaningful.
                 // Prevents absent/present cycling from overwriting good state.
@@ -883,23 +914,8 @@ impl Presence {
             changed
         };
         if track_changed {
-            let new_gen = self.update_generation.fetch_add(1, Ordering::Relaxed) + 1;
-            self.update_notify.notify_waiters();
-            // Allow the new track to spawn its own cover-art background task.
-            // Setting to 0 means "no fetch in flight" - a new track can always spawn.
-            self.cover_fetch_generation.store(0, Ordering::Release);
-            // Cancel any in-flight provider job (MusicBrainz, uploads) so
-            // bandwidth and API quota aren't wasted on a stale track.
-            {
-                let mut token = self.cover_cancel_token.lock();
-                token.cancel();
-                *token = CancellationToken::new();
-            }
-            // Re-read the bumped generation so the stale checks below don't
-            // abort this very same push. Both the polling path (update()) and
-            // the event-driven path (handle_event) can experience this: the
-            // caller loaded the pre-bump generation, but we just bumped it.
-            generation = Some(new_gen);
+            self.pending_artwork = None;
+            self.update_generation += 1;
         }
 
         let player_bus_name = canonical_player_bus_name(self.player.bus_name());
@@ -911,12 +927,15 @@ impl Presence {
             None
         };
 
-        let metadata_source = match cmus_override_url {
-            Some(url) => {
-                metadata::MetadataSource::from_mpris_with_override(metadata.clone(), Some(url))
-            }
-            None => metadata::MetadataSource::from_mpris_with_override(metadata.clone(), None),
-        };
+        let raw_metadata = metadata.clone();
+        let metadata_source = tokio::task::spawn_blocking(move || {
+            Arc::new(metadata::MetadataSource::from_mpris_with_override(
+                raw_metadata,
+                cmus_override_url,
+            ))
+        })
+        .await
+        .map_err(|err| DiscordError::ActivityError(err.to_string()))?;
 
         debug!("--- Raw MPRIS Metadata Start ---");
         if let Some(mpris_meta) = metadata_source.mpris_metadata() {
@@ -1025,6 +1044,7 @@ impl Presence {
         };
 
         if !player_config.allow_streaming && track_url_ref.is_some_and(utils::is_streaming_url) {
+            self.pending_artwork = None;
             info!(
                 "Skipping Discord activity - streaming source blocked for player {}",
                 self.player.identity()
@@ -1069,13 +1089,6 @@ impl Presence {
             (None, None)
         };
 
-        // Checkpoint 1: abort before any cover lookup if a newer TrackChanged
-        // has already superseded this update.
-        if !self.generation_matches(generation) {
-            trace!("before cover lookup: generation mismatch; discarding stale update");
-            return Ok(());
-        }
-
         let activity_type = self.determine_activity_type(
             &self.config.activity_type_config(),
             &player_config,
@@ -1083,85 +1096,80 @@ impl Presence {
         );
         let status_display_type = resolve_status_display_type(&player_config);
 
-        // Fast path: try a sync, in-process cache lookup so a cached cover
-        // attaches to the very first push. Cache miss → push immediately with
-        // the player icon, then fetch the real cover in the background.
-        let current_generation =
-            generation.unwrap_or_else(|| self.update_generation.load(Ordering::Relaxed));
-        let art_source = metadata_source.art_source_with_options(art_decision.source_options);
-        let cached_cover = self.cover_manager.try_cached_cover_art(
-            &metadata_source,
-            art_source.as_ref(),
-            art_decision.read_cache,
-        );
-        if let Some(cover_url) = cached_cover.as_deref() {
-            debug!("Serving cached cover art on fast path: {}", cover_url);
-            *self.last_resolved_cover_art.lock() =
-                Some((current_generation, cover_url.to_string()));
-        }
-
-        // Fast-path fallback: if not cached, check if mpris:artUrl is a
-        // public CDN URL (e.g. YouTube/SoundCloud) that Discord can use
-        // directly. Avoids the "no cover → background fetch → second push"
-        // delay for bridge-provided art URLs.
-        let direct_cover = if cached_cover.is_none() {
+        let current_generation = self.update_generation;
+        let manager = self.cover_manager.clone();
+        let source = metadata_source.clone();
+        let (art_source, cached_cover) = tokio::task::spawn_blocking(move || {
+            let art = source.art_source_with_options(art_decision.source_options);
+            let cached =
+                manager.try_cached_cover_art(&source, art.as_ref(), art_decision.read_cache);
+            (art, cached)
+        })
+        .await
+        .map_err(|err| DiscordError::ActivityError(err.to_string()))?;
+        let cover = cached_cover.or_else(|| {
             metadata_source
-                .mpris_metadata()
-                .and_then(|m| m.art_url())
-                .filter(|url| crate::cover::CoverManager::is_direct_url_allowed(url))
-        } else {
-            None
-        };
-        if let Some(cover_url) = direct_cover {
-            debug!("Serving direct cover art URL on fast path: {}", cover_url);
-            *self.last_resolved_cover_art.lock() =
-                Some((current_generation, cover_url.to_string()));
+                .mpris_metadata()?
+                .art_url()
+                .filter(|url| CoverManager::is_direct_url_allowed(url))
+                .map(str::to_owned)
+        });
+        if let Some(url) = cover {
+            self.last_resolved_cover_art = Some((current_generation, url));
         }
-
-        // Later same-generation activity refreshes must keep the cover that
-        // the background task already resolved. Otherwise a position/timestamp
-        // refresh pushes cover_art=None and clears Discord's artwork.
-        let remembered_cover = if cached_cover.is_none() {
-            self.last_resolved_cover_art.lock().as_ref().and_then(
-                |(cover_generation, cover_url)| {
-                    (*cover_generation == current_generation).then(|| cover_url.clone())
-                },
-            )
-        } else {
-            None
-        };
-        if let Some(cover_url) = remembered_cover.as_deref() {
-            debug!(
-                "Reusing remembered cover art for current generation {}: {}",
-                current_generation, cover_url
-            );
-        }
-        let cover_for_push = cached_cover
-            .as_deref()
-            .or(direct_cover)
-            .or(remembered_cover.as_deref());
-        debug!(
-            "Artwork source for push: {}",
-            if cover_for_push.is_none() {
-                "none (placeholder)"
-            } else if cached_cover.is_some() {
-                "cached_cover"
-            } else if direct_cover.is_some() {
-                "direct_art_url"
-            } else {
-                "remembered_cover"
-            }
-        );
+        let cover_for_push = self
+            .last_resolved_cover_art
+            .as_ref()
+            .filter(|(generation, _)| *generation == current_generation)
+            .map(|(_, url)| url.clone());
 
         // Final checkpoint right before the Discord write so a stale push
         // cannot overwrite a newer song/status.
-        if self.should_discard_stale_update(
+        if !self.update_snapshot_matches_current(
             &self.player,
-            generation,
             &update_snapshot,
             "before Discord update",
         ) {
+            self.last_player_state = None;
             return Ok(());
+        }
+
+        if cover_for_push.is_some() {
+            self.pending_artwork = None;
+        } else if completed.is_none() {
+            let config = self.config.cover_config();
+            if self
+                .pending_artwork
+                .as_ref()
+                .is_none_or(|job| job.snapshot != update_snapshot)
+            {
+                let manager = self.cover_manager.clone();
+                let source = Arc::clone(&metadata_source);
+                let timeout = config
+                    .wait_for_artwork
+                    .then(|| Duration::from_millis(config.artwork_timeout_ms));
+                self.pending_artwork = Some(PendingArtwork::start(
+                    update_snapshot,
+                    art_decision,
+                    self.artwork_ready.clone(),
+                    timeout,
+                    move |token| async move {
+                        match manager
+                            .get_cover_art(art_source, &source, art_decision.read_cache, &token)
+                            .await
+                        {
+                            Ok(url) => url,
+                            Err(err) => {
+                                warn!("Artwork lookup failed: {}", err);
+                                None
+                            }
+                        }
+                    },
+                ));
+            }
+            if config.wait_for_artwork {
+                return Ok(());
+            }
         }
 
         if !self.error_logged.load(Ordering::Relaxed) {
@@ -1176,18 +1184,26 @@ impl Presence {
                 activity_type,
             );
         }
-        Self::build_and_push_activity(
-            &discord_client,
-            &ActivityFraming {
+        let details = activity_texts.details.clone();
+        tokio::task::spawn_blocking(move || {
+            let activity = Self::build_activity(&ActivityFraming {
                 texts: &activity_texts,
                 timing: start_s.map(|s| (s, end_s)),
-                cover_art_url: cover_for_push,
+                cover_art_url: cover_for_push.as_deref(),
                 player_config: &player_config,
                 activity_type,
                 status_display_type,
-            },
-        )
+            });
+            discord_client
+                .lock()
+                .set_activity(activity)
+                .map_err(|err| DiscordError::ActivityError(err.to_string()))
+        })
+        .await
+        .map_err(|err| DiscordError::ActivityError(err.to_string()))?
         .map_err(|err| {
+            self.last_player_state = None;
+            self.needs_reconnection.store(true, Ordering::Relaxed);
             if !self.error_logged.load(Ordering::Relaxed) {
                 error!("Failed to set Discord activity: {}", err);
                 self.error_logged.store(true, Ordering::Relaxed);
@@ -1199,163 +1215,38 @@ impl Presence {
             info!(
                 "Updated Discord activity for {} - {} ({:?})",
                 self.player.identity(),
-                activity_texts.details,
+                details,
                 playback_status
             );
         }
         self.error_logged.store(false, Ordering::Relaxed);
 
-        // Slow path: cache miss → background cover fetch + second push when ready.
-        // Guard: skip if a background task is already in flight for a newer or
-        // equal generation.  Uses generation-based gating so rapid track skips
-        // allow the newest track to preempt older in-flight fetches.
-        let spawn_gen = current_generation;
-        if cover_for_push.is_none() && {
-            let mut spawned = false;
-            let mut skip_reason: Option<(u64, u64)> = None;
-            loop {
-                let cur = self.cover_fetch_generation.load(Ordering::Acquire);
-                if cur != 0 && cur >= spawn_gen {
-                    // Already a fetch in flight for this or a newer generation.
-                    skip_reason = Some((cur, spawn_gen));
-                    break;
-                }
-                match self.cover_fetch_generation.compare_exchange_weak(
-                    cur,
-                    spawn_gen,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => {
-                        spawned = true;
-                        break;
-                    }
-                    Err(_) => continue, // CAS failed, retry
-                }
-            }
-            if let Some((in_flight, wanted)) = skip_reason {
-                debug!(
-                    "skipping background cover fetch: in_flight_gen={} >= spawn_gen={} for {}",
-                    in_flight,
-                    wanted,
-                    self.player.identity(),
-                );
-            }
-            spawned
-        } {
-            let cover_manager = Arc::clone(&self.cover_manager);
-            let discord_client_for_task = Arc::clone(&discord_client);
-            let update_generation = Arc::clone(&self.update_generation);
-            let cancel_token = {
-                let token = self.cover_cancel_token.lock();
-                token.clone()
-            };
-            let last_resolved_cover_art_for_task = Arc::clone(&self.last_resolved_cover_art);
-            let texts_for_task = activity_texts.clone();
-            let player_config_for_task = player_config.clone();
-            let identity_for_task = self.player.identity().to_string();
-            let metadata_source_for_task = Arc::new(metadata_source);
-            let art_source_for_task = art_source;
-            let read_cache_for_task = art_decision.read_cache;
-            let cover_fetch_gen = Arc::clone(&self.cover_fetch_generation);
-            let discord_activity_is_set_for_task = Arc::clone(&self.discord_activity_is_set);
-            // Always use the freshly-loaded generation (post-bump) so this task
-            // self-cancels on any subsequent track change in either run mode.
-            let fetch_gen = spawn_gen;
-
-            tokio::spawn(async move {
-                // Ensure the in-flight flag is always reset when the task exits.
-                struct InFlightGuard {
-                    gen: Arc<AtomicU64>,
-                    expected: u64,
-                }
-                impl Drop for InFlightGuard {
-                    fn drop(&mut self) {
-                        self.gen
-                            .compare_exchange(self.expected, 0, Ordering::AcqRel, Ordering::Acquire)
-                            .ok();
-                        // If CAS fails, a newer generation is already in flight -
-                        // leave it alone.
-                    }
-                }
-                let _guard = InFlightGuard {
-                    gen: cover_fetch_gen,
-                    expected: fetch_gen,
-                };
-                let cover_art_result = tokio::select! {
-                    result = cover_manager.get_cover_art(
-                        art_source_for_task,
-                        &metadata_source_for_task,
-                        read_cache_for_task,
-                        &cancel_token,
-                    ) => result,
-                    _ = cancel_token.cancelled() => {
-                        trace!(
-                            "background cover fetch cancelled via token: newer track for {}",
-                            identity_for_task
-                        );
-                        return;
-                    }
-                };
-
-                let cover_url = match cover_art_result {
-                    Ok(Some(url)) => url,
-                    Ok(None) => {
-                        debug!(
-                            "Background cover fetch produced no art for {}",
-                            identity_for_task
-                        );
-                        return;
-                    }
-                    Err(err) => {
-                        warn!(
-                            "Background cover fetch failed for {}: {}",
-                            identity_for_task, err
-                        );
-                        return;
-                    }
-                };
-
-                if update_generation.load(Ordering::Relaxed) != spawn_gen {
-                    trace!(
-                        "background cover result discarded: newer track for {}",
-                        identity_for_task
-                    );
-                    return;
-                }
-
-                trace!("Found cover art URL for Discord presence: {}", cover_url);
-                debug!(
-                    "Artwork source for push: background_fetch generation={} url={}",
-                    spawn_gen, cover_url
-                );
-                *last_resolved_cover_art_for_task.lock() = Some((spawn_gen, cover_url.clone()));
-                if let Err(err) = Self::build_and_push_activity(
-                    &discord_client_for_task,
-                    &ActivityFraming {
-                        texts: &texts_for_task,
-                        timing: start_s.map(|s| (s, end_s)),
-                        cover_art_url: Some(cover_url.as_str()),
-                        player_config: &player_config_for_task,
-                        activity_type,
-                        status_display_type,
-                    },
-                ) {
-                    warn!(
-                        "Failed to push cover art update for {}: {}",
-                        identity_for_task, err
-                    );
-                } else {
-                    info!(
-                        "Updated Discord cover art for {} - {}",
-                        identity_for_task, texts_for_task.details
-                    );
-                    discord_activity_is_set_for_task.store(true, Ordering::Relaxed);
-                }
-            });
-        }
-
         Ok(())
+    }
+
+    pub async fn publish_ready_artwork(&mut self) -> Result<(), DiscordError> {
+        let Some(job) = self.pending_artwork.as_mut() else {
+            return Ok(());
+        };
+        let url = match job.receiver.try_recv() {
+            Ok(url) => url,
+            Err(oneshot::error::TryRecvError::Empty) => return Ok(()),
+            Err(oneshot::error::TryRecvError::Closed) => None,
+        };
+        let job = self.pending_artwork.take().expect("pending artwork");
+        if url.is_none() && !self.config.cover_config().wait_for_artwork {
+            return Ok(());
+        }
+        // Re-sample status, position, templates and the effective application.
+        // An event may still be queued when the provider finishes.
+        let result = self
+            .update_activity(job.decision, None, Some((job.snapshot, url)))
+            .await;
+        if matches!(result, Err(DiscordError::ActivityError(_))) {
+            self.last_player_state = None;
+            self.needs_reconnection.store(true, Ordering::Relaxed);
+        }
+        result
     }
 
     /// Render templates and populate the snapshot/volume/texts cache.
@@ -1382,23 +1273,6 @@ impl Presence {
         self.last_rendered_volume = volume;
         self.last_activity_texts = Some(texts.clone());
         Ok(texts)
-    }
-
-    /// Build a Discord `Activity` and push it. Callable from both the fast
-    /// path (event handler) and the slow path (background cover fetch task)
-    /// because it captures no `&self` state - all inputs are owned or
-    /// `Arc`-shared.
-    fn build_and_push_activity(
-        discord_client: &Arc<Mutex<DiscordIpcClient>>,
-        framing: &ActivityFraming<'_>,
-    ) -> Result<(), DiscordError> {
-        let activity = Self::build_activity(framing);
-
-        discord_client
-            .lock()
-            .set_activity(activity)
-            .map_err(|err| DiscordError::ActivityError(err.to_string()))?;
-        Ok(())
     }
 
     fn build_activity<'a>(framing: &ActivityFraming<'a>) -> Activity<'a> {
@@ -1461,6 +1335,7 @@ impl Presence {
             "Updating presence managers for player: {}",
             self.player.identity()
         );
+        self.pending_artwork = None;
         self.template_manager = template_manager;
         self.cover_manager = cover_manager;
         self.config = config;
@@ -1471,7 +1346,7 @@ impl Presence {
         *self.last_pushed_track_id.lock() = None;
         *self.last_pushed_track_url.lock() = None;
         *self.last_pushed_art_url.lock() = None;
-        *self.last_resolved_cover_art.lock() = None;
+        self.last_resolved_cover_art = None;
         self.last_observed_track = None;
     }
 
@@ -1525,18 +1400,11 @@ impl Presence {
             previous_track.is_some_and(|previous| track_identity_changed(previous, &current_track));
         self.last_observed_track = Some(current_track.clone());
 
-        let generation = if is_track_change {
+        if is_track_change {
             self.last_player_state = None;
-            let generation = self.update_generation.fetch_add(1, Ordering::Relaxed) + 1;
-            self.update_notify.notify_waiters();
-            self.cover_fetch_generation.store(0, Ordering::Release);
-            let mut token = self.cover_cancel_token.lock();
-            token.cancel();
-            *token = CancellationToken::new();
-            Some(generation)
-        } else {
-            None
-        };
+            self.pending_artwork = None;
+            self.update_generation += 1;
+        }
 
         // Get current track's art decision from the health state machine.
         // For track changes, run a full health transition so the state
@@ -1548,14 +1416,13 @@ impl Presence {
             let now = Instant::now();
             let is_browser =
                 Self::is_browser_source(self.player.bus_name(), self.player.identity());
-            let gen = generation.unwrap_or(0);
             let input = health::HealthCheckInput {
                 playback_status,
                 position,
                 track: &current_track,
                 track_length: current_track.length,
                 is_browser_source: is_browser,
-                generation: gen,
+                generation: self.update_generation,
                 now,
                 last_event: now,
             };
@@ -1619,7 +1486,7 @@ impl Presence {
             art_decision = self.health.lock().art_decision(&current_track);
         }
         if let Err(err) = self
-            .update_activity(generation, art_decision, Some(playback_status))
+            .update_activity(art_decision, Some(playback_status), None)
             .await
         {
             if matches!(err, DiscordError::ActivityError(_)) {
@@ -1726,6 +1593,82 @@ mod tests {
             artists: vec!["Artist".to_string()],
             length: Some(Duration::from_secs(length)),
         }
+    }
+
+    #[tokio::test]
+    async fn uncached_artwork_notifies_owner_only_after_provider_finishes() {
+        let ready = Arc::new(Notify::new());
+        let (send_url, receive_url) = oneshot::channel();
+        let snapshot = UpdateSnapshot {
+            playback_status: PlaybackStatus::Playing,
+            track: track("First", 240),
+        };
+        let mut job = PendingArtwork::start(
+            snapshot,
+            health::ArtDecision::default(),
+            ready.clone(),
+            None,
+            |_| async { receive_url.await.ok() },
+        );
+        assert!(matches!(
+            job.receiver.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        send_url
+            .send("https://example.test/cover.jpg".to_string())
+            .unwrap();
+        ready.notified().await;
+        assert_eq!(
+            job.receiver.try_recv().unwrap().as_deref(),
+            Some("https://example.test/cover.jpg")
+        );
+    }
+
+    #[tokio::test]
+    async fn artwork_deadline_wakes_owner_and_cancels_provider() {
+        let ready = Arc::new(Notify::new());
+        let mut token = None;
+        let mut job = PendingArtwork::start(
+            UpdateSnapshot {
+                playback_status: PlaybackStatus::Playing,
+                track: track("Slow", 240),
+            },
+            health::ArtDecision::default(),
+            ready.clone(),
+            Some(Duration::from_millis(1)),
+            |cancel| {
+                token = Some(cancel);
+                std::future::pending()
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(2), ready.notified())
+            .await
+            .unwrap();
+        assert_eq!(job.receiver.try_recv().unwrap(), None);
+        assert!(token.unwrap().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn replacing_pending_track_cancels_work_and_discards_late_result() {
+        let (send_url, receive_url) = oneshot::channel();
+        let mut token = None;
+        let job = PendingArtwork::start(
+            UpdateSnapshot {
+                playback_status: PlaybackStatus::Playing,
+                track: track("Skipped", 240),
+            },
+            health::ArtDecision::default(),
+            Arc::new(Notify::new()),
+            None,
+            |cancel| {
+                token = Some(cancel);
+                async { receive_url.await.ok() }
+            },
+        );
+        drop(job);
+        assert!(token.unwrap().is_cancelled());
+        tokio::task::yield_now().await;
+        assert!(send_url.send("obsolete".into()).is_err());
     }
 
     fn player_config_with(app_id: &str, status_display_type: StatusDisplayType) -> PlayerConfig {

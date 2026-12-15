@@ -23,6 +23,9 @@ use_content_type = true
 default = "listening"
 
 [cover]
+# Wait up to this long for missing album art before showing the player icon.
+wait_for_artwork = false
+artwork_timeout_ms = 10000
 file_names = ["cover", "folder", "front", "album", "art"]
 local_search_depth = 2
 normalize_uploads = true
