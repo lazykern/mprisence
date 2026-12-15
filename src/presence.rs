@@ -388,7 +388,12 @@ impl Presence {
     }
 
     pub fn destroy_discord_client(&mut self) -> Result<(), DiscordError> {
-        if let Some(client) = &self.discord_client {
+        self.pending_artwork = None;
+        self.last_player_state = None;
+        if let Some(client) = self.discord_client.take() {
+            self.discord_activity_is_set.store(false, Ordering::Relaxed);
+            self.needs_reconnection.store(false, Ordering::Relaxed);
+            *self.last_effective_app_id.lock() = None;
             debug!(
                 "Closing Discord connection for player: {}",
                 self.player.identity()
@@ -408,8 +413,6 @@ impl Presence {
                 })?;
             }
             trace!("Discord connection closed successfully");
-            self.discord_client = None;
-            *self.last_effective_app_id.lock() = None;
         }
         Ok(())
     }
@@ -524,18 +527,20 @@ impl Presence {
         } else {
             self.config.interval()
         };
-        let significant_change = self
-            .last_player_state
-            .as_ref()
-            .map(|previous_state| {
-                new_state.has_significant_changes(previous_state)
-                    || new_state.has_position_jump(
-                        previous_state,
-                        Duration::from_millis(effective_interval),
-                        dbus_delay,
-                    )
-            })
-            .unwrap_or(true);
+        let significant_change =
+            self.last_player_state
+                .as_ref()
+                .map(|previous_state| {
+                    self.last_observed_track.as_ref().is_some_and(|last| {
+                        last.title != track.title || last.artists != track.artists
+                    }) || new_state.has_significant_changes(previous_state)
+                        || new_state.has_position_jump(
+                            previous_state,
+                            Duration::from_millis(effective_interval),
+                            dbus_delay,
+                        )
+                })
+                .unwrap_or(true);
 
         if !significant_change {
             trace!("Skipping Discord push - no significant changes detected");
@@ -839,6 +844,10 @@ impl Presence {
                 self.last_resolved_cover_art = Some((self.update_generation, url.clone()));
             }
         }
+        let metadata_changed = self.last_observed_track.as_ref().is_some_and(|previous| {
+            previous.title != update_snapshot.track.title
+                || previous.artists != update_snapshot.track.artists
+        });
         self.last_observed_track = Some(update_snapshot.track.clone());
         debug!(
             "Raw MPRIS metadata from player: {}",
@@ -892,7 +901,7 @@ impl Presence {
                 (None, None) => false,
             };
 
-            let changed = id_changed || url_changed || art_changed;
+            let changed = metadata_changed || id_changed || url_changed || art_changed;
             if changed {
                 debug!(
                     "track change detected: id={} url={} art={} gen={}",
