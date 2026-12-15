@@ -23,9 +23,13 @@ use_content_type = true
 default = "listening"
 
 [cover]
-# Wait up to this long for missing album art before showing the player icon.
-wait_for_artwork = false
-artwork_timeout_ms = 10000
+# What to show while a track's cover art is still loading: "icon" publishes
+# the new track at once with the player icon and swaps in the cover when it
+# arrives, "previous" keeps the previous activity and "hidden" clears it.
+while_artwork_loads = "icon"
+# How long to wait for cover art before publishing the fallback, in ms.
+# Values below 500 are raised to 500.
+artwork_timeout_ms = 3000
 file_names = ["cover", "folder", "front", "album", "art"]
 local_search_depth = 2
 normalize_uploads = true

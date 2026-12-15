@@ -99,7 +99,7 @@ event_driven = {str(event_driven).lower()}
 interval = 100
 fallback_poll_interval = {1200 if event_driven else 100}
 [cover]
-wait_for_artwork = {str(wait).lower()}
+while_artwork_loads = "{('previous' if wait else 'icon')}"
 artwork_timeout_ms = 700
 [cover.provider]
 provider = []

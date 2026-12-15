@@ -488,6 +488,7 @@ pub(crate) fn load_config_from_file(path: &Path) -> Result<Config, ConfigError> 
     }
 
     let mut config: Config = figment.extract().map_err(ConfigError::from)?;
+    enforce_artwork_timeout_floor(&mut config);
     if let Some(legacy_details) = legacy_template_detail_override {
         config.template.details = legacy_details;
     }
@@ -511,12 +512,25 @@ pub(crate) fn parse_config_str(user_toml: &str) -> Result<Config, ConfigError> {
         )))
         .merge(Toml::string(user_toml));
     let mut config: Config = figment.extract().map_err(ConfigError::from)?;
+    enforce_artwork_timeout_floor(&mut config);
     config.bundled_player = config.player.clone();
     config.bundled_web_player = config.web_player.clone();
     config.rebuild_merged_player();
     config.rebuild_merged_web_player();
     config.precompile_patterns();
     Ok(config)
+}
+
+fn enforce_artwork_timeout_floor(config: &mut Config) {
+    if config.cover.artwork_timeout_ms < schema::MIN_ARTWORK_TIMEOUT_MS {
+        log::warn!(
+            "cover.artwork_timeout_ms = {} is below the {} ms minimum; using {}",
+            config.cover.artwork_timeout_ms,
+            schema::MIN_ARTWORK_TIMEOUT_MS,
+            schema::MIN_ARTWORK_TIMEOUT_MS
+        );
+        config.cover.artwork_timeout_ms = schema::MIN_ARTWORK_TIMEOUT_MS;
+    }
 }
 
 fn read_legacy_template_detail_override(path: &Path) -> Option<Box<str>> {
@@ -1056,6 +1070,19 @@ icon = "user-icon"
     fn parse_config_str_accepts_valid_toml() {
         let config = parse_config_str("clear_on_pause = true\n").expect("valid toml");
         assert!(!config.template.details.is_empty(), "defaults merged in");
+    }
+
+    #[test]
+    fn artwork_timeout_is_clamped_to_the_minimum() {
+        let low = parse_config_str("[cover]\nartwork_timeout_ms = 0\n").expect("config parses");
+        assert_eq!(low.cover.artwork_timeout_ms, schema::MIN_ARTWORK_TIMEOUT_MS);
+        let below = parse_config_str("[cover]\nartwork_timeout_ms = 499\n").expect("config parses");
+        assert_eq!(
+            below.cover.artwork_timeout_ms,
+            schema::MIN_ARTWORK_TIMEOUT_MS
+        );
+        let fine = parse_config_str("[cover]\nartwork_timeout_ms = 500\n").expect("config parses");
+        assert_eq!(fine.cover.artwork_timeout_ms, 500);
     }
 
     #[test]

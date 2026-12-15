@@ -1433,14 +1433,23 @@ mod wildcard_tests {
     }
 
     #[test]
-    fn artwork_first_publication_is_opt_in() {
+    fn artwork_publication_defaults_to_the_icon() {
         let legacy: CoverConfig = toml::from_str("").unwrap();
-        assert!(!legacy.wait_for_artwork);
-        assert_eq!(legacy.artwork_timeout_ms, 10_000);
-        let enabled: CoverConfig =
-            toml::from_str("wait_for_artwork = true\nartwork_timeout_ms = 37").unwrap();
-        assert!(enabled.wait_for_artwork);
-        assert_eq!(enabled.artwork_timeout_ms, 37);
+        assert_eq!(legacy.while_artwork_loads, WhileArtworkLoads::Icon);
+        assert_eq!(legacy.artwork_timeout_ms, 3_000);
+
+        for (name, expected) in [
+            ("icon", WhileArtworkLoads::Icon),
+            ("previous", WhileArtworkLoads::Previous),
+            ("hidden", WhileArtworkLoads::Hidden),
+        ] {
+            let parsed: CoverConfig =
+                toml::from_str(&format!("while_artwork_loads = \"{name}\"")).unwrap();
+            assert_eq!(parsed.while_artwork_loads, expected);
+        }
+
+        let timeout: CoverConfig = toml::from_str("artwork_timeout_ms = 1200").unwrap();
+        assert_eq!(timeout.artwork_timeout_ms, 1_200);
     }
 
     #[test]
@@ -1597,9 +1606,9 @@ impl Default for TimeConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoverConfig {
-    /// Delay the first activity on a cache miss until artwork resolves.
+    /// What to publish while a track's cover art is still loading.
     #[serde(default)]
-    pub wait_for_artwork: bool,
+    pub while_artwork_loads: WhileArtworkLoads,
 
     #[serde(default = "default_artwork_timeout_ms")]
     pub artwork_timeout_ms: u64,
@@ -1622,8 +1631,24 @@ pub struct CoverConfig {
 }
 
 fn default_artwork_timeout_ms() -> u64 {
-    10_000
+    3_000
 }
+
+/// How a track change publishes while its cover art is still loading.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WhileArtworkLoads {
+    /// Publish at once with the player icon, then swap in the cover.
+    #[default]
+    Icon,
+    /// Keep the previous activity until the cover or the timeout.
+    Previous,
+    /// Clear the activity until the cover or the timeout.
+    Hidden,
+}
+
+/// Lowest accepted `cover.artwork_timeout_ms`.
+pub const MIN_ARTWORK_TIMEOUT_MS: u64 = 500;
 
 fn default_cover_file_names() -> Vec<String> {
     DEFAULT_COVER_FILE_NAMES
@@ -1643,7 +1668,7 @@ fn default_cover_normalize_uploads() -> bool {
 impl Default for CoverConfig {
     fn default() -> Self {
         CoverConfig {
-            wait_for_artwork: false,
+            while_artwork_loads: WhileArtworkLoads::default(),
             artwork_timeout_ms: default_artwork_timeout_ms(),
             file_names: default_cover_file_names(),
             provider: CoverProviderConfig::default(),
