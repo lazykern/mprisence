@@ -72,8 +72,61 @@ impl UpdateSnapshot {
 fn track_identity_changed(previous: &TrackFingerprint, current: &TrackFingerprint) -> bool {
     previous.track_id != current.track_id
         || previous.url != current.url
-        || previous.title != current.title
-        || previous.artists != current.artists
+        || title_changed(previous.title.as_deref(), current.title.as_deref())
+        || artists_changed(&previous.artists, &current.artists)
+}
+
+/// A player that blanks its title mid-skip still plays the same track, so an
+/// empty or missing title never counts as a change.
+fn title_changed(previous: Option<&str>, current: Option<&str>) -> bool {
+    match current.map(str::trim).filter(|title| !title.is_empty()) {
+        Some(current) => previous.map(str::trim) != Some(current),
+        None => false,
+    }
+}
+
+/// Same rule for artists: a missing or empty list keeps the previous artists.
+fn artists_changed(previous: &[String], current: &[String]) -> bool {
+    let present = |artists: &[String]| -> Vec<String> {
+        artists
+            .iter()
+            .map(|artist| artist.trim())
+            .filter(|artist| !artist.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let current = present(current);
+    if current.is_empty() {
+        return false;
+    }
+    present(previous) != current
+}
+
+/// Keep the last known title and artists when the player blanks them, so the
+/// next real value is not mistaken for a new track.
+fn inherit_blank_identity(
+    previous: Option<&TrackFingerprint>,
+    mut current: TrackFingerprint,
+) -> TrackFingerprint {
+    let Some(previous) = previous else {
+        return current;
+    };
+    if current
+        .title
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(|title| title.is_empty())
+    {
+        current.title = previous.title.clone();
+    }
+    if current
+        .artists
+        .iter()
+        .all(|artist| artist.trim().is_empty())
+    {
+        current.artists = previous.artists.clone();
+    }
+    current
 }
 
 fn resolve_status_display_type(player_config: &PlayerConfig) -> StatusDisplayType {
@@ -472,8 +525,16 @@ impl Presence {
 
     pub fn destroy_discord_client(&mut self) -> Result<(), DiscordError> {
         self.pending_artwork = None;
+        self.artwork_settled = None;
         self.artwork_art_source = None;
         self.last_player_state = None;
+        self.close_discord_connection()
+    }
+
+    /// Close the IPC connection and reset its connection flags. Publication
+    /// state is left alone: an in-place app id swap reuses the current activity
+    /// and must not look like a fresh track on the next tick.
+    fn close_discord_connection(&mut self) -> Result<(), DiscordError> {
         if let Some(client) = self.discord_client.take() {
             self.discord_activity_is_set.store(false, Ordering::Relaxed);
             self.needs_reconnection.store(false, Ordering::Relaxed);
@@ -612,20 +673,21 @@ impl Presence {
         } else {
             self.config.interval()
         };
-        let significant_change =
-            self.last_player_state
-                .as_ref()
-                .map(|previous_state| {
-                    self.last_observed_track.as_ref().is_some_and(|last| {
-                        last.title != track.title || last.artists != track.artists
-                    }) || new_state.has_significant_changes(previous_state)
-                        || new_state.has_position_jump(
-                            previous_state,
-                            Duration::from_millis(effective_interval),
-                            dbus_delay,
-                        )
-                })
-                .unwrap_or(true);
+        let significant_change = self
+            .last_player_state
+            .as_ref()
+            .map(|previous_state| {
+                self.last_observed_track.as_ref().is_some_and(|last| {
+                    title_changed(last.title.as_deref(), track.title.as_deref())
+                        || artists_changed(&last.artists, &track.artists)
+                }) || new_state.has_significant_changes(previous_state)
+                    || new_state.has_position_jump(
+                        previous_state,
+                        Duration::from_millis(effective_interval),
+                        dbus_delay,
+                    )
+            })
+            .unwrap_or(true);
 
         if !significant_change {
             trace!("Skipping Discord push - no significant changes detected");
@@ -933,10 +995,15 @@ impl Presence {
         };
         let update_snapshot = UpdateSnapshot::from_mpris(playback_status, &metadata);
         let metadata_changed = self.last_observed_track.as_ref().is_some_and(|previous| {
-            previous.title != update_snapshot.track.title
-                || previous.artists != update_snapshot.track.artists
+            title_changed(
+                previous.title.as_deref(),
+                update_snapshot.track.title.as_deref(),
+            ) || artists_changed(&previous.artists, &update_snapshot.track.artists)
         });
-        self.last_observed_track = Some(update_snapshot.track.clone());
+        self.last_observed_track = Some(inherit_blank_identity(
+            self.last_observed_track.as_ref(),
+            update_snapshot.track.clone(),
+        ));
         debug!(
             "Raw MPRIS metadata from player: {}",
             summarize_metadata_for_log(&metadata)
@@ -1011,7 +1078,7 @@ impl Presence {
             ))
         })
         .await
-        .map_err(|err| DiscordError::ActivityError(err.to_string()))?;
+        .map_err(|err| DiscordError::TaskJoin(err.to_string()))?;
 
         debug!("--- Raw MPRIS Metadata Start ---");
         if let Some(mpris_meta) = metadata_source.mpris_metadata() {
@@ -1109,7 +1176,7 @@ impl Presence {
                 "Effective Discord app id changed to {} (recycling IPC client)",
                 new_app_id
             );
-            self.destroy_discord_client()?;
+            self.close_discord_connection()?;
             self.initialize_discord_client_with_app_id(&new_app_id)?;
             self.ensure_connection()?;
         }
@@ -1182,7 +1249,7 @@ impl Presence {
             (art, cached)
         })
         .await
-        .map_err(|err| DiscordError::ActivityError(err.to_string()))?;
+        .map_err(|err| DiscordError::TaskJoin(err.to_string()))?;
         // A lookup reads the art source captured when it started. Restart it
         // when the source moved on, whether the job is still pending or
         // already finished, so a late artUrl update replaces the previous
@@ -1300,10 +1367,8 @@ impl Presence {
                 .map_err(|err| DiscordError::ActivityError(err.to_string()))
         })
         .await
-        .map_err(|err| DiscordError::ActivityError(err.to_string()))?
+        .map_err(|err| DiscordError::TaskJoin(err.to_string()))?
         .map_err(|err| {
-            self.last_player_state = None;
-            self.needs_reconnection.store(true, Ordering::Relaxed);
             if !self.error_logged.load(Ordering::Relaxed) {
                 error!("Failed to set Discord activity: {}", err);
                 self.error_logged.store(true, Ordering::Relaxed);
@@ -1528,7 +1593,10 @@ impl Presence {
         });
         let is_track_change =
             previous_track.is_some_and(|previous| track_identity_changed(previous, &current_track));
-        self.last_observed_track = Some(current_track.clone());
+        self.last_observed_track = Some(inherit_blank_identity(
+            self.last_observed_track.as_ref(),
+            current_track.clone(),
+        ));
 
         if is_track_change {
             self.last_player_state = None;
