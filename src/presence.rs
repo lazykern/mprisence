@@ -277,6 +277,57 @@ impl PendingArtwork {
     }
 }
 
+/// In-flight artwork lookup state for one player.
+struct ArtworkTracker {
+    job: Option<PendingArtwork>,
+    /// Track generation whose lookup failed or hit its deadline. Seek and
+    /// resume pushes for that generation publish at once instead of waiting
+    /// out another full timeout.
+    settled: Option<u64>,
+}
+
+impl ArtworkTracker {
+    fn new() -> Self {
+        Self {
+            job: None,
+            settled: None,
+        }
+    }
+
+    fn job_for_generation(&self, generation: u64) -> bool {
+        self.job
+            .as_ref()
+            .is_some_and(|job| job.generation == generation)
+    }
+
+    fn is_settled(&self, generation: u64) -> bool {
+        self.settled == Some(generation)
+    }
+
+    fn remember_settled(&mut self, generation: u64) {
+        self.settled = Some(generation);
+    }
+
+    /// Drop the job and its in-flight lookup. Used when the track changes or
+    /// a config reload makes the queued work obsolete.
+    fn clear(&mut self) {
+        self.job = None;
+        self.settled = None;
+    }
+}
+
+/// What the no-cover branch of a push should do, given the publication mode
+/// and the lookup state for the current track generation.
+#[derive(Debug, PartialEq, Eq)]
+enum NoCoverPush {
+    /// Publish now without cover art; the player icon shows.
+    Push,
+    /// Hold the push until the lookup resolves or the deadline passes.
+    Wait,
+    /// Clear the activity and hold the push until then.
+    ClearAndWait,
+}
+
 /// Match an artwork result against the current generation, storing its url
 /// when it carries one. The store happens before the paused/stopped early
 /// return so a cover that resolves while the player is paused still counts
@@ -337,6 +388,20 @@ fn resolution_after_track_change(
     }
 }
 
+fn decide_no_cover_push(
+    mode: WhileArtworkLoads,
+    resolution: bool,
+    lookup_settled: bool,
+) -> NoCoverPush {
+    if resolution || lookup_settled || mode == WhileArtworkLoads::Icon {
+        NoCoverPush::Push
+    } else if mode == WhileArtworkLoads::Previous {
+        NoCoverPush::Wait
+    } else {
+        NoCoverPush::ClearAndWait
+    }
+}
+
 pub struct Presence {
     player: Player,
     /// Cached identifier for the currently active player connection.
@@ -358,11 +423,8 @@ pub struct Presence {
     last_reconnect_attempt: Mutex<Instant>,
     update_generation: u64,
     artwork_ready: Arc<Notify>,
-    pending_artwork: Option<PendingArtwork>,
-    /// Track generation whose artwork lookup failed or hit its deadline.
-    /// Seek/resume pushes for that generation publish at once instead of
-    /// waiting out another full timeout.
-    artwork_settled: Option<u64>,
+    /// In-flight artwork lookup state for this player.
+    artwork: ArtworkTracker,
     /// Art source the current lookup used. `None` until a lookup starts for
     /// the generation; the inner option is the source itself, which is
     /// `None` when the lookup ignores the MPRIS art URL.
@@ -446,8 +508,7 @@ impl Presence {
             last_reconnect_attempt: Mutex::new(Instant::now()),
             update_generation: 0,
             artwork_ready,
-            pending_artwork: None,
-            artwork_settled: None,
+            artwork: ArtworkTracker::new(),
             artwork_art_source: None,
             health,
             last_resolved_cover_art: None,
@@ -524,8 +585,7 @@ impl Presence {
     }
 
     pub fn destroy_discord_client(&mut self) -> Result<(), DiscordError> {
-        self.pending_artwork = None;
-        self.artwork_settled = None;
+        self.artwork.clear();
         self.artwork_art_source = None;
         self.last_player_state = None;
         self.close_discord_connection()
@@ -588,8 +648,7 @@ impl Presence {
                 new_id.player_bus_name,
                 new_id.unique_name,
             );
-            self.pending_artwork = None;
-            self.artwork_settled = None;
+            self.artwork.clear();
             self.artwork_art_source = None;
             self.player_id = new_id;
             self.player = player;
@@ -1054,8 +1113,7 @@ impl Presence {
             changed
         };
         if track_changed {
-            self.pending_artwork = None;
-            self.artwork_settled = None;
+            self.artwork.clear();
             self.artwork_art_source = None;
             self.update_generation += 1;
         }
@@ -1187,7 +1245,7 @@ impl Presence {
         };
 
         if !player_config.allow_streaming && track_url_ref.is_some_and(utils::is_streaming_url) {
-            self.pending_artwork = None;
+            self.artwork.job = None;
             info!(
                 "Skipping Discord activity - streaming source blocked for player {}",
                 self.player.identity()
@@ -1255,7 +1313,7 @@ impl Presence {
         // already finished, so a late artUrl update replaces the previous
         // track's image instead of publishing it for this track.
         if art_source_changed(&self.artwork_art_source, &art_source) {
-            self.pending_artwork = None;
+            self.artwork.clear();
             self.artwork_art_source = None;
             self.last_resolved_cover_art = None;
         }
@@ -1287,15 +1345,12 @@ impl Presence {
         }
 
         if cover_for_push.is_some() {
-            self.pending_artwork = None;
+            self.artwork.job = None;
         } else {
             let config = self.config.cover_config();
             let generation = self.update_generation;
-            let has_pending_job = self
-                .pending_artwork
-                .as_ref()
-                .is_some_and(|job| job.generation == generation);
-            let lookup_settled = self.artwork_settled == Some(generation);
+            let has_pending_job = self.artwork.job_for_generation(generation);
+            let lookup_settled = self.artwork.is_settled(generation);
             if !has_pending_job && !lookup_settled {
                 let manager = self.cover_manager.clone();
                 let source = Arc::clone(&metadata_source);
@@ -1305,7 +1360,7 @@ impl Presence {
                     WhileArtworkLoads::Previous | WhileArtworkLoads::Hidden
                 );
                 let timeout = waits.then(|| Duration::from_millis(config.artwork_timeout_ms));
-                self.pending_artwork = Some(PendingArtwork::start(
+                self.artwork.job = Some(PendingArtwork::start(
                     generation,
                     art_decision,
                     self.artwork_ready.clone(),
@@ -1324,17 +1379,19 @@ impl Presence {
                     },
                 ));
             }
-            if !lookup_settled && resolution.is_none() {
-                match config.while_artwork_loads {
-                    WhileArtworkLoads::Icon => {}
-                    WhileArtworkLoads::Previous => return Ok(()),
-                    WhileArtworkLoads::Hidden => {
-                        self.clear_discord_activity_with_reason(&format!(
-                            "Clearing Discord activity - waiting for artwork for {}",
-                            self.player.identity()
-                        ))?;
-                        return Ok(());
-                    }
+            match decide_no_cover_push(
+                config.while_artwork_loads,
+                resolution.is_some(),
+                lookup_settled,
+            ) {
+                NoCoverPush::Push => {}
+                NoCoverPush::Wait => return Ok(()),
+                NoCoverPush::ClearAndWait => {
+                    self.clear_discord_activity_with_reason(&format!(
+                        "Clearing Discord activity - waiting for artwork for {}",
+                        self.player.identity()
+                    ))?;
+                    return Ok(());
                 }
             }
         }
@@ -1390,7 +1447,7 @@ impl Presence {
     }
 
     pub async fn publish_ready_artwork(&mut self) -> Result<(), DiscordError> {
-        let Some(job) = self.pending_artwork.as_mut() else {
+        let Some(job) = self.artwork.job.as_mut() else {
             return Ok(());
         };
         let mut keep_job = false;
@@ -1414,18 +1471,18 @@ impl Presence {
         let generation = job.generation;
         let decision = job.decision;
         if keep_job {
-            self.pending_artwork.as_mut().unwrap().fallback_published = true;
+            job.fallback_published = true;
         } else {
-            self.pending_artwork = None;
+            self.artwork.job = None;
         }
         if generation != self.update_generation {
-            self.pending_artwork = None;
+            self.artwork.job = None;
             return Ok(());
         }
         if url.is_none() {
             // Remember the failed or timed-out lookup so a seek or resume for
             // this track publishes at once instead of waiting out the timeout.
-            self.artwork_settled = Some(generation);
+            self.artwork.remember_settled(generation);
             if self.config.cover_config().while_artwork_loads == WhileArtworkLoads::Icon {
                 // The default mode never waited, so the icon is showing.
                 return Ok(());
@@ -1529,8 +1586,7 @@ impl Presence {
             "Updating presence managers for player: {}",
             self.player.identity()
         );
-        self.pending_artwork = None;
-        self.artwork_settled = None;
+        self.artwork.clear();
         self.artwork_art_source = None;
         self.template_manager = template_manager;
         self.cover_manager = cover_manager;
@@ -1600,8 +1656,7 @@ impl Presence {
 
         if is_track_change {
             self.last_player_state = None;
-            self.pending_artwork = None;
-            self.artwork_settled = None;
+            self.artwork.clear();
             self.update_generation += 1;
         }
 
@@ -1875,6 +1930,70 @@ mod tests {
     }
 
     #[test]
+    fn no_cover_push_decision_covers_each_mode() {
+        use WhileArtworkLoads::{Hidden, Icon, Previous};
+        // Fresh cache miss.
+        assert_eq!(decide_no_cover_push(Icon, false, false), NoCoverPush::Push);
+        assert_eq!(
+            decide_no_cover_push(Previous, false, false),
+            NoCoverPush::Wait
+        );
+        assert_eq!(
+            decide_no_cover_push(Hidden, false, false),
+            NoCoverPush::ClearAndWait
+        );
+        // A settled lookup (failed or timed out) publishes at once in every
+        // mode so a seek or resume does not wait out another timeout.
+        assert_eq!(decide_no_cover_push(Icon, false, true), NoCoverPush::Push);
+        assert_eq!(
+            decide_no_cover_push(Previous, false, true),
+            NoCoverPush::Push
+        );
+        assert_eq!(decide_no_cover_push(Hidden, false, true), NoCoverPush::Push);
+        // An artwork resolution publish always goes out.
+        assert_eq!(decide_no_cover_push(Icon, true, false), NoCoverPush::Push);
+        assert_eq!(
+            decide_no_cover_push(Previous, true, true),
+            NoCoverPush::Push
+        );
+        assert_eq!(decide_no_cover_push(Hidden, true, true), NoCoverPush::Push);
+    }
+
+    #[tokio::test]
+    async fn config_reload_clears_the_pending_job() {
+        let mut tracker = ArtworkTracker::new();
+        let mut token = None;
+        tracker.job = Some(PendingArtwork::start(
+            7,
+            health::ArtDecision::default(),
+            Arc::new(Notify::new()),
+            None,
+            |cancel| {
+                token = Some(cancel);
+                std::future::pending()
+            },
+        ));
+        assert!(tracker.job_for_generation(7));
+        tracker.clear();
+        assert!(tracker.job.is_none());
+        assert!(tracker.settled.is_none());
+        assert!(!tracker.job_for_generation(7));
+        // The dropped job stops its lookup without publishing anything.
+        assert!(token.unwrap().is_cancelled());
+    }
+
+    #[test]
+    fn tracker_remembers_settled_generations_until_cleared() {
+        let mut tracker = ArtworkTracker::new();
+        assert!(!tracker.is_settled(3));
+        tracker.remember_settled(3);
+        assert!(tracker.is_settled(3));
+        assert!(!tracker.is_settled(4));
+        tracker.clear();
+        assert!(!tracker.is_settled(3));
+    }
+
+    #[test]
     fn a_cover_that_resolves_while_paused_is_kept_for_the_resume() {
         let mut stored = None;
         assert_eq!(
@@ -1902,6 +2021,34 @@ mod tests {
     }
 
     #[test]
+    fn a_skipped_track_drops_its_artwork_resolution() {
+        use WhileArtworkLoads::{Hidden, Previous};
+        let resolution = Some((4, Some("https://example.test/old.jpg".to_string())));
+
+        // The poll found a track change after the lookup resolved: the new
+        // track follows the mode instead of publishing the old result, and
+        // gets a fresh lookup.
+        let dropped = resolution_after_track_change(resolution.clone(), true);
+        assert!(dropped.is_none());
+        assert_eq!(
+            decide_no_cover_push(Previous, dropped.is_some(), false),
+            NoCoverPush::Wait
+        );
+        assert_eq!(
+            decide_no_cover_push(Hidden, dropped.is_some(), false),
+            NoCoverPush::ClearAndWait
+        );
+
+        // Without a track change the result still publishes at once.
+        let kept = resolution_after_track_change(resolution, false);
+        assert!(kept.is_some());
+        assert_eq!(
+            decide_no_cover_push(Previous, kept.is_some(), false),
+            NoCoverPush::Push
+        );
+    }
+
+    #[test]
     fn tracker_restarts_the_lookup_only_when_the_art_source_changes() {
         let art = |name: &str| {
             Some(ArtSource::File(std::path::PathBuf::from(format!(
@@ -1925,6 +2072,52 @@ mod tests {
         remembered = Some(None);
         assert!(!art_source_changed(&remembered, &None));
         assert!(!art_source_changed(&remembered, &art("cover.jpg")));
+    }
+
+    #[test]
+    fn restarting_the_lookup_for_a_new_art_source_forgets_the_old_result() {
+        let art = |name: &str| {
+            Some(ArtSource::File(std::path::PathBuf::from(format!(
+                "/art/{name}"
+            ))))
+        };
+        let remembered: Option<Option<ArtSource>> = Some(art("cover.jpg"));
+        assert!(art_source_changed(&remembered, &art("next.jpg")));
+
+        // Clearing the lookup state (as a track change or config reload
+        // does) drops the remembered source and the settled generation, so
+        // the failed lookup for the old art no longer suppresses a fresh one.
+        let mut tracker = ArtworkTracker::new();
+        tracker.remember_settled(4);
+        tracker.clear();
+        assert!(!tracker.is_settled(4));
+        assert!(!art_source_changed(&None, &art("next.jpg")));
+    }
+
+    #[test]
+    fn blank_titles_and_artists_never_count_as_a_track_change() {
+        let known = track("Song", 240);
+        assert!(!title_changed(Some("Song"), Some("Song")));
+        assert!(title_changed(Some("Song"), Some("Other")));
+        assert!(!title_changed(Some("Song"), None));
+        assert!(!title_changed(Some("Song"), Some("")));
+        assert!(!title_changed(Some("Song"), Some("   ")));
+        assert!(title_changed(None, Some("Song")));
+
+        let mut blanked = known.clone();
+        blanked.title = Some("".to_string());
+        blanked.artists = Vec::new();
+        assert!(!track_identity_changed(&known, &blanked));
+        let inherited = inherit_blank_identity(Some(&known), blanked);
+        assert_eq!(inherited.title.as_deref(), Some("Song"));
+        assert_eq!(inherited.artists, known.artists);
+
+        let mut artists_only = known.clone();
+        artists_only.artists = vec!["Other".to_string()];
+        assert!(track_identity_changed(&known, &artists_only));
+        let mut blank_artists = known.clone();
+        blank_artists.artists = vec!["  ".to_string()];
+        assert!(!track_identity_changed(&known, &blank_artists));
     }
 
     fn player_config_with(app_id: &str, status_display_type: StatusDisplayType) -> PlayerConfig {
