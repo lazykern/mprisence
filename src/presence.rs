@@ -351,14 +351,11 @@ fn match_resolution(
 
 /// Whether the art source moved on since the lookup started. Plasma
 /// updates `mpris:artUrl` a few seconds after the title, so a lookup
-/// started at rollover can read the previous track's image. A lookup
-/// that never reads the art URL reports no change, and neither does a
-/// player that re-sends the same art.
+/// started at rollover can read the previous track's image. A late art
+/// URL restarts a lookup that started without one, while a player that
+/// re-sends the same art keeps the existing lookup.
 fn art_source_changed(remembered: &Option<Option<ArtSource>>, current: &Option<ArtSource>) -> bool {
     match remembered {
-        // The lookup ignores the MPRIS art URL (MusicBrainz by title and
-        // artist), so no change to it can make the lookup stale.
-        Some(None) => false,
         Some(lookup_source) => lookup_source.as_ref() != current.as_ref(),
         // No lookup has run for this generation yet.
         None => false,
@@ -2067,11 +2064,10 @@ mod tests {
         assert!(art_source_changed(&remembered, &art("next.jpg")));
         assert!(art_source_changed(&remembered, &None));
 
-        // A lookup that ignores the MPRIS art URL (MusicBrainz by title and
-        // artist) never sees a change, so a length update leaves it alone.
+        // Late local art invalidates a lookup that started without a source.
         remembered = Some(None);
         assert!(!art_source_changed(&remembered, &None));
-        assert!(!art_source_changed(&remembered, &art("cover.jpg")));
+        assert!(art_source_changed(&remembered, &art("cover.jpg")));
     }
 
     #[test]
@@ -2092,6 +2088,153 @@ mod tests {
         tracker.clear();
         assert!(!tracker.is_settled(4));
         assert!(!art_source_changed(&None, &art("next.jpg")));
+    }
+
+    #[tokio::test]
+    async fn late_local_art_replaces_an_in_flight_empty_lookup() {
+        let current = Some(ArtSource::File(std::path::PathBuf::from("/art/cover.jpg")));
+        let remembered: Option<Option<ArtSource>> = Some(None);
+        let mut tracker = ArtworkTracker::new();
+        let mut old_token = None;
+        let (send_old, receive_old) = oneshot::channel::<Option<String>>();
+        tracker.job = Some(PendingArtwork::start(
+            4,
+            health::ArtDecision::default(),
+            Arc::new(Notify::new()),
+            None,
+            |token| {
+                old_token = Some(token);
+                async move { receive_old.await.ok().flatten() }
+            },
+        ));
+
+        assert!(art_source_changed(&remembered, &current));
+        tracker.clear();
+        assert!(old_token.unwrap().is_cancelled());
+        tokio::task::yield_now().await;
+        assert!(send_old
+            .send(Some("https://example.test/stale.jpg".to_string()))
+            .is_err());
+
+        let ready = Arc::new(Notify::new());
+        let (send_new, receive_new) = oneshot::channel::<Option<String>>();
+        tracker.job = Some(PendingArtwork::start(
+            4,
+            health::ArtDecision::default(),
+            ready.clone(),
+            None,
+            |_| async move { receive_new.await.ok().flatten() },
+        ));
+        let remembered = Some(current);
+        assert!(matches!(remembered, Some(Some(ArtSource::File(_)))));
+        send_new
+            .send(Some("https://example.test/local-cover.jpg".to_string()))
+            .unwrap();
+        ready.notified().await;
+        assert_eq!(
+            tracker
+                .job
+                .as_mut()
+                .unwrap()
+                .receiver
+                .try_recv()
+                .unwrap()
+                .as_deref(),
+            Some("https://example.test/local-cover.jpg")
+        );
+    }
+
+    #[tokio::test]
+    async fn late_local_art_replaces_a_settled_empty_lookup() {
+        let current = Some(ArtSource::File(std::path::PathBuf::from("/art/cover.jpg")));
+        let remembered: Option<Option<ArtSource>> = Some(None);
+        let mut tracker = ArtworkTracker::new();
+        tracker.remember_settled(4);
+
+        assert!(art_source_changed(&remembered, &current));
+        tracker.clear();
+        assert!(!tracker.is_settled(4));
+        assert!(!tracker.job_for_generation(4));
+
+        let ready = Arc::new(Notify::new());
+        tracker.job = Some(PendingArtwork::start(
+            4,
+            health::ArtDecision::default(),
+            ready.clone(),
+            None,
+            move |_| async move {
+                assert!(matches!(current, Some(ArtSource::File(_))));
+                Some("https://example.test/local-cover.jpg".to_string())
+            },
+        ));
+        ready.notified().await;
+        assert_eq!(
+            tracker
+                .job
+                .as_mut()
+                .unwrap()
+                .receiver
+                .try_recv()
+                .unwrap()
+                .as_deref(),
+            Some("https://example.test/local-cover.jpg")
+        );
+    }
+
+    #[tokio::test]
+    async fn resent_local_art_keeps_the_existing_lookup() {
+        let current = Some(ArtSource::File(std::path::PathBuf::from("/art/cover.jpg")));
+        let remembered = Some(current.clone());
+        let mut tracker = ArtworkTracker::new();
+        let mut token = None;
+        let (_send_url, receive_url) = oneshot::channel::<Option<String>>();
+        tracker.job = Some(PendingArtwork::start(
+            4,
+            health::ArtDecision::default(),
+            Arc::new(Notify::new()),
+            None,
+            |cancel| {
+                token = Some(cancel);
+                async move { receive_url.await.ok().flatten() }
+            },
+        ));
+
+        if art_source_changed(&remembered, &current) {
+            tracker.clear();
+        }
+        assert!(tracker.job_for_generation(4));
+        assert!(!token.unwrap().is_cancelled());
+    }
+
+    #[test]
+    fn no_late_art_keeps_a_settled_empty_lookup() {
+        let remembered: Option<Option<ArtSource>> = Some(None);
+        let mut tracker = ArtworkTracker::new();
+        tracker.remember_settled(4);
+
+        if art_source_changed(&remembered, &None) {
+            tracker.clear();
+        }
+        assert!(tracker.is_settled(4));
+    }
+
+    #[test]
+    fn late_web_art_keeps_the_direct_url_fast_path() {
+        let url = "https://example.test/cover.jpg";
+        let current = Some(ArtSource::Url(url.to_string()));
+        let remembered: Option<Option<ArtSource>> = Some(None);
+
+        assert!(art_source_changed(&remembered, &current));
+        let direct_cover = Some(url)
+            .filter(|url| CoverManager::is_direct_url_allowed(url))
+            .map(str::to_owned);
+        assert_eq!(direct_cover.as_deref(), Some(url));
+
+        let remembered = Some(current.clone());
+        assert!(!art_source_changed(&remembered, &current));
+        assert!(!CoverManager::is_direct_url_allowed(
+            "file:///art/cover.jpg"
+        ));
     }
 
     #[test]
