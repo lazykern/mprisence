@@ -70,6 +70,15 @@ generate_srcinfo() {
     (cd "$pkgbuild_dir" && makepkg --printsrcinfo > .SRCINFO)
 }
 
+sync_version() {
+    local pkgbuild="$1"
+    local version="$2"
+
+    if ! grep -qxF "pkgver=${version}" "$pkgbuild"; then
+        sed -i "s/^pkgver=.*/pkgver=${version}/; s/^pkgrel=.*/pkgrel=1/" "$pkgbuild"
+    fi
+}
+
 prepare_repo() {
     local package_name="$1"
     local repo_dir="$2"
@@ -99,6 +108,8 @@ publish_repo() {
     local package_name="$1"
     local repo_dir="$2"
     shift 2
+    local pkgrel
+    pkgrel=$(sed -n 's/^pkgrel=//p' "$repo_dir/PKGBUILD")
 
     git -C "$repo_dir" diff --check
 
@@ -115,9 +126,9 @@ publish_repo() {
 
     git -C "$repo_dir" add -- "$@"
     git -C "$repo_dir" diff --cached --check
-    git -C "$repo_dir" commit -m "Update to version $VERSION"
+    git -C "$repo_dir" commit -m "Update to version ${VERSION}-${pkgrel}"
     git -C "$repo_dir" push
-    print "Successfully published ${package_name} version $VERSION"
+    print "Successfully published ${package_name} version ${VERSION}-${pkgrel}"
 }
 
 # Get the current version from Cargo.toml
@@ -160,8 +171,8 @@ fi
 
 # Sync version across package files
 print "Syncing version ${VERSION} to PKGBUILD..."
-sed -i "s/^pkgver=.*/pkgver=${VERSION}/" packaging/arch/release/PKGBUILD
-sed -i "s/^pkgver=.*/pkgver=${TAG}/" "$BIN_TEMPLATE/PKGBUILD"
+sync_version packaging/arch/release/PKGBUILD "$VERSION"
+sync_version "$BIN_TEMPLATE/PKGBUILD" "$TAG"
 
 mkdir -p "$BIN_WORK_DIR" "$BIN_SOURCE_DIR"
 cp "$BIN_TEMPLATE/PKGBUILD" "$BIN_WORK_DIR/PKGBUILD"
