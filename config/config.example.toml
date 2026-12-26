@@ -212,7 +212,7 @@
 
 # When true, uploads go to the temporary Litterbox service rather than Catbox itself.
 # Valid values for litter_hours are 1, 12, 24, or 72 hours. Anything else is clamped to 24.
-# use_litter = true
+# use_litter = false
 # litter_hours = 24
 
 # ------------------

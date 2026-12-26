@@ -104,7 +104,7 @@ const DEFAULT_COVER_CACHE_MAX_SIZE_MB: u64 = 32;
 const DEFAULT_COVER_CACHE_MAX_ENTRIES: usize = 8192;
 const DEFAULT_COVER_CACHE_TTL_HOURS: u64 = 24;
 const DEFAULT_MUSICBRAINZ_MIN_SCORE: u8 = 95;
-const DEFAULT_CATBOX_USE_LITTER: bool = true;
+const DEFAULT_CATBOX_USE_LITTER: bool = false;
 const DEFAULT_CATBOX_LITTER_HOURS: u8 = 24;
 
 macro_rules! normalized_map_serde {
@@ -1143,13 +1143,13 @@ mod wildcard_tests {
     }
 
     #[test]
-    fn cover_defaults_prefer_catbox_with_litter() {
+    fn cover_defaults_prefer_catbox() {
         let cfg = Config::default();
         assert_eq!(
             cfg.cover.provider.provider,
             vec!["catbox".to_string(), "musicbrainz".to_string()]
         );
-        assert!(cfg.cover.provider.catbox.use_litter);
+        assert!(!cfg.cover.provider.catbox.use_litter);
         assert_eq!(cfg.cover.provider.catbox.litter_hours, 24);
     }
 

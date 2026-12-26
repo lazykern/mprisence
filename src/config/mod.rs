@@ -762,7 +762,7 @@ mod tests {
     }
 
     #[test]
-    fn bundled_defaults_prefer_catbox_with_litter() {
+    fn bundled_defaults_prefer_catbox() {
         let temp_dir = temp_config_dir();
         let config_path = temp_dir.join("missing-config.toml");
 
@@ -771,10 +771,24 @@ mod tests {
             config.cover.provider.provider,
             vec!["catbox".to_string(), "musicbrainz".to_string()]
         );
-        assert!(config.cover.provider.catbox.use_litter);
+        assert!(!config.cover.provider.catbox.use_litter);
         assert_eq!(config.cover.provider.catbox.litter_hours, 24);
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn user_can_enable_catbox_litter_override() {
+        let config = parse_config_str(
+            r#"
+[cover.provider.catbox]
+use_litter = true
+"#,
+        )
+        .expect("config should load");
+
+        assert!(config.cover.provider.catbox.use_litter);
+        assert_eq!(config.cover.provider.catbox.litter_hours, 24);
     }
 
     #[test]

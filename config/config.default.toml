@@ -49,7 +49,7 @@ expiration = 86400
 min_score = 100
 
 [cover.provider.catbox]
-use_litter = true
+use_litter = false
 litter_hours = 24
 
 [player]
