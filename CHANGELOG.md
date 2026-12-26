@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.10.1] - 2026-12-26
+
+### Changed
+
+- Default `cover.provider.catbox.use_litter` to `false`, so Catbox uploads go
+  to regular Catbox instead of temporary Litterbox unless enabled.
+
+### Fixed
+
+- Restart artwork lookups when a local `file://` cover URL arrives after a
+  track's initial update had no art URL.
+
 ## [1.10.0] - 2026-12-15
 
 ### Added
