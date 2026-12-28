@@ -361,7 +361,8 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 [[package]]
 name = "catbox-rs"
 version = "0.9.3"
-source = "git+https://github.com/lazykern/catbox-rs?branch=rustls-only#c5421250ad3646b49347a31fcd93f14e719b9aa6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e8d7231acaaa37475fba4ee4a24d6c12f1c9586c7a13f4ff58f282cac4aad8df"
 dependencies = [
  "anyhow",
  "clap",
