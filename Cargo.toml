@@ -55,7 +55,7 @@ lofty = "0.25.4"
 semver = "1.0.28"
 walkdir = "2.5.0"
 regex = "1"
-catbox = "0.8.2"
+catbox = { package = "catbox-rs", version = "0.9.3", git = "https://github.com/lazykern/catbox-rs", branch = "rustls-only", default-features = false, features = ["rustls-tls"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 mpris-server = { version = "0.10", default-features = false, features = ["tokio"] }
 toml_edit = "0.25.15"
