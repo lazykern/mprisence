@@ -445,6 +445,10 @@ rm -rf ~/.cache/mprisence/cover_art
 
 Then verify provider config and metadata quality.
 
+### Snap Discord
+
+Snap Discord needs no setup. If you switched to it from another Discord package and the activity stays hidden, restart your computer to clear the old socket file.
+
 ### Flatpak Discord clients
 
 If you use Vesktop Flatpak, native IPC may need extra setup. See Vesktop guide for native applications:

@@ -596,6 +596,9 @@ impl Presence {
             self.discord_activity_is_set.store(false, Ordering::Relaxed);
             self.needs_reconnection.store(false, Ordering::Relaxed);
             *self.last_effective_app_id.lock() = None;
+            if self.needs_initial_connection.load(Ordering::Relaxed) {
+                return Ok(());
+            }
             debug!(
                 "Closing Discord connection for player: {}",
                 self.player.identity()

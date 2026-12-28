@@ -81,6 +81,7 @@ pub struct Mprisence {
     /// Last seen deduplication selection for identities that currently expose
     /// multiple bus names.
     dedup_selection: HashMap<SmolStr, DedupSelection>,
+    discord_socket: Option<discord::IpcSocket>,
     template_manager: Arc<template::TemplateManager>,
     cover_manager: Arc<CoverManager>,
     artwork_ready: Arc<Notify>,
@@ -110,6 +111,7 @@ impl Mprisence {
         Ok(Self {
             media_players: HashMap::new(),
             dedup_selection: HashMap::new(),
+            discord_socket: None,
             template_manager,
             cover_manager,
             artwork_ready: Arc::new(Notify::new()),
@@ -180,19 +182,30 @@ impl Mprisence {
         Ok(())
     }
 
+    fn destroy_discord_clients(&mut self) {
+        for presence in self.media_players.values_mut() {
+            if let Err(e) = presence.destroy_discord_client() {
+                warn!("Failed to destroy Discord client: {}", e);
+            }
+        }
+    }
+
     pub async fn update(&mut self) -> Result<(), MprisenceError> {
         trace!("Starting Discord presence update cycle");
 
         let discord_running = discord::is_discord_running();
         if !discord_running {
             trace!("Discord is not running, destroying all Discord clients");
-            for presence in self.media_players.values_mut() {
-                if let Err(e) = presence.destroy_discord_client() {
-                    warn!("Failed to destroy Discord client: {}", e);
-                }
-            }
+            self.destroy_discord_clients();
+            self.discord_socket = None;
             return Ok(());
         }
+        let socket = discord::current_socket();
+        if self.discord_socket.is_some() && socket.is_some() && socket != self.discord_socket {
+            info!("Discord IPC socket changed, reconnecting");
+            self.destroy_discord_clients();
+        }
+        self.discord_socket = socket;
 
         trace!("Scanning for active media players");
 
