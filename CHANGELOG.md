@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.10.3] - 2026-12-29
+
+### Fixed
+
+- The `.deb` and `.tar.gz` run on Debian 12, Ubuntu 22.04 and Linux Mint 21.
+  They are now built on Ubuntu 22.04 and need glibc 2.34 instead of 2.39
+  ([#122](https://github.com/lazykern/mprisence/pull/122)).
+
 ## [1.10.2] - 2026-12-28
 
 ### Changed
