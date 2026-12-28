@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.11.0] - 2026-12-29
+
+### Added
+
+- Add `anitomy` values to templates, such as `anitomy.title` and
+  `anitomy.episode`, read from the file names of anime and other videos
+  ([#55](https://github.com/lazykern/mprisence/issues/55)). Default templates
+  are unchanged.
+
+### Fixed
+
+- Find Discord installed from Snap
+  ([#65](https://github.com/lazykern/mprisence/issues/65)).
+- Show the activity again after Discord restarts without waiting for the next
+  track change.
+
 ## [1.10.3] - 2026-12-29
 
 ### Fixed
