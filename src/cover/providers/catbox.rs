@@ -68,7 +68,7 @@ impl CatboxProvider {
                     CoverArtError::provider_error(self.provider_label(), &format!("{e}"))
                 })?
         } else {
-            let hash = self.config.user_hash.clone();
+            let hash = self.config.user_hash.clone().unwrap_or_default();
             file::from_file(path_str.clone(), hash)
                 .await
                 .map_err(|e| CoverArtError::provider_error("catbox", &format!("{e}")))?

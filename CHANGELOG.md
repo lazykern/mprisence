@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.10.2] - 2026-12-28
+
+### Changed
+
+- Catbox and ImgBB uploads use rustls and trust the Mozilla root certificates
+  built into the binary instead of the system certificate store.
+
+### Fixed
+
+- Release binaries no longer need the system OpenSSL, so mprisence starts on
+  Debian Trixie and other systems without OpenSSL 4
+  ([#120](https://github.com/lazykern/mprisence/issues/120)).
+- The `.deb` declares the libraries it needs, including glibc 2.39 or newer.
+
 ## [1.10.1] - 2026-12-26
 
 ### Changed
