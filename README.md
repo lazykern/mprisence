@@ -191,6 +191,31 @@ Reference files:
 - `[activity_type]` and `[time]` - Discord display behavior
 - `[cover.provider]` - cover-art sources
 
+### Video file names
+
+[anitomy](https://github.com/erengy/anitomy) reads anime and other video file
+names. To show `Toradora! - Episode 01` instead of the file name, set one line.
+Songs keep their normal title.
+
+```toml
+[template]
+details = "{{{anitomy_display}}}"
+```
+
+For your own layout, the `anitomy` object has `title`, `season`, `episode`,
+`episode_title`, `year`, `release_group` and `video_resolution`.
+
+```toml
+[template]
+details = "{{#if anitomy}}{{{anitomy.title}}}{{else}}{{{title}}}{{/if}}"
+state = "{{#if anitomy}}{{#if anitomy.episode}}Episode {{{anitomy.episode}}}{{/if}}{{else}}{{{artist_display}}}{{/if}}"
+```
+
+Some names are read wrongly. A number in a film name, such as "Apollo 13", can
+be read as an episode.
+
+### Player presets
+
 Player preset keys are stable names. `match_patterns` selects the MPRIS
 sources they apply to. Unscoped patterns match either normalized identity or
 canonical bus name; `identity:` and `bus:` restrict the target:

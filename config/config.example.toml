@@ -32,6 +32,10 @@
 [template]
 # First line in Discord presence
 # details = "{{{title}}}"
+# anitomy (https://github.com/erengy/anitomy) reads anime and other video file
+# names. For video files this shows "Show Name - Episode 05", and songs keep
+# their normal title.
+# details = "{{{anitomy_display}}}"
 
 # Second line in Discord presence
 # state = "{{{artist_display}}}"
@@ -62,6 +66,18 @@
 #   Example: {{#with (regex_captures pattern="^(?<name>.+) Desktop$" on=player)}}{{name}}{{/with}}
 #
 # Available template variables:
+# Video File Names (read by anitomy):
+#   {{{anitomy_display}}}    - "Title - Episode 01", "Title - S02E05" or the film
+#                              title. Everything else shows {{{title}}}.
+#   {{{anitomy}}}            - title, season, episode, episode_title, year,
+#                              release_group and video_resolution
+#   Example with the anitomy object:
+# details = "{{#if anitomy}}{{{anitomy.title}}}{{else}}{{{title}}}{{/if}}"
+# state = "{{#if anitomy}}{{#if anitomy.episode}}Episode {{{anitomy.episode}}}{{/if}}{{else}}{{{artist_display}}}{{/if}}"
+#
+#   Some names are read wrongly. A number in a film name, such as "Apollo 13",
+#   can be read as an episode.
+#
 # Core Metadata:
 #   {{{title}}}              - Track title
 #   {{{artists}}}            - Track artists (as array)

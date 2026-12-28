@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use crate::player::Player;
 use crate::{
-    config::ConfigManager, error::TemplateError, metadata::MediaMetadata,
+    anitomy::Anitomy, config::ConfigManager, error::TemplateError, metadata::MediaMetadata,
     player::canonical_player_bus_name, utils::format_playback_status_icon,
 };
 
@@ -22,6 +22,11 @@ pub struct RenderContext {
     pub status_icon: Option<String>,
     pub volume: Option<f64>,
 
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anitomy: Option<Anitomy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anitomy_display: Option<String>,
+
     #[serde(flatten)]
     pub metadata: MediaMetadata,
 }
@@ -33,17 +38,38 @@ impl RenderContext {
         metadata: MediaMetadata,
         name_override: Option<&str>,
     ) -> Self {
-        let status = Some(format!("{:?}", playback_status));
-        let status_icon = Some(format_playback_status_icon(playback_status).to_string());
-
-        Self {
-            player: name_override
+        Self::from_parts(
+            name_override
                 .unwrap_or_else(|| player.identity())
                 .to_string(),
-            player_bus_name: canonical_player_bus_name(player.bus_name()),
-            status,
-            status_icon,
-            volume: player.get_volume().ok(),
+            canonical_player_bus_name(player.bus_name()),
+            playback_status,
+            player.get_volume().ok(),
+            metadata,
+        )
+    }
+
+    fn from_parts(
+        player: String,
+        player_bus_name: String,
+        playback_status: PlaybackStatus,
+        volume: Option<f64>,
+        metadata: MediaMetadata,
+    ) -> Self {
+        let anitomy = Anitomy::from_metadata(&metadata);
+        let anitomy_display = anitomy
+            .as_ref()
+            .map(Anitomy::display)
+            .or_else(|| metadata.title.clone());
+
+        Self {
+            player,
+            player_bus_name,
+            status: Some(format!("{:?}", playback_status)),
+            status_icon: Some(format_playback_status_icon(playback_status).to_string()),
+            volume,
+            anitomy,
+            anitomy_display,
             metadata,
         }
     }
@@ -174,8 +200,15 @@ impl TemplateManager {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
+    use mpris::{Metadata, MetadataValue, PlaybackStatus};
+
     use super::{RenderContext, TemplateManager};
-    use crate::{error::TemplateError, metadata::MediaMetadata};
+    use crate::{
+        error::TemplateError,
+        metadata::{MediaMetadata, MetadataSource},
+    };
 
     fn test_context() -> RenderContext {
         RenderContext {
@@ -184,6 +217,8 @@ mod tests {
             status: Some("Playing".into()),
             status_icon: Some(">".into()),
             volume: Some(0.5),
+            anitomy: None,
+            anitomy_display: None,
             metadata: MediaMetadata {
                 title: Some("Song Title".into()),
                 artist_display: Some("Artist Name".into()),
@@ -258,6 +293,263 @@ mod tests {
             .expect("regex captures helper should render");
 
         assert_eq!(rendered, "Spotify");
+    }
+
+    const DISPLAY: &str = "{{anitomy_display}}";
+    const FIELDS: &str = "{{#with anitomy}}{{title}}|{{season}}|{{episode}}|{{episode_title}}|\
+        {{year}}|{{release_group}}|{{video_resolution}}{{else}}no video{{/with}}";
+
+    fn mpris_context(entries: &[(&str, &str)]) -> RenderContext {
+        let data: HashMap<String, MetadataValue> = entries
+            .iter()
+            .map(|&(key, value)| {
+                let value = if key == "xesam:artist" {
+                    MetadataValue::Array(vec![MetadataValue::String(value.into())])
+                } else {
+                    MetadataValue::String(value.into())
+                };
+                (key.to_string(), value)
+            })
+            .collect();
+        let metadata = MetadataSource::from_mpris_with_override(Metadata::from(data), None)
+            .to_media_metadata();
+        RenderContext::from_parts(
+            "mpv".into(),
+            "mpv".into(),
+            PlaybackStatus::Playing,
+            None,
+            metadata,
+        )
+    }
+
+    #[track_caller]
+    fn render(template: &str, context: &RenderContext) -> String {
+        TemplateManager::new_raw(template, "", "", "")
+            .expect("template manager should initialize")
+            .render("details", context)
+            .expect("template should render")
+    }
+
+    fn title_context(title: &str) -> RenderContext {
+        mpris_context(&[("xesam:title", title)])
+    }
+
+    #[track_caller]
+    fn assert_video(name: &str, display: &str, fields: &str) {
+        let context = title_context(name);
+        assert_eq!(render(DISPLAY, &context), display, "{name}");
+        assert_eq!(render(FIELDS, &context), fields, "{name}");
+    }
+
+    #[track_caller]
+    fn assert_unchanged(entries: &[(&str, &str)]) {
+        let context = mpris_context(entries);
+        let title = context.metadata.title.clone().unwrap_or_default();
+        assert_eq!(render(DISPLAY, &context), title, "{entries:?}");
+        assert_eq!(render(FIELDS, &context), "no video", "{entries:?}");
+    }
+
+    #[test]
+    fn anitomy_display_reads_release_file_names() {
+        let toradora =
+            "[TaigaSubs]_Toradora!_(2008)_-_01v2_-_Tiger_and_Dragon_[1280x720_H.264_FLAC][1234ABCD]";
+        let cases = [
+            (
+                toradora,
+                "Toradora! - Episode 01",
+                "Toradora!||01|Tiger and Dragon|2008|TaigaSubs|1280x720",
+            ),
+            (
+                "Show Name S02E05 1080p",
+                "Show Name - S02E05",
+                "Show Name|02|05||||1080p",
+            ),
+            (
+                "Kimi no Na wa (2016) [1080p]",
+                "Kimi no Na wa",
+                "Kimi no Na wa||||2016||1080p",
+            ),
+            (
+                "[Group] Show Name - 01-02 [720p]",
+                "Show Name - Episode 01-02",
+                "Show Name||01-02|||Group|720p",
+            ),
+            (
+                "[サブ] 進撃の巨人 - 05 [720p]",
+                "進撃の巨人 - Episode 05",
+                "進撃の巨人||05|||サブ|720p",
+            ),
+            (
+                "進撃の巨人 第05話",
+                "進撃の巨人 - Episode 05",
+                "進撃の巨人||05||||",
+            ),
+        ];
+        for (stem, display, fields) in cases {
+            assert_video(&format!("{stem}.mkv"), display, fields);
+            assert_unchanged(&[("xesam:title", stem)]);
+        }
+        assert_video("Show - 05.ogv", "Show - Episode 05", "Show||05||||");
+        assert_video("Show - 05.MKV", "Show - Episode 05", "Show||05||||");
+    }
+
+    #[test]
+    fn anitomy_display_joins_several_episodes() {
+        let cases = [
+            ("Show - 01-03.mkv", "Show - Episode 01-03"),
+            ("Show - 01~12.mkv", "Show - Episode 01-12"),
+            ("Show - 01 & 03.mkv", "Show - Episode 01-03"),
+            ("Show - 01+02.mkv", "Show - Episode 01-02"),
+            ("Show - 01v2-04.mkv", "Show - Episode 01-04"),
+            ("Show S01E01-E03.mkv", "Show - S01E01-03"),
+            ("Show - 01 (13).mkv", "Show - Episode 01"),
+        ];
+        for (name, display) in cases {
+            assert_eq!(render(DISPLAY, &title_context(name)), display, "{name}");
+        }
+    }
+
+    #[test]
+    fn anitomy_display_prefers_the_local_file_name() {
+        let vlc = mpris_context(&[("xesam:url", "file:///videos/Show%20Name%20-%2005.mkv")]);
+        assert_eq!(render(DISPLAY, &vlc), "Show Name - Episode 05");
+
+        let japanese = mpris_context(&[(
+            "xesam:url",
+            "file:///videos/%E9%80%B2%E6%92%83%E3%81%AE%E5%B7%A8%E4%BA%BA%20-%2005.mkv",
+        )]);
+        assert_eq!(render(DISPLAY, &japanese), "進撃の巨人 - Episode 05");
+
+        let tagged = mpris_context(&[
+            ("xesam:title", "Tiger and Dragon"),
+            ("xesam:url", "file:///videos/Toradora!%20-%2001.mkv"),
+        ]);
+        assert_eq!(render(DISPLAY, &tagged), "Toradora! - Episode 01");
+        assert_eq!(render("{{title}}", &tagged), "Tiger and Dragon");
+
+        let stream = mpris_context(&[
+            ("xesam:title", "Show - 05.mkv"),
+            ("xesam:url", "http://example.test/stream?id=1"),
+        ]);
+        assert_eq!(render(DISPLAY, &stream), "Show - Episode 05");
+    }
+
+    #[test]
+    fn anitomy_display_keeps_the_title_for_everything_else() {
+        for title in [
+            "Bohemian Rhapsody",
+            "Song 2",
+            "Blink - 182",
+            "Blue Monday 88",
+            "01 - Song.flac",
+            "01 - Song.mkv",
+            "S01E01 - Pilot.mkv",
+            ".mkv",
+            "",
+        ] {
+            assert_unchanged(&[("xesam:title", title)]);
+        }
+        assert_unchanged(&[
+            ("xesam:title", "Blink - 182"),
+            ("xesam:url", "file:///music/01%20-%20Song.flac"),
+        ]);
+        assert_unchanged(&[
+            ("xesam:title", "Blue Monday 88"),
+            ("xesam:url", "https://example.test/Show%20-%2005.mkv"),
+        ]);
+        assert_unchanged(&[
+            ("xesam:title", "Song - 05.mp4"),
+            ("xesam:artist", "Band"),
+            ("xesam:url", "file:///videos/Song%20-%2005.mp4"),
+        ]);
+        assert_unchanged(&[]);
+        assert_eq!(
+            render(
+                "{{#if anitomy_display}}set{{else}}absent{{/if}}",
+                &mpris_context(&[])
+            ),
+            "absent"
+        );
+    }
+
+    #[test]
+    fn anitomy_display_survives_odd_input() {
+        let units = [
+            "a", "a ", "- ", "01 - ", "S01E01 ", "[", "]", "(1)", ". ", "漢", "第1話", "😀 ",
+            "e\u{301}", "\u{202e}", "\0", "_", "~&+", "%", "%FF", "/",
+        ];
+        let mut names: Vec<String> = units
+            .iter()
+            .flat_map(|unit| [1, 3, 40, 200, 2_000, 200_000].map(|count| unit.repeat(count)))
+            .collect();
+
+        let alphabet: Vec<char> = "ab SEPv0123456789 []()._-~&+#'!%/第話期漢字é😀.mkv\0\n"
+            .chars()
+            .collect();
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        for _ in 0..3_000 {
+            let mut next = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed as usize
+            };
+            let length = next() % 200;
+            names.push(
+                (0..length)
+                    .map(|_| alphabet[next() % alphabet.len()])
+                    .collect(),
+            );
+        }
+
+        let manager = TemplateManager::new_raw(FIELDS, DISPLAY, "", "")
+            .expect("template manager should initialize");
+        let started = std::time::Instant::now();
+        for name in &names {
+            let url = format!("file:///videos/{name}.mkv");
+            for context in [
+                title_context(&format!("{name}.mkv")),
+                mpris_context(&[("xesam:url", &url)]),
+            ] {
+                for template in ["details", "state"] {
+                    manager
+                        .render(template, &context)
+                        .expect("odd input should render");
+                }
+            }
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
+    }
+
+    #[test]
+    fn documented_anitomy_examples_render() {
+        let examples: Vec<toml::Table> = include_str!("../config/config.example.toml")
+            .lines()
+            .filter_map(|line| line.strip_prefix("# "))
+            .filter(|line| line.starts_with("details = ") || line.starts_with("state = "))
+            .filter(|line| line.contains("anitomy"))
+            .map(|line| line.parse().expect("example should be valid TOML"))
+            .collect();
+        let episode = title_context("[Group] Show Name - 05 [720p].mkv");
+        let film = title_context("Kimi no Na wa (2016).mkv");
+        let song = mpris_context(&[("xesam:title", "Song 2"), ("xesam:artist", "Blur")]);
+        let cases = [
+            (
+                0,
+                "details",
+                ["Show Name - Episode 05", "Kimi no Na wa", "Song 2"],
+            ),
+            (1, "details", ["Show Name", "Kimi no Na wa", "Song 2"]),
+            (2, "state", ["Episode 05", "", "Blur"]),
+        ];
+
+        assert_eq!(examples.len(), cases.len());
+        for (index, key, expected) in cases {
+            let template = examples[index][key].as_str().expect("template string");
+            for (context, expected) in [&episode, &film, &song].into_iter().zip(expected) {
+                assert_eq!(render(template, context), expected, "{template}");
+            }
+        }
     }
 
     #[test]
