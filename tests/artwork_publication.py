@@ -315,6 +315,17 @@ provider = []
         (root / "hidden-socket").rename(socket_path)
         player.change("Cached")
         watcher.expect("Cached", base + "/Cached")
+        watcher.settle()
+
+        # A restarted Discord binds a new socket, and the track does not change.
+        socket_path.unlink()
+        restarted = socket.socket(socket.AF_UNIX)
+        restarted.bind(str(socket_path))
+        restarted.listen()
+        threading.Thread(
+            target=discord, args=(restarted, watcher.frames), daemon=True
+        ).start()
+        watcher.expect("Cached", base + "/Cached")
     finally:
         release.set()
         proc.terminate()
