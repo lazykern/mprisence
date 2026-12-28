@@ -1,44 +1,43 @@
 #!/bin/bash
-set -e
+set -euo pipefail
 
-# Ensure the script is run from the project root
-if [ ! -f "Cargo.toml" ]; then
-    echo "Error: This script must be run from the root of the project" >&2
-    exit 1
-fi
+fail() { echo "Error: $1" >&2; exit 1; }
 
-# Check for dependencies
-command -v cargo >/dev/null 2>&1 || { echo "Error: cargo is required but not installed." >&2; exit 1; }
-command -v cargo-deb >/dev/null 2>&1 || { echo "Error: cargo-deb is required but not installed. Please run 'cargo install cargo-deb'" >&2; exit 1; }
+[ -f Cargo.toml ] || fail "This script must be run from the root of the project"
+command -v docker >/dev/null 2>&1 || fail "Docker is required to build the release packages"
+docker info >/dev/null 2>&1 || fail "Docker is not running or this user cannot reach it"
 
 VERSION=$(grep '^version = ' Cargo.toml | cut -d '"' -f 2)
-DIST_DIR="dist"
+DIST_DIR="$PWD/dist"
+CACHE_DIR="$PWD/.package-cache"
+IMAGE=mprisence-package
 
 echo "--- Packaging mprisence version ${VERSION} ---"
 
-# Create dist directory
-mkdir -p "${DIST_DIR}"
+mkdir -p "$DIST_DIR" "$CACHE_DIR"
+rm -f "$DIST_DIR/mprisence-v${VERSION}-x86_64-unknown-linux-gnu.tar.gz"{,.sha256} \
+    "$DIST_DIR/mprisence_${VERSION}-"*_amd64.deb{,.sha256}
 
-# 1. Build the release binary
-echo
-echo "--- Building release binary... ---"
-cargo build --release
+docker build --platform linux/amd64 -t "$IMAGE" packaging
 
-# 2. Create the .tar.gz archive
-echo
-echo "--- Creating binary archive... ---"
-ARCHIVE_NAME="mprisence-v${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
-tar -C target/release -czvf "${ARCHIVE_NAME}" mprisence
-mv "${ARCHIVE_NAME}" "${DIST_DIR}/"
-echo "Archive created at: $(pwd)/${DIST_DIR}/${ARCHIVE_NAME}"
+# build.rs reads the commit, and a worktree keeps its git data outside the project
+git_mount=()
+if git_dir=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null); then
+    git_mount=(-v "$git_dir:$git_dir:ro")
+fi
 
-# 3. Build the .deb package
-echo
-echo "--- Building Debian package... ---"
-cargo deb --output "${DIST_DIR}/"
-echo "Debian package created in: $(pwd)/${DIST_DIR}/"
-
+docker run --rm --init --platform linux/amd64 \
+    --user "$(id -u):$(id -g)" \
+    -e HOME=/tmp \
+    -e CARGO_HOME=/cache/cargo \
+    -e CARGO_TARGET_DIR=/cache/target \
+    -v "$PWD:$PWD:ro" \
+    "${git_mount[@]}" \
+    -v "$CACHE_DIR:/cache" \
+    -v "$DIST_DIR:/out" \
+    -w "$PWD" \
+    "$IMAGE" packaging/build-in-container.sh "$VERSION"
 
 echo
 echo "--- Packaging complete! ---"
-echo "Find your packages in the '${DIST_DIR}' directory."
+echo "Find your packages in $DIST_DIR"

@@ -91,10 +91,10 @@ nix profile install nixpkgs#mprisence
 
 #### Debian / Ubuntu
 
-Download `.deb` from [GitHub Releases](https://github.com/lazykern/mprisence/releases), then:
+Releases after 1.10.2 need Debian 12, Ubuntu 22.04, Linux Mint 21 or newer. Download `.deb` from [GitHub Releases](https://github.com/lazykern/mprisence/releases), then:
 
 ```bash
-sudo dpkg -i /path/to/mprisence_*.deb
+sudo apt install ./mprisence_*.deb
 ```
 
 #### crates.io
@@ -366,6 +366,10 @@ cargo build --release -p mprisence
 ./target/release/mprisence web install
 cd extension && npm install && npm run build:firefox
 ```
+
+### Release packages
+
+`./packaging/package.sh` builds the `.deb` and `.tar.gz` into `dist/` inside an Ubuntu 22.04 container, so it needs Docker.
 
 ### Repository layout
 
