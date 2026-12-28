@@ -231,22 +231,17 @@ status_display_type = "details"
 ### Video file names
 
 [anitomy](https://github.com/erengy/anitomy) reads anime and other video file
-names. To show `Toradora! - Episode 01` instead of the file name, set one line.
-Songs keep their normal title.
-
-```toml
-[template]
-details = "{{{anitomy_display}}}"
-```
-
-For your own layout, the `anitomy` object has `title`, `season`, `episode`,
-`episode_title`, `year`, `release_group` and `video_resolution`.
+names. These two lines show the title and episode of a video file, and songs
+keep their normal title and artist.
 
 ```toml
 [template]
 details = "{{#if anitomy}}{{{anitomy.title}}}{{else}}{{{title}}}{{/if}}"
-state = "{{#if anitomy}}{{#if anitomy.episode}}Episode {{{anitomy.episode}}}{{/if}}{{else}}{{{artist_display}}}{{/if}}"
+state = "{{#if anitomy.episode}}Episode {{{anitomy.episode}}}{{else}}{{{artist_display}}}{{/if}}"
 ```
+
+The other values are `anitomy.season`, `anitomy.episode_title`, `anitomy.year`,
+`anitomy.release_group` and `anitomy.video_resolution`.
 
 Some names are read wrongly. A number in a film name, such as "Apollo 13", can
 be read as an episode.

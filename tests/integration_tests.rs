@@ -107,7 +107,6 @@ fn test_template_manager_with_config() {
         status_icon: Some("▶".to_string()),
         volume: Some(1.0),
         anitomy: None,
-        anitomy_display: None,
         metadata: metadata.clone(),
     };
 
@@ -136,7 +135,6 @@ fn test_template_manager_with_config() {
         status_icon: None,
         volume: Some(1.0),
         anitomy: None,
-        anitomy_display: None,
         metadata: metadata.clone(),
     };
 

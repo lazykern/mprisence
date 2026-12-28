@@ -78,15 +78,6 @@ impl Anitomy {
             video_resolution: first(ElementKind::VideoResolution),
         })
     }
-
-    pub fn display(&self) -> String {
-        let title = &self.title;
-        match (&self.season, &self.episode) {
-            (Some(season), Some(episode)) => format!("{title} - S{season}E{episode}"),
-            (None, Some(episode)) => format!("{title} - Episode {episode}"),
-            _ => title.clone(),
-        }
-    }
 }
 
 /// The first number of `kind`, or `first-last` when later ones are written as a
