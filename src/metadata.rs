@@ -243,7 +243,7 @@ impl MetadataSource {
             .map_err(|e| e.to_string())
     }
 
-    fn local_path_from_url(url: &str) -> Result<PathBuf, String> {
+    pub(crate) fn local_path_from_url(url: &str) -> Result<PathBuf, String> {
         let url = Url::parse(url).map_err(|e| e.to_string())?;
         if url.scheme() != "file" {
             return Err(format!("Unsupported URL scheme: {}", url.scheme()));

@@ -38,6 +38,12 @@
 # Or with Handlebars helpers:
 # state = "{{#each artists}}{{this}}{{#unless @last}}, {{/unless}}{{/each}}"
 
+# anitomy (https://github.com/erengy/anitomy) reads anime and other video file
+# names. These two lines show the title and episode of a video file, and songs
+# keep their normal title and artist.
+# details = "{{#if anitomy}}{{{anitomy.title}}}{{else}}{{{title}}}{{/if}}"
+# state = "{{#if anitomy.episode}}Episode {{{anitomy.episode}}}{{else}}{{{artist_display}}}{{/if}}"
+
 # Text shown when hovering over the large image
 # For "listening": shown as third line
 # large_text = "{{#if album}}{{{album}}}{{#if year}} ({{{year}}}){{/if}}{{/if}}"
@@ -78,6 +84,18 @@
 #   {{{genres}}}             - Track genres (as array)
 #   {{{genre_display}}}      - Track genres (comma separated)
 #   {{{year}}}               - Release year
+#
+# Video Files (read by anitomy, empty for songs and other media):
+#   {{{anitomy.title}}}            - Show or film title
+#   {{{anitomy.season}}}           - Season number
+#   {{{anitomy.episode}}}          - Episode number, or a range such as "01-03"
+#   {{{anitomy.episode_title}}}    - Episode title
+#   {{{anitomy.year}}}             - Release year
+#   {{{anitomy.release_group}}}    - Release group
+#   {{{anitomy.video_resolution}}} - e.g. "1080p"
+#
+#   Some names are read wrongly. A number in a film name, such as "Apollo 13",
+#   can be read as an episode.
 #
 # Additional Metadata:
 #   {{{duration_secs}}}      - Duration in seconds

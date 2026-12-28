@@ -1,3 +1,4 @@
+pub mod anitomy;
 pub mod config;
 pub mod cover;
 pub mod discord;

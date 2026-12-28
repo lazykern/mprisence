@@ -228,6 +228,24 @@ Example: show track title in Discord status instead of player name:
 status_display_type = "details"
 ```
 
+### Video file names
+
+[anitomy](https://github.com/erengy/anitomy) reads anime and other video file
+names. These two lines show the title and episode of a video file, and songs
+keep their normal title and artist.
+
+```toml
+[template]
+details = "{{#if anitomy}}{{{anitomy.title}}}{{else}}{{{title}}}{{/if}}"
+state = "{{#if anitomy.episode}}Episode {{{anitomy.episode}}}{{else}}{{{artist_display}}}{{/if}}"
+```
+
+The other values are `anitomy.season`, `anitomy.episode_title`, `anitomy.year`,
+`anitomy.release_group` and `anitomy.video_resolution`.
+
+Some names are read wrongly. A number in a film name, such as "Apollo 13", can
+be read as an episode.
+
 ### Status display types
 
 `status_display_type` controls which text Discord shows in your status:

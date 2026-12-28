@@ -18,6 +18,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "anitomy-ng"
+version = "1.0.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "78fffaa0c60b7e03f7c276823424d3ef160bee8e305f5c6397f6e849f3531817"
+dependencies = [
+ "regex",
+]
+
+[[package]]
 name = "anstream"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1780,6 +1789,7 @@ dependencies = [
 name = "mprisence"
 version = "1.10.3"
 dependencies = [
+ "anitomy-ng",
  "async-trait",
  "base64 0.23.1",
  "blake3",

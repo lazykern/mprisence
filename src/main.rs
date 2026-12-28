@@ -23,6 +23,7 @@ use tokio::sync::{mpsc, Notify};
 #[global_allocator]
 static GLOBAL: System = System;
 
+mod anitomy;
 mod autostart;
 mod cli;
 mod config;
