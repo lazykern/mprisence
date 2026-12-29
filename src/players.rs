@@ -1137,6 +1137,7 @@ const BROWSERS: &[&str] = &[
     "waterfox",
     "zen",
     "chromium",
+    "helium",
     "chrome",
     "google-chrome",
     "google_chrome",
@@ -1466,6 +1467,7 @@ mod tests {
         assert!(blocked("*mpv*", "web:soundcloud"));
         assert!(!blocked("web_player:soundcloud", "web:soundcloud"));
         assert!(!blocked("Mozilla Firefox", "web:soundcloud"));
+        assert!(!blocked("Helium", "web:soundcloud"));
         assert!(!blocked("bus:chrom*", "web:soundcloud"));
         assert!(!blocked("bus:mprisence_web.*", "web:soundcloud"));
         assert!(!blocked("SoundCloud", "web:soundcloud"));
