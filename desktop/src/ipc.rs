@@ -8,7 +8,7 @@ use std::sync::{mpsc, Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use dbus::arg::{AppendAll, ReadAll, RefArg, Variant};
+use dbus::arg::{AppendAll, PropMap, ReadAll, RefArg, Variant};
 use dbus::blocking::Connection;
 use dbus::message::{MatchRule, MessageType};
 use dbus::Path as DbusPath;
@@ -494,6 +494,32 @@ pub fn merge_refreshes(queued: Vec<BackendCommand>) -> (Vec<BackendCommand>, boo
     (rest, refresh)
 }
 
+const PLAYER_PREFIX: &str = "org.mpris.MediaPlayer2.";
+
+/// While Discord is closed the service does not scan for players, so it sends
+/// no `Changed("players")` and the app watches the bus for them itself.
+pub fn is_player_name(name: &str) -> bool {
+    name.starts_with(PLAYER_PREFIX)
+}
+
+/// The other half of that watch: a player changing what a list row shows.
+pub fn watch_player_changes(conn: &Connection, changed: impl Fn() + Send + 'static) {
+    let rule = MatchRule::new()
+        .with_type(MessageType::Signal)
+        .with_interface("org.freedesktop.DBus.Properties")
+        .with_member("PropertiesChanged")
+        .with_path("/org/mpris/MediaPlayer2");
+    let _ = conn.add_match(rule, move |_: (), _c, msg| {
+        let (_interface, properties): (Option<&str>, Option<PropMap>) = msg.get2();
+        if properties
+            .is_some_and(|p| p.contains_key("PlaybackStatus") || p.contains_key("Metadata"))
+        {
+            changed();
+        }
+        true
+    });
+}
+
 pub struct BackendClient {
     cmd_tx: mpsc::Sender<BackendCommand>,
     stop: Arc<AtomicBool>,
@@ -509,6 +535,7 @@ struct Worker {
     undo: Option<UndoRestore>,
     /// What the file looked like at the last read without a service.
     stamp: Option<(SystemTime, u64)>,
+    discord_closed: Arc<AtomicBool>,
 }
 
 impl Worker {
@@ -528,6 +555,10 @@ impl Worker {
         };
         let mut fetched = fetched;
         let retry_in = fetched.retry_in;
+        self.discord_closed.store(
+            fetched.state.as_ref().is_some_and(|s| !s.discord_connected),
+            Ordering::Relaxed,
+        );
         let config = read_config_file(fetched.state.as_ref());
         self.config_path = PathBuf::from(&config.path);
         self.stamp = file_stamp(&self.config_path);
@@ -656,6 +687,8 @@ impl BackendClient {
     pub fn spawn(events: mpsc::Sender<BackendEvent>, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<BackendCommand>();
         let stop = Arc::new(AtomicBool::new(false));
+        let discord_closed = Arc::new(AtomicBool::new(false));
+        let closed_seen = discord_closed.clone();
 
         let cmd_tx_sig = cmd_tx.clone();
         let _ = thread::Builder::new()
@@ -669,6 +702,7 @@ impl BackendClient {
                     config_path: config_path(),
                     undo: None,
                     stamp: None,
+                    discord_closed,
                 };
                 let mut retry_in = worker.refresh();
                 loop {
@@ -720,10 +754,19 @@ impl BackendClient {
                     .with_interface("org.freedesktop.DBus")
                     .with_member("NameOwnerChanged")
                     .with_path("/org/freedesktop/DBus");
+                let tx_player = cmd_tx_sig.clone();
+                let closed = closed_seen.clone();
+                watch_player_changes(&conn, move || {
+                    if closed.load(Ordering::Relaxed) {
+                        let _ = tx_player.send(BackendCommand::Refresh);
+                    }
+                });
                 let tx_owner = cmd_tx_sig;
                 let _ = conn.add_match(owner_rule, move |_: (), _c, msg| {
                     let (name, _old, _new): (Option<&str>, Option<&str>, Option<&str>) = msg.get3();
-                    if name == Some(BUS_NAME) {
+                    let player_moved =
+                        name.is_some_and(is_player_name) && closed_seen.load(Ordering::Relaxed);
+                    if name == Some(BUS_NAME) || player_moved {
                         let _ = tx_owner.send(BackendCommand::Refresh);
                     }
                     true
