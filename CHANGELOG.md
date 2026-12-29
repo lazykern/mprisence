@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.11.1] - 2026-12-29
+
+### Fixed
+
+- Connect to the running Discord when another Discord package left an old
+  socket file behind, without restarting the computer
+  ([#125](https://github.com/lazykern/mprisence/pull/125)).
+
 ## [1.11.0] - 2026-12-29
 
 ### Added
