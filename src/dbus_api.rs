@@ -34,8 +34,8 @@ use crate::{
 
 pub const OBJECT_PATH: &str = "/io/github/lazykern/mprisence";
 /// Session D-Bus interface for `mprisenced`.
-/// `Changed("players")` reports changes to the set of running players or their
-/// shown/hidden/blocked state; track titles are not covered by it.
+/// `Changed("players")` reports changes to the set of running players, their
+/// playback state or their shown/hidden/blocked state; track titles are not covered by it.
 pub const INTERFACE_NAME: &str = "io.github.lazykern.mprisence1";
 
 #[derive(Debug, Clone, Serialize)]

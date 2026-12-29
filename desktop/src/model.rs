@@ -133,6 +133,23 @@ pub struct PlayerRow {
     pub seen_since_start: Option<bool>,
 }
 
+/// The one block a player can have while staying ticked.
+const STREAMING_BLOCK: &str = "allow_streaming";
+
+impl PlayerRow {
+    /// Blocked in a way the checkbox cannot change.
+    pub fn is_locked(&self) -> bool {
+        self.blocked_option
+            .as_deref()
+            .is_some_and(|option| option != STREAMING_BLOCK)
+    }
+
+    /// Ticked, and its current track is kept off Discord for being online.
+    pub fn is_streaming_off(&self) -> bool {
+        self.running && self.shown && self.blocked_option.as_deref() == Some(STREAMING_BLOCK)
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct SettingsReply {
     pub format: u8,
@@ -341,6 +358,9 @@ impl AppSnapshot {
         if !row.running {
             return RowStatus::None;
         }
+        if row.is_streaming_off() {
+            return RowStatus::StreamingOff;
+        }
         if !row.shown && row.built_in == Some(false) && row.id.starts_with("new-") {
             return RowStatus::New;
         }
@@ -400,6 +420,7 @@ pub enum RowStatus {
     Refused(Option<String>),
     NotAllowed,
     WebDisabled,
+    StreamingOff,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

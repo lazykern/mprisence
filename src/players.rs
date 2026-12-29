@@ -24,6 +24,8 @@ use crate::{
 
 pub const BLOCKED_ALLOWED_PLAYERS: &str = "Blocked by allowed_players in config.toml.";
 pub const BLOCKED_WEB_DISABLED: &str = "Turned off by web_player_enabled = false in config.toml.";
+pub const BLOCKED_STREAMING: &str =
+    "Online music is turned off by allow_streaming = false in config.toml.";
 
 #[derive(Serialize)]
 pub struct StatusInfo {
@@ -220,6 +222,10 @@ pub fn list_players(cfg: &Config, entries: &[ListedPlayer]) -> Vec<PlayerItem> {
     for entry in active {
         let (blocked_reason, blocked_option) = if !entry.allowed {
             (Some(BLOCKED_ALLOWED_PLAYERS), Some("allowed_players"))
+        } else if entry.route != SourceRoute::UnmatchedWeb
+            && entry.config.blocks_streaming(entry.url.as_deref())
+        {
+            (Some(BLOCKED_STREAMING), Some("allow_streaming"))
         } else {
             (None, None)
         };
@@ -1261,6 +1267,48 @@ mod tests {
         assert_eq!(by_id["player:vlc"].seen_since_start, None);
         assert_eq!(by_id["player:my_unseen_app"].seen_since_start, Some(false));
         assert_eq!(by_id["player:my_seen_app"].seen_since_start, Some(true));
+    }
+
+    #[test]
+    fn streaming_is_reported_only_for_a_web_address_that_is_turned_off() {
+        use super::{ListedPlayer, SourceRoute};
+        use crate::config::load_default_config;
+        use crate::config::schema::PlayerConfig;
+
+        let cfg = load_default_config().unwrap();
+        let blocked = |allow_streaming: bool, url: &str| {
+            let entry = ListedPlayer {
+                id: "my_app".to_string(),
+                player_bus_name: "my_app".to_string(),
+                identity: "My App".to_string(),
+                status: None,
+                title: None,
+                artists: None,
+                album: None,
+                length: None,
+                url: Some(url.to_string()),
+                web_player_match: None,
+                player_matches: vec![],
+                route: SourceRoute::Native,
+                config: PlayerConfig {
+                    allow_streaming,
+                    ..PlayerConfig::default()
+                },
+                allowed: true,
+                is_duplicate: false,
+                is_suppressed: false,
+            };
+            super::list_players(&cfg, &[entry])
+                .into_iter()
+                .find(|item| item.running)
+                .unwrap()
+                .blocked_option
+        };
+
+        let web = "https://open.spotify.com/track/1";
+        assert_eq!(blocked(false, web), Some("allow_streaming"));
+        assert_eq!(blocked(true, web), None);
+        assert_eq!(blocked(false, "file:///music/a.flac"), None);
     }
 
     #[test]

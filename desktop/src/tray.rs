@@ -132,7 +132,7 @@ impl TrayModel {
         let label = if is_new { format!("{name}  new") } else { name };
         insert_str(&mut props, "label", label);
         insert_str(&mut props, "toggle-type", "checkmark");
-        let blocked = row.blocked_option.is_some();
+        let blocked = row.is_locked();
         insert_i32(&mut props, "toggle-state", i32::from(row.shown && !blocked));
         let writable = self.state.as_ref().is_none_or(|s| s.config_writable);
         insert_bool(&mut props, "enabled", !blocked && writable);
@@ -640,7 +640,7 @@ fn handle_menu_click(model: &Arc<Mutex<TrayModel>>, tx: &mpsc::Sender<TrayAction
         other => {
             let guard = model.lock().unwrap();
             if let Some(row) = guard.player_for_menu_id(other) {
-                if row.blocked_option.is_none() {
+                if !row.is_locked() {
                     let _ = tx.send(TrayAction::TogglePlayer {
                         id: row.id.clone(),
                         shown: !row.shown,
@@ -815,6 +815,17 @@ mod tests {
         model.assign_menu_ids();
         assert_eq!(model.player_for_menu_id(b), None);
         assert_eq!(model.menu_ids["player:b"], b);
+    }
+
+    #[test]
+    fn a_player_with_online_music_off_can_still_be_unticked() {
+        let mut row = player("player:spotify", "Spotify");
+        row.blocked_option = Some("allow_streaming".into());
+        let model = model(vec![row]);
+        let id = model.menu_ids["player:spotify"];
+        let props = model.item_properties(id);
+        assert_eq!(props["enabled"].0.as_i64(), Some(1));
+        assert_eq!(props["toggle-state"].0.as_i64(), Some(1));
     }
 
     #[test]

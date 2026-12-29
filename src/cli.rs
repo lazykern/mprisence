@@ -354,7 +354,12 @@ impl Command {
                             println!("  Route    : {}", format_source_route(entry.route));
                             println!(
                                 "  Presence : {}",
-                                format_presence(&entry.config, entry.allowed, entry.is_duplicate)
+                                format_presence(
+                                    &entry.config,
+                                    entry.url.as_deref(),
+                                    entry.allowed,
+                                    entry.is_duplicate
+                                )
                             );
                             println!("  ID       : {}", entry.id);
                             println!("  Bus Name : {}", entry.player_bus_name);
@@ -718,13 +723,20 @@ fn format_web_player_match(key: &str, website: &WebPlayerConfig) -> String {
     format!("{} ({})", key, pattern_summary)
 }
 
-fn format_presence(config: &PlayerConfig, allowed: bool, is_duplicate: bool) -> String {
+fn format_presence(
+    config: &PlayerConfig,
+    url: Option<&str>,
+    allowed: bool,
+    is_duplicate: bool,
+) -> String {
     if !allowed {
         "disallowed by allowed_players".to_string()
     } else if config.ignore {
         format!("ignored (app_id = {})", config.app_id)
     } else if is_duplicate {
         "skipped (duplicate bus name for same identity)".to_string()
+    } else if config.blocks_streaming(url) {
+        "blocked, online music is off (allow_streaming = false)".to_string()
     } else {
         format!("enabled (allow_streaming = {})", config.allow_streaming)
     }

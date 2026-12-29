@@ -76,6 +76,16 @@ pub(crate) fn resolve_player(
     (resolution, allowed)
 }
 
+/// Whether the player's current track is kept off Discord for being online.
+pub(crate) fn is_streaming_blocked(config: &Config, player: &Player) -> bool {
+    let metadata = player.get_metadata().ok();
+    let url = metadata.as_ref().and_then(|m| m.url());
+    let title = metadata.as_ref().and_then(|m| m.title());
+    let bus = canonical_player_bus_name(player.bus_name());
+    let (resolution, _) = resolve_player(config, player.identity(), &bus, url, title);
+    resolution.config.blocks_streaming(url)
+}
+
 fn normalized_title(title: Option<&str>, suffix: Option<&str>) -> Option<String> {
     let title = title?;
     let stripped = match suffix {

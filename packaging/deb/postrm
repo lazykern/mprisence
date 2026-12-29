@@ -1,7 +1,28 @@
 #!/bin/sh
 set -e
 
-echo "Reloading systemd user daemon..."
-systemctl --user daemon-reload >/dev/null 2>&1 || :
+user_systemctl() {
+    user=$1
+    runtime=$2
+    shift 2
+    runuser -u "$user" -- env XDG_RUNTIME_DIR="$runtime" systemctl --user "$@" 2>/dev/null
+}
+
+for_each_user_manager() {
+    [ -d /run/systemd/system ] || return 0
+    for runtime in /run/user/*; do
+        [ -S "$runtime/systemd/private" ] || continue
+        user=$(id -nu "${runtime##*/}" 2>/dev/null) || continue
+        "$1" "$user" "$runtime" || :
+    done
+}
+
+reload() {
+    user_systemctl "$1" "$2" daemon-reload
+}
+
+if [ "$1" = remove ]; then
+    for_each_user_manager reload
+fi
 
 exit 0
