@@ -23,7 +23,10 @@ use tokio::sync::{mpsc, Notify};
 pub async fn run_service() -> Result<(), error::Error> {
     info!("Starting mprisence");
     config::initialize()?;
-    let dbus = service::claim_bus_name().await.map(dbus_api::start_server);
+    let cfg_manager = config::get_config();
+    let dbus = service::claim_bus_name()
+        .await
+        .map(|conn| dbus_api::start_server(conn, cfg_manager.clone()));
     let mut mprisence = Mprisence::new(dbus)?;
     mprisence.run().await?;
     Ok(())
@@ -510,7 +513,8 @@ impl Mprisence {
                         config::ConfigChange::Error(e) => {
                             error!("Configuration error: {}", e);
                             if let Some(dbus) = &self.dbus {
-                                dbus.update_config_error(Some(e));
+                                let info = self.config.last_error().unwrap_or((e, None));
+                                dbus.update_config_error(Some(info));
                             }
                         }
                     }
@@ -609,7 +613,8 @@ impl Mprisence {
                         config::ConfigChange::Error(e) => {
                             error!("Configuration error: {}", e);
                             if let Some(dbus) = &self.dbus {
-                                dbus.update_config_error(Some(e));
+                                let info = self.config.last_error().unwrap_or((e, None));
+                                dbus.update_config_error(Some(info));
                             }
                         }
                     }

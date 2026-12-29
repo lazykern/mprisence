@@ -13,6 +13,7 @@ use tokio::sync::broadcast;
 const CONFIG_READY_TIMEOUT: Duration = Duration::from_millis(500);
 const CONFIG_READY_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
+pub mod backup;
 pub mod edit;
 mod error;
 pub mod schema;
@@ -20,6 +21,64 @@ pub mod settings;
 
 pub use error::ConfigError;
 pub use schema::Config;
+
+pub fn config_error_with_line(path: &Path, err: &ConfigError) -> (String, Option<usize>) {
+    let raw = err.to_string();
+    let contents = std::fs::read_to_string(path).ok();
+    if let Some(text) = contents.as_deref() {
+        if let Err(toml_err) = toml::from_str::<toml::Value>(text) {
+            let line = toml_err.span().map(|s| {
+                text[..s.start.min(text.len())]
+                    .bytes()
+                    .filter(|&b| b == b'\n')
+                    .count()
+                    + 1
+            });
+            let msg = match line {
+                Some(l) => format!(
+                    "config.toml has a syntax error on line {l}: {}",
+                    toml_err.message()
+                ),
+                None => format!("config.toml has a syntax error: {}", toml_err.message()),
+            };
+            return (msg, line);
+        }
+        if let ConfigError::Figment(fig_err) = err {
+            if let Some(line) = find_line_for_figment_path(text, &fig_err.path) {
+                return (raw, Some(line));
+            }
+        }
+    }
+    (raw, None)
+}
+
+fn find_line_for_figment_path(text: &str, path: &[String]) -> Option<usize> {
+    let leaf = path.last()?;
+    let target_section = if path.len() > 1 {
+        Some(path[..path.len() - 1].join("."))
+    } else {
+        None
+    };
+    let mut current_section: Option<String> = None;
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(sec) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            current_section = Some(sec.trim().to_string());
+            continue;
+        }
+        if current_section == target_section {
+            if let Some((k, _)) = trimmed.split_once('=') {
+                if k.trim().trim_matches('"') == leaf {
+                    return Some(idx + 1);
+                }
+            }
+        }
+    }
+    None
+}
 
 pub type ConfigChangeReceiver = broadcast::Receiver<ConfigChange>;
 type ConfigChangeSender = broadcast::Sender<ConfigChange>;
@@ -34,6 +93,7 @@ pub struct ConfigManager {
     config: Arc<RwLock<Config>>,
     path: PathBuf,
     change_tx: ConfigChangeSender,
+    last_error: RwLock<Option<(String, Option<usize>)>>,
 }
 
 static CONFIG: OnceLock<Arc<ConfigManager>> = OnceLock::new();
@@ -47,6 +107,7 @@ impl ConfigManager {
             config: Arc::new(RwLock::new(config)),
             path: config_path,
             change_tx: tx,
+            last_error: RwLock::new(None),
         })
     }
 
@@ -64,6 +125,7 @@ impl ConfigManager {
             config: Arc::new(RwLock::new(config)),
             path: PathBuf::from("/tmp/test_config.toml"), // Dummy path
             change_tx: tx,
+            last_error: RwLock::new(None),
         }
     }
 
@@ -279,13 +341,29 @@ impl ConfigManager {
 
         wait_for_config_ready(&self.path);
 
-        let new_config = load_config_from_file(&self.path)?;
+        let new_config = match load_config_from_file(&self.path) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                let info = config_error_with_line(&self.path, &err);
+                if let Ok(mut guard) = self.last_error.write() {
+                    *guard = Some(info);
+                }
+                return Err(err);
+            }
+        };
 
         let mut config = self.write()?;
         *config = new_config;
+        if let Ok(mut guard) = self.last_error.write() {
+            *guard = None;
+        }
 
         let _ = self.change_tx.send(ConfigChange::Reloaded);
         Ok(())
+    }
+
+    pub fn last_error(&self) -> Option<(String, Option<usize>)> {
+        self.last_error.read().ok().and_then(|g| g.clone())
     }
 }
 
