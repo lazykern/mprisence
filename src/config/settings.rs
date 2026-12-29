@@ -6,8 +6,9 @@ use toml_edit::{Array, DocumentMut, Item, Table, TableLike};
 
 use crate::{
     config::{
-        edit::{edit_config_atomic, load_config_fresh},
-        load_default_config,
+        config_error_with_line,
+        edit::{edit_config_atomic, load_config_fresh, replace_value_keeping_decor},
+        load_config_from_file, load_default_config,
         schema::{
             validate_pattern, Config, PlayerConfigLayer, WebPlayerConfigLayer,
             MIN_ARTWORK_TIMEOUT_MS,
@@ -16,6 +17,7 @@ use crate::{
     template,
     utils::normalize_player_identity,
 };
+use url::Url;
 
 const SECRET_PATHS: &[&[&str]] = &[
     &["cover", "provider", "imgbb", "api_key"],
@@ -44,6 +46,8 @@ pub struct SettingEntry {
 pub struct SettingsOutput {
     pub format: u8,
     pub settings: Vec<SettingEntry>,
+    pub config_error: Option<String>,
+    pub config_error_line: Option<usize>,
 }
 
 pub fn is_secret_path(path: &[String]) -> bool {
@@ -209,6 +213,38 @@ pub fn get_settings(path: &Path) -> Result<SettingsOutput, String> {
     Ok(build_settings(&cfg, &defaults, &user))
 }
 
+pub fn get_settings_with_fallback(
+    path: &Path,
+    fallback: &Config,
+) -> Result<SettingsOutput, String> {
+    let defaults = load_default_config().map_err(|e| e.to_string())?;
+    match load_config_from_file(path) {
+        Ok(cfg) => match read_user_toml(path) {
+            Ok(user) => Ok(build_settings(&cfg, &defaults, &user)),
+            Err(err) => {
+                let mut out = build_settings(
+                    fallback,
+                    &defaults,
+                    &toml::Value::Table(toml::map::Map::new()),
+                );
+                out.config_error = Some(err);
+                Ok(out)
+            }
+        },
+        Err(err) => {
+            let (msg, line) = config_error_with_line(path, &err);
+            let mut out = build_settings(
+                fallback,
+                &defaults,
+                &toml::Value::Table(toml::map::Map::new()),
+            );
+            out.config_error = Some(msg);
+            out.config_error_line = line;
+            Ok(out)
+        }
+    }
+}
+
 pub fn build_settings(cfg: &Config, defaults: &Config, user: &toml::Value) -> SettingsOutput {
     let eff_val = serde_json::to_value(cfg).unwrap_or(Value::Object(Map::new()));
     let def_val = serde_json::to_value(defaults).unwrap_or(Value::Object(Map::new()));
@@ -257,6 +293,8 @@ pub fn build_settings(cfg: &Config, defaults: &Config, user: &toml::Value) -> Se
     SettingsOutput {
         format: 1,
         settings,
+        config_error: None,
+        config_error_line: None,
     }
 }
 
@@ -296,6 +334,52 @@ fn validate_path(path: &[String], defaults: &Config) -> Result<bool, String> {
         return Err(format!("'{joined}' is a section, not a setting."));
     }
     Ok(false)
+}
+
+pub fn validate_app_id(value: &str) -> Result<(), String> {
+    if value.trim().is_empty() {
+        return Err("Application ID cannot be empty. Remove the key to clear it.".to_string());
+    }
+    if !value.chars().all(|c| c.is_ascii_digit()) {
+        return Err("Application ID must contain only digits.".to_string());
+    }
+    Ok(())
+}
+
+pub fn validate_name(value: &str) -> Result<(), String> {
+    if value.trim().is_empty() {
+        return Err("Name cannot be empty. Remove the key to clear it.".to_string());
+    }
+    Ok(())
+}
+
+pub fn validate_icon(value: &str) -> Result<(), String> {
+    if value.trim().is_empty() {
+        return Err("Icon cannot be empty. Remove the key to clear it.".to_string());
+    }
+    if value.chars().any(char::is_whitespace) {
+        return Err(
+            "Icon must be an http:// or https:// link, or a Discord asset name.".to_string(),
+        );
+    }
+    if value.contains("://") {
+        let parsed = Url::parse(value).map_err(|_| {
+            "Icon must be a valid http:// or https:// link, or a Discord asset name.".to_string()
+        })?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            return Err("Icon link must start with http:// or https://.".to_string());
+        }
+        return Ok(());
+    }
+    let valid_asset = value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+    if !valid_asset {
+        return Err(
+            "Icon must be an http:// or https:// link, or a Discord asset name using letters, digits, underscores, or hyphens.".to_string(),
+        );
+    }
+    Ok(())
 }
 
 fn validate_setting_value(path: &[String], value: &Value) -> Result<(), String> {
@@ -414,6 +498,24 @@ fn validate_setting_value(path: &[String], value: &Value) -> Result<(), String> 
                             .ok_or_else(|| format!("{joined} must contain only text patterns."))?;
                         validate_pattern(p).map_err(|e| format!("{joined}: {e}"))?;
                     }
+                }
+                "app_id" => {
+                    let s = value
+                        .as_str()
+                        .ok_or_else(|| format!("{joined} must be text containing only digits."))?;
+                    validate_app_id(s)?;
+                }
+                "name" => {
+                    let s = value
+                        .as_str()
+                        .ok_or_else(|| format!("{joined} must be text."))?;
+                    validate_name(s)?;
+                }
+                "icon" => {
+                    let s = value
+                        .as_str()
+                        .ok_or_else(|| format!("{joined} must be an http:// or https:// link, or a Discord asset name."))?;
+                    validate_icon(s)?;
                 }
                 _ => {}
             }
@@ -542,49 +644,98 @@ fn remove_path_and_prune(doc: &mut DocumentMut, path: &[String]) {
     }
 }
 
-pub fn set_setting(cfg_path: &Path, path: &[String], value_json: &str) -> Result<(), String> {
-    let defaults = load_default_config().map_err(|e| e.to_string())?;
-    let is_layer_entry = validate_path(path, &defaults)?;
+enum PreparedChange {
+    Set(Vec<String>, Item),
+    Reset(Vec<String>),
+}
+
+fn prepare_setting(
+    path: &[String],
+    value_json: &str,
+    defaults: &Config,
+) -> Result<PreparedChange, String> {
+    let is_layer_entry = validate_path(path, defaults)?;
     let value: Value = serde_json::from_str(value_json)
         .map_err(|_| "Invalid JSON value for setting.".to_string())?;
 
     if value.is_null() {
         if is_secret_path(path) || is_layer_entry {
-            return reset_setting(cfg_path, path);
+            return Ok(PreparedChange::Reset(path.to_vec()));
         }
         return Err(format!("'{}' cannot be null.", path.join(".")));
     }
     validate_setting_value(path, &value)?;
-
     let item = json_to_toml_item(&value)?;
-    edit_config_atomic(cfg_path, |doc| {
-        let mut table: &mut dyn TableLike = doc.as_table_mut();
-        for (idx, _) in path[..path.len() - 1].iter().enumerate() {
-            let key = resolve_map_key_like(table, idx, path);
-            if !table.contains_key(&key) {
-                let mut child = Table::new();
-                child.set_implicit(true);
-                table.insert(&key, Item::Table(child));
-            }
-            table = table
-                .get_mut(&key)
-                .and_then(Item::as_table_like_mut)
-                .ok_or_else(|| {
-                    format!(
-                        "'{}' in config.toml is not a table.",
-                        path[..=idx].join(".")
-                    )
-                })?;
+    Ok(PreparedChange::Set(path.to_vec(), item))
+}
+
+fn apply_prepared_change(doc: &mut DocumentMut, change: PreparedChange) -> Result<(), String> {
+    match change {
+        PreparedChange::Reset(path) => {
+            remove_path_and_prune(doc, &path);
+            Ok(())
         }
-        let leaf = resolve_map_key_like(table, path.len() - 1, path);
-        if let Some(existing) = table.get_mut(&leaf) {
-            *existing = item;
-        } else {
-            table.insert(&leaf, item);
+        PreparedChange::Set(path, item) => {
+            let mut table: &mut dyn TableLike = doc.as_table_mut();
+            for (idx, _) in path[..path.len() - 1].iter().enumerate() {
+                let key = resolve_map_key_like(table, idx, &path);
+                if !table.contains_key(&key) {
+                    let mut child = Table::new();
+                    child.set_implicit(true);
+                    table.insert(&key, Item::Table(child));
+                }
+                table = table
+                    .get_mut(&key)
+                    .and_then(Item::as_table_like_mut)
+                    .ok_or_else(|| {
+                        format!(
+                            "'{}' in config.toml is not a table.",
+                            path[..=idx].join(".")
+                        )
+                    })?;
+            }
+            let leaf = resolve_map_key_like(table, path.len() - 1, &path);
+            if let Some(existing) = table.get_mut(&leaf) {
+                replace_value_keeping_decor(existing, item);
+            } else {
+                table.insert(&leaf, item);
+            }
+            Ok(())
+        }
+    }
+}
+
+pub fn set_setting(cfg_path: &Path, path: &[String], value_json: &str) -> Result<(), String> {
+    let defaults = load_default_config().map_err(|e| e.to_string())?;
+    let change = prepare_setting(path, value_json, &defaults)?;
+    edit_config_atomic(cfg_path, |doc| apply_prepared_change(doc, change))
+        .map_err(|e| friendly_config_error(path, e))
+}
+
+pub fn set_settings(cfg_path: &Path, changes: &[(Vec<String>, String)]) -> Result<(), String> {
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let defaults = load_default_config().map_err(|e| e.to_string())?;
+    let mut prepared = Vec::with_capacity(changes.len());
+    for (path, value_json) in changes {
+        prepared.push(prepare_setting(path, value_json, &defaults)?);
+    }
+    edit_config_atomic(cfg_path, |doc| {
+        for change in prepared {
+            apply_prepared_change(doc, change)?;
         }
         Ok(())
     })
-    .map_err(|e| friendly_config_error(path, e))
+    .map_err(|e| {
+        if changes.len() == 1 {
+            friendly_config_error(&changes[0].0, e)
+        } else if e.contains("Figment error") {
+            "One or more settings have invalid values.".to_string()
+        } else {
+            e
+        }
+    })
 }
 
 pub fn reset_setting(cfg_path: &Path, path: &[String]) -> Result<(), String> {
@@ -614,6 +765,73 @@ mod tests {
             }
             prefix.pop();
         }
+    }
+
+    #[test]
+    fn validates_app_id_name_and_icon() {
+        assert!(validate_app_id("1121632048155742288").is_ok());
+        assert!(validate_app_id("").is_err());
+        assert!(validate_app_id("  ").is_err());
+        assert!(validate_app_id("abc123").is_err());
+        assert!(validate_app_id("123 456").is_err());
+
+        assert!(validate_name("My Player").is_ok());
+        assert!(validate_name("").is_err());
+        assert!(validate_name("   ").is_err());
+
+        assert!(validate_icon("https://example.com/icon.png").is_ok());
+        assert!(validate_icon("http://example.com/icon.png").is_ok());
+        assert!(validate_icon("my_asset-1").is_ok());
+        assert!(validate_icon("").is_err());
+        assert!(validate_icon("ftp://example.com/icon.png").is_err());
+        assert!(validate_icon("file:///tmp/icon.png").is_err());
+        assert!(validate_icon("bad icon name").is_err());
+        assert!(validate_icon("path/to/icon").is_err());
+    }
+
+    #[test]
+    fn batch_set_settings_validates_all_before_writing() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("mprisence-batch-test-{unique}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("config.toml");
+        let original = "interval = 2000 # keep comment\n";
+        std::fs::write(&cfg, original).unwrap();
+
+        let err = set_settings(
+            &cfg,
+            &[
+                (vec!["interval".into()], "3500".into()),
+                (
+                    vec!["player".into(), "vlc".into(), "app_id".into()],
+                    "\"not-digits\"".into(),
+                ),
+            ],
+        )
+        .unwrap_err();
+        assert!(err.to_lowercase().contains("digit"), "{err}");
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), original);
+
+        set_settings(
+            &cfg,
+            &[
+                (vec!["interval".into()], "3500".into()),
+                (vec!["event_driven".into()], "false".into()),
+            ],
+        )
+        .unwrap();
+        let updated = std::fs::read_to_string(&cfg).unwrap();
+        assert!(
+            updated.contains("interval = 3500 # keep comment"),
+            "{updated}"
+        );
+        assert!(updated.contains("event_driven = false"), "{updated}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

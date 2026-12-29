@@ -7,10 +7,12 @@ use crate::{
     autostart,
     config::{
         edit::{
-            add_source_entry, config_path, load_config_fresh, parse_website_host,
+            add_source_entry, add_source_entry_with_details, allow_and_show_entry, config_path,
+            edit_config_atomic, insert_source_entry, load_config_fresh, parse_website_host,
             set_source_ignore, SourceKind,
         },
         schema::{Config, SourceRoute},
+        settings::{validate_app_id, validate_icon, validate_name},
     },
     player::{
         is_proxy_bus_name,
@@ -36,6 +38,32 @@ pub struct StatusInfo {
 pub struct PlayersOutput {
     pub format: u8,
     pub players: Vec<PlayerItem>,
+    pub config_error: Option<String>,
+    pub config_error_line: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SetShownResult {
+    pub key: String,
+    pub id: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AddSourceResult {
+    pub key: String,
+    pub id: String,
+    pub created: bool,
+    pub already_exists: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AllowAndShowResult {
+    pub key: String,
+    pub id: String,
+    pub added_rule: Option<String>,
+    pub message: String,
 }
 
 #[derive(Serialize)]
@@ -47,6 +75,9 @@ pub struct PlayerItem {
     pub state: Option<&'static str>,
     pub shown: bool,
     pub running: bool,
+    pub no_details: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seen_since_start: Option<bool>,
     pub blocked_reason: Option<&'static str>,
     pub blocked_option: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -76,6 +107,99 @@ fn count_player_key_hits(entries: &[ListedPlayer]) -> HashMap<String, usize> {
         }
     }
     hits
+}
+
+pub fn source_id_for_listed(
+    cfg: &Config,
+    entries: &[ListedPlayer],
+    entry: &ListedPlayer,
+) -> String {
+    let player_key_hits = count_player_key_hits(entries);
+    entry_source_id(cfg, entry, &player_key_hits)
+}
+
+pub fn source_id_for_live(
+    cfg: &Config,
+    identity: &str,
+    bus_name: &str,
+    url: Option<&str>,
+    title: Option<&str>,
+) -> String {
+    let (resolution, allowed) =
+        crate::player::listing::resolve_player(cfg, identity, bus_name, url, title);
+    let web_player_match = resolution.web_player_key.as_ref().map(|key| {
+        let wp = cfg
+            .effective_web_player_configs()
+            .remove(key)
+            .unwrap_or_default();
+        (key.clone(), wp)
+    });
+    let synthetic = ListedPlayer {
+        id: normalize_player_identity(identity),
+        player_bus_name: bus_name.to_string(),
+        identity: identity.to_string(),
+        status: None,
+        title: title.map(str::to_string),
+        artists: None,
+        album: None,
+        length: None,
+        url: url.map(str::to_string),
+        web_player_match,
+        player_matches: resolution.player_matches,
+        route: resolution.route,
+        config: resolution.config,
+        allowed,
+        is_duplicate: false,
+        is_suppressed: false,
+    };
+    entry_source_id(cfg, &synthetic, &HashMap::new())
+}
+
+fn entry_source_id(
+    cfg: &Config,
+    entry: &ListedPlayer,
+    player_key_hits: &HashMap<String, usize>,
+) -> String {
+    match entry.route {
+        SourceRoute::WebPlayer => {
+            let Some(key) = web_key_for_entry(cfg, entry) else {
+                let host = entry
+                    .url
+                    .as_deref()
+                    .and_then(|u| parse_website_host(u).ok())
+                    .unwrap_or_else(|| entry.identity.clone());
+                return format!("new-web:{host}");
+            };
+            if is_shared_web_key(cfg, &key) {
+                let host = entry
+                    .url
+                    .as_deref()
+                    .and_then(|u| parse_website_host(u).ok())
+                    .unwrap_or_else(|| entry.identity.clone());
+                format!("new-web:{host}")
+            } else {
+                format!("web:{key}")
+            }
+        }
+        SourceRoute::UnmatchedWeb => {
+            let host = entry
+                .url
+                .as_deref()
+                .and_then(|u| parse_website_host(u).ok())
+                .unwrap_or_else(|| entry.identity.clone());
+            format!("new-web:{host}")
+        }
+        SourceRoute::Native => native_item_id(cfg, entry, player_key_hits),
+    }
+}
+
+fn entry_has_details(entry: &ListedPlayer) -> bool {
+    entry.title.as_deref().is_some_and(|t| !t.trim().is_empty())
+        || entry
+            .artists
+            .as_ref()
+            .is_some_and(|list| list.iter().any(|a| !a.trim().is_empty()))
+        || entry.album.as_deref().is_some_and(|a| !a.trim().is_empty())
 }
 
 pub fn list_players(cfg: &Config, entries: &[ListedPlayer]) -> Vec<PlayerItem> {
@@ -108,23 +232,17 @@ pub fn list_players(cfg: &Config, entries: &[ListedPlayer]) -> Vec<PlayerItem> {
             None => None,
         };
 
+        let no_details = !entry_has_details(entry);
+
         let (id, kind, name) = match entry.route {
             SourceRoute::WebPlayer => {
                 let Some(key) = web_key_for_entry(cfg, entry) else {
                     continue;
                 };
-                let shared = is_shared_web_key(cfg, &key);
-                let id = if shared {
-                    let host = entry
-                        .url
-                        .as_deref()
-                        .and_then(|u| parse_website_host(u).ok())
-                        .unwrap_or_else(|| entry.identity.clone());
-                    format!("new-web:{host}")
-                } else {
+                let id = entry_source_id(cfg, entry, &player_key_hits);
+                if id.starts_with("web:") {
                     active_web_keys.insert(key.clone());
-                    format!("web:{key}")
-                };
+                }
                 let name = entry
                     .config
                     .name
@@ -147,7 +265,7 @@ pub fn list_players(cfg: &Config, entries: &[ListedPlayer]) -> Vec<PlayerItem> {
                     .name
                     .clone()
                     .unwrap_or_else(|| entry.identity.clone());
-                let id = native_item_id(cfg, entry, &player_key_hits);
+                let id = entry_source_id(cfg, entry, &player_key_hits);
                 if let Some(key) = id.strip_prefix("player:") {
                     active_player_keys.insert(key.to_string());
                 }
@@ -164,6 +282,8 @@ pub fn list_players(cfg: &Config, entries: &[ListedPlayer]) -> Vec<PlayerItem> {
                 state,
                 shown,
                 running: true,
+                no_details,
+                seen_since_start: None,
                 blocked_reason,
                 blocked_option,
                 built_in: None,
@@ -198,6 +318,8 @@ pub fn list_players(cfg: &Config, entries: &[ListedPlayer]) -> Vec<PlayerItem> {
             state: None,
             shown: !resolved.is_some_and(|c| c.ignore) && allowed,
             running: false,
+            no_details: false,
+            seen_since_start: None,
             blocked_reason,
             blocked_option,
             built_in: None,
@@ -228,6 +350,8 @@ pub fn list_players(cfg: &Config, entries: &[ListedPlayer]) -> Vec<PlayerItem> {
             state: None,
             shown: !resolved.is_some_and(|c| c.ignore) && cfg.web_player_enabled && allowed,
             running: false,
+            no_details: false,
+            seen_since_start: None,
             blocked_reason,
             blocked_option,
             built_in: None,
@@ -244,17 +368,31 @@ pub fn list_players(cfg: &Config, entries: &[ListedPlayer]) -> Vec<PlayerItem> {
 }
 
 pub fn list_players_with_builtins(cfg: &Config, entries: &[ListedPlayer]) -> Vec<PlayerItem> {
+    list_players_with_builtins_and_seen(cfg, entries, None)
+}
+
+pub fn list_players_with_builtins_and_seen(
+    cfg: &Config,
+    entries: &[ListedPlayer],
+    seen_since_start: Option<&HashSet<String>>,
+) -> Vec<PlayerItem> {
     let mut items = list_players(cfg, entries);
     let mut present: HashSet<String> = HashSet::new();
     for item in &mut items {
         present.insert(item.id.clone());
-        item.built_in = Some(if let Some(k) = item.id.strip_prefix("player:") {
+        let is_built_in = if let Some(k) = item.id.strip_prefix("player:") {
             cfg.bundled_player.contains_key(k)
         } else if let Some(k) = item.id.strip_prefix("web:") {
             cfg.bundled_web_player.contains_key(k)
         } else {
             false
-        });
+        };
+        item.built_in = Some(is_built_in);
+        if let Some(seen) = seen_since_start {
+            if !is_built_in && (item.id.starts_with("player:") || item.id.starts_with("web:")) {
+                item.seen_since_start = Some(item.running || seen.contains(&item.id));
+            }
+        }
     }
     let scoped_only = allowed_players_only_scoped_keys(cfg);
     let player_configs = cfg.effective_player_configs();
@@ -303,6 +441,8 @@ pub fn list_players_with_builtins(cfg: &Config, entries: &[ListedPlayer]) -> Vec
                 state: None,
                 shown: !ignored && (!is_web || cfg.web_player_enabled) && allowed,
                 running: false,
+                no_details: false,
+                seen_since_start: None,
                 blocked_reason,
                 blocked_option,
                 built_in: Some(true),
@@ -364,6 +504,10 @@ pub fn remove_entry(kind: &str, key: &str) -> Result<(), String> {
 }
 
 pub fn set_player_enabled(input: &str, enabled: bool) -> Result<String, String> {
+    set_player_enabled_with_key(input, enabled).map(|r| r.message)
+}
+
+pub fn set_player_enabled_with_key(input: &str, enabled: bool) -> Result<SetShownResult, String> {
     let target_id = input.trim();
     if target_id.is_empty() {
         return Err("Specify a player or website id.".to_string());
@@ -407,7 +551,16 @@ pub fn set_player_enabled(input: &str, enabled: bool) -> Result<String, String> 
             }
         }
         set_source_ignore(&path, kind, &norm, !enabled)?;
-        return Ok(done_word(enabled, &norm));
+        let prefix = if kind == SourceKind::Player {
+            "player"
+        } else {
+            "web"
+        };
+        return Ok(SetShownResult {
+            id: format!("{prefix}:{norm}"),
+            message: done_word(enabled, &norm),
+            key: norm,
+        });
     }
 
     if let Some(pattern) = resolved_id.strip_prefix("new-player:") {
@@ -429,14 +582,22 @@ pub fn set_player_enabled(input: &str, enabled: bool) -> Result<String, String> 
                 ensure_player_allowed(&cfg, &live, &last.config_key)?;
             }
             set_source_ignore(&path, SourceKind::Player, &last.config_key, !enabled)?;
-            return Ok(done_word(enabled, &last.config_key));
+            return Ok(SetShownResult {
+                id: format!("player:{}", last.config_key),
+                message: done_word(enabled, &last.config_key),
+                key: last.config_key.clone(),
+            });
         }
 
         if enabled && !cfg.is_source_allowed(real_id, real_bus, &[], None) {
             return Err(BLOCKED_ALLOWED_PLAYERS.to_string());
         }
         if !enabled && res.config.ignore {
-            return Ok(format!("{pattern} is already hidden."));
+            return Ok(SetShownResult {
+                key: String::new(),
+                id: resolved_id.clone(),
+                message: format!("{pattern} is already hidden."),
+            });
         }
         let name = live_match.map(|e| e.identity.clone()).unwrap_or_else(|| {
             pattern
@@ -454,7 +615,11 @@ pub fn set_player_enabled(input: &str, enabled: bool) -> Result<String, String> 
             true,
             &bundled,
         )?;
-        return Ok(done_word(enabled, &slug));
+        return Ok(SetShownResult {
+            id: format!("player:{slug}"),
+            message: done_word(enabled, &slug),
+            key: slug,
+        });
     }
 
     if let Some(raw_host) = resolved_id.strip_prefix("new-web:") {
@@ -471,13 +636,21 @@ pub fn set_player_enabled(input: &str, enabled: bool) -> Result<String, String> 
                 ensure_web_allowed(&cfg, &live, Some(&key))?;
             }
             set_source_ignore(&path, SourceKind::Website, &key, !enabled)?;
-            return Ok(done_word(enabled, &key));
+            return Ok(SetShownResult {
+                id: format!("web:{key}"),
+                message: done_word(enabled, &key),
+                key,
+            });
         }
         let currently_shown = cfg
             .matched_web_player_for_url(Some(&probe))
             .is_some_and(|(_, wp)| !wp.ignore);
         if !enabled && !currently_shown {
-            return Ok(format!("{host} is already hidden."));
+            return Ok(SetShownResult {
+                key: String::new(),
+                id: resolved_id.clone(),
+                message: format!("{host} is already hidden."),
+            });
         }
         let bundled: HashSet<String> = cfg.bundled_web_player.keys().cloned().collect();
         let slug = add_source_entry(
@@ -489,7 +662,172 @@ pub fn set_player_enabled(input: &str, enabled: bool) -> Result<String, String> 
             false,
             &bundled,
         )?;
-        return Ok(done_word(enabled, &slug));
+        return Ok(SetShownResult {
+            id: format!("web:{slug}"),
+            message: done_word(enabled, &slug),
+            key: slug,
+        });
+    }
+
+    Err(format!("Could not find player or website '{target_id}'."))
+}
+
+pub fn allow_and_show_player(input: &str) -> Result<AllowAndShowResult, String> {
+    let target_id = input.trim();
+    if target_id.is_empty() {
+        return Err("Specify a player or website id.".to_string());
+    }
+    let path = config_path();
+    let cfg = load_config_fresh(&path)?;
+    let live = discover_players(&cfg).map(|(l, _)| l).unwrap_or_default();
+    let resolved_id = resolve_target_id(&cfg, &live, target_id)?;
+
+    if let Some((kind, raw_key)) = resolved_id
+        .strip_prefix("player:")
+        .map(|k| (SourceKind::Player, k))
+        .or_else(|| {
+            resolved_id
+                .strip_prefix("web:")
+                .map(|k| (SourceKind::Website, k))
+        })
+    {
+        let norm = normalize_player_identity(raw_key);
+        let exists = match kind {
+            SourceKind::Player => {
+                cfg.bundled_player.contains_key(&norm) || cfg.user_player.contains_key(&norm)
+            }
+            SourceKind::Website => {
+                cfg.bundled_web_player.contains_key(&norm)
+                    || cfg.user_web_player.contains_key(&norm)
+            }
+        };
+        if !exists {
+            let label = if kind == SourceKind::Player {
+                "player"
+            } else {
+                "website"
+            };
+            return Err(format!("Could not find {label} '{raw_key}'."));
+        }
+        if kind == SourceKind::Website && !cfg.web_player_enabled {
+            return Err(BLOCKED_WEB_DISABLED.to_string());
+        }
+        let is_blocked = match kind {
+            SourceKind::Player => ensure_player_allowed(&cfg, &live, &norm).is_err(),
+            SourceKind::Website => ensure_web_allowed(&cfg, &live, Some(&norm)).is_err(),
+        };
+        let rule = is_blocked.then(|| {
+            if kind == SourceKind::Player {
+                format!("player:{norm}")
+            } else {
+                format!("web_player:{norm}")
+            }
+        });
+        edit_config_atomic(&path, |doc| {
+            allow_and_show_entry(doc, kind, &norm, rule.as_deref())
+        })?;
+        let prefix = if kind == SourceKind::Player {
+            "player"
+        } else {
+            "web"
+        };
+        let message = match &rule {
+            Some(r) => format!("Allowed ({r}) and enabled {norm}."),
+            None => done_word(true, &norm),
+        };
+        return Ok(AllowAndShowResult {
+            id: format!("{prefix}:{norm}"),
+            key: norm,
+            added_rule: rule,
+            message,
+        });
+    }
+
+    if let Some(pattern) = resolved_id.strip_prefix("new-player:") {
+        let (identity, bus) = split_player_pattern(pattern);
+        let live_match = live
+            .iter()
+            .find(|e| new_player_id(&e.identity, &e.player_bus_name) == resolved_id);
+        let real_id = live_match.map_or(identity, |e| e.identity.as_str());
+        let real_bus = live_match.map_or(bus, |e| e.player_bus_name.as_str());
+        let name = live_match.map(|e| e.identity.clone()).unwrap_or_else(|| {
+            pattern
+                .split_once(':')
+                .map_or(pattern, |(_, v)| v)
+                .to_string()
+        });
+        let bundled: HashSet<String> = cfg.bundled_player.keys().cloned().collect();
+        let needs_rule = !cfg.is_source_allowed(real_id, real_bus, &[], None);
+        let mut slug = String::new();
+        let mut added_rule = None;
+        edit_config_atomic(&path, |doc| {
+            let s = insert_source_entry(
+                doc,
+                SourceKind::Player,
+                &name,
+                pattern,
+                false,
+                true,
+                None,
+                None,
+                &bundled,
+            )?;
+            let rule = needs_rule.then(|| format!("player:{s}"));
+            allow_and_show_entry(doc, SourceKind::Player, &s, rule.as_deref())?;
+            slug = s;
+            added_rule = rule;
+            Ok(())
+        })?;
+        let message = match &added_rule {
+            Some(r) => format!("Allowed ({r}) and enabled {slug}."),
+            None => done_word(true, &slug),
+        };
+        return Ok(AllowAndShowResult {
+            id: format!("player:{slug}"),
+            key: slug,
+            added_rule,
+            message,
+        });
+    }
+
+    if let Some(raw_host) = resolved_id.strip_prefix("new-web:") {
+        let host = parse_website_host(raw_host)?;
+        if !cfg.web_player_enabled {
+            return Err(BLOCKED_WEB_DISABLED.to_string());
+        }
+        let bundled: HashSet<String> = cfg.bundled_web_player.keys().cloned().collect();
+        let needs_rule =
+            !cfg.allowed_players.is_empty() && !cfg.is_source_allowed("", "", &[], None);
+        let mut slug = String::new();
+        let mut added_rule = None;
+        edit_config_atomic(&path, |doc| {
+            let s = insert_source_entry(
+                doc,
+                SourceKind::Website,
+                &host,
+                &host,
+                false,
+                false,
+                None,
+                None,
+                &bundled,
+            )?;
+            let rule = needs_rule.then(|| format!("web_player:{s}"));
+            allow_and_show_entry(doc, SourceKind::Website, &s, rule.as_deref())?;
+            slug = s;
+            added_rule = rule;
+            Ok(())
+        })?;
+        let message = match &added_rule {
+            Some(r) => format!("Allowed ({r}) and enabled {slug}."),
+            None => done_word(true, &slug),
+        };
+        return Ok(AllowAndShowResult {
+            id: format!("web:{slug}"),
+            key: slug,
+            added_rule,
+            message,
+        });
     }
 
     Err(format!("Could not find player or website '{target_id}'."))
@@ -500,13 +838,68 @@ pub fn add_source(
     player: Option<&str>,
     website: Option<&str>,
 ) -> Result<String, String> {
-    let name = raw_name.trim();
-    if name.is_empty() {
-        return Err("Enter a name.".to_string());
+    let result = add_source_with_details(raw_name, player, website, None, None)?;
+    if result.already_exists {
+        let path = config_path();
+        let cfg = load_config_fresh(&path)?;
+        let live = discover_players(&cfg).map(|(l, _)| l).unwrap_or_default();
+        if player.is_some() {
+            ensure_player_allowed(&cfg, &live, &result.key)?;
+            set_source_ignore(&path, SourceKind::Player, &result.key, false)?;
+            return Ok(format!("{} already exists; turned it on.", result.key));
+        }
+        let host = website
+            .map(parse_website_host)
+            .transpose()?
+            .unwrap_or_default();
+        ensure_web_allowed(&cfg, &live, Some(&result.key))?;
+        set_source_ignore(&path, SourceKind::Website, &result.key, false)?;
+        return Ok(format!(
+            "{} already matches {host}; turned it on.",
+            result.key
+        ));
     }
+    if let Some(raw_website) = website {
+        let host = parse_website_host(raw_website)?;
+        let path = config_path();
+        let cfg = load_config_fresh(&path)?;
+        let live = discover_players(&cfg).map(|(l, _)| l).unwrap_or_default();
+        let site_seen = live.iter().any(|e| {
+            e.url
+                .as_deref()
+                .and_then(|u| parse_website_host(u).ok())
+                .is_some_and(|h| h == host)
+        });
+        if !site_seen {
+            return Ok(format!(
+                "{}\nMost websites also need the browser extension with \"Other websites\" turned on.",
+                result.message
+            ));
+        }
+    }
+    Ok(result.message)
+}
+
+pub fn add_source_with_details(
+    raw_name: &str,
+    player: Option<&str>,
+    website: Option<&str>,
+    icon: Option<&str>,
+    app_id: Option<&str>,
+) -> Result<AddSourceResult, String> {
+    let name = raw_name.trim();
+    validate_name(name).map_err(|_| "Enter a name.".to_string())?;
+    let icon = icon.map(str::trim).filter(|s| !s.is_empty());
+    let app_id = app_id.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(icon_val) = icon {
+        validate_icon(icon_val)?;
+    }
+    if let Some(app_id_val) = app_id {
+        validate_app_id(app_id_val)?;
+    }
+
     let path = config_path();
     let cfg = load_config_fresh(&path)?;
-    let live = discover_players(&cfg).map(|(l, _)| l).unwrap_or_default();
 
     if let Some(raw_player) = player {
         let target = raw_player.trim();
@@ -528,46 +921,69 @@ pub fn add_source(
                 .then_some(norm)
             });
         if let Some(key) = existing {
-            ensure_player_allowed(&cfg, &live, &key)?;
-            set_source_ignore(&path, SourceKind::Player, &key, false)?;
-            return Ok(format!("{key} already exists; turned it on."));
+            return Ok(AddSourceResult {
+                id: format!("player:{key}"),
+                message: format!("{key} already exists (player:{key})."),
+                key,
+                created: false,
+                already_exists: true,
+            });
         }
         let bundled: HashSet<String> = cfg.bundled_player.keys().cloned().collect();
-        let slug = add_source_entry(
+        let slug = add_source_entry_with_details(
             &path,
             SourceKind::Player,
             name,
             target,
             false,
             true,
+            icon,
+            app_id,
             &bundled,
         )?;
-        return Ok(format!("Added {name} ({slug})."));
+        return Ok(AddSourceResult {
+            id: format!("player:{slug}"),
+            message: format!("Added {name} ({slug})."),
+            key: slug,
+            created: true,
+            already_exists: false,
+        });
     }
 
     if let Some(raw_website) = website {
         let host = parse_website_host(raw_website)?;
-        ensure_web_allowed(&cfg, &live, None)?;
         let probe = format!("https://{host}/");
         if let Some((key, _)) = cfg
             .matched_web_player_for_url(Some(&probe))
             .filter(|(k, _)| !is_shared_web_key(&cfg, k))
         {
-            ensure_web_allowed(&cfg, &live, Some(&key))?;
-            set_source_ignore(&path, SourceKind::Website, &key, false)?;
-            return Ok(format!("{key} already matches {host}; turned it on."));
+            return Ok(AddSourceResult {
+                id: format!("web:{key}"),
+                message: format!("{key} already matches {host} (web:{key})."),
+                key,
+                created: false,
+                already_exists: true,
+            });
         }
         let bundled: HashSet<String> = cfg.bundled_web_player.keys().cloned().collect();
-        let slug = add_source_entry(
+        let slug = add_source_entry_with_details(
             &path,
             SourceKind::Website,
             name,
             &host,
             false,
             false,
+            icon,
+            app_id,
             &bundled,
         )?;
-        return Ok(format!("Added {name} ({slug})."));
+        return Ok(AddSourceResult {
+            id: format!("web:{slug}"),
+            message: format!("Added {name} ({slug})."),
+            key: slug,
+            created: true,
+            already_exists: false,
+        });
     }
 
     Err("Specify --player or --website.".to_string())
@@ -786,6 +1202,81 @@ fn resolve_target_id(cfg: &Config, live: &[ListedPlayer], input: &str) -> Result
 #[cfg(test)]
 mod tests {
     use super::is_shared_pattern;
+
+    #[test]
+    fn reports_no_details_and_seen_since_start() {
+        use super::{HashMap, HashSet, ListedPlayer, SourceRoute};
+        use crate::config::load_default_config;
+        use crate::config::schema::{
+            PlayerConfig, PlayerConfigLayer, PlayerConfigMatch, PlayerMatchTarget,
+        };
+
+        let mut cfg = load_default_config().unwrap();
+        cfg.user_player.insert(
+            "my_unseen_app".to_string(),
+            PlayerConfigLayer {
+                name: Some("Unseen App".to_string()),
+                ..Default::default()
+            },
+        );
+        cfg.user_player.insert(
+            "my_seen_app".to_string(),
+            PlayerConfigLayer {
+                name: Some("Seen App".to_string()),
+                ..Default::default()
+            },
+        );
+        cfg.rebuild_merged_player();
+        cfg.precompile_patterns();
+
+        let empty_live = vec![ListedPlayer {
+            id: "vlc".to_string(),
+            player_bus_name: "vlc".to_string(),
+            identity: "VLC Media Player".to_string(),
+            status: None,
+            title: None,
+            artists: None,
+            album: None,
+            length: None,
+            url: None,
+            web_player_match: None,
+            player_matches: vec![PlayerConfigMatch {
+                config_key: "vlc".to_string(),
+                target: PlayerMatchTarget::Any,
+                pattern: "vlc".to_string(),
+                matched_value: "vlc".to_string(),
+                legacy: false,
+            }],
+            route: SourceRoute::Native,
+            config: PlayerConfig::default(),
+            allowed: true,
+            is_duplicate: false,
+            is_suppressed: false,
+        }];
+        let mut seen = HashSet::new();
+        seen.insert("player:my_seen_app".to_string());
+        let items = super::list_players_with_builtins_and_seen(&cfg, &empty_live, Some(&seen));
+        let by_id: HashMap<_, _> = items.into_iter().map(|i| (i.id.clone(), i)).collect();
+        assert!(by_id["player:vlc"].no_details);
+        assert_eq!(by_id["player:vlc"].seen_since_start, None);
+        assert_eq!(by_id["player:my_unseen_app"].seen_since_start, Some(false));
+        assert_eq!(by_id["player:my_seen_app"].seen_since_start, Some(true));
+    }
+
+    #[test]
+    fn source_id_for_live_resolves_title_matched_website() {
+        use crate::config::load_default_config;
+
+        let cfg = load_default_config().unwrap();
+        let id = super::source_id_for_live(
+            &cfg,
+            "Chromium",
+            "chromium",
+            None,
+            Some("My Song | YouTube Music"),
+        );
+        assert_eq!(id, "web:youtube_music");
+    }
 
     #[test]
     fn shared_pattern_only_matches_catch_alls() {

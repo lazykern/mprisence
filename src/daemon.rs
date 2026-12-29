@@ -23,7 +23,10 @@ use tokio::sync::{mpsc, Notify};
 pub async fn run_service() -> Result<(), error::Error> {
     info!("Starting mprisence");
     config::initialize()?;
-    let dbus = service::claim_bus_name().await.map(dbus_api::start_server);
+    let cfg_manager = config::get_config();
+    let dbus = service::claim_bus_name()
+        .await
+        .map(|conn| dbus_api::start_server(conn, cfg_manager.clone()));
     let mut mprisence = Mprisence::new(dbus)?;
     mprisence.run().await?;
     Ok(())
@@ -40,6 +43,7 @@ pub struct Mprisence {
     template_manager: Arc<template::TemplateManager>,
     cover_manager: Arc<CoverManager>,
     artwork_ready: Arc<Notify>,
+    discord_status_changed: Arc<Notify>,
     config_rx: config::ConfigChangeReceiver,
     config: Arc<ConfigManager>,
     dbus: Option<dbus_api::DbusHandle>,
@@ -70,6 +74,7 @@ impl Mprisence {
             template_manager,
             cover_manager,
             artwork_ready: Arc::new(Notify::new()),
+            discord_status_changed: Arc::new(Notify::new()),
             config_rx: config.subscribe(),
             config,
             dbus,
@@ -83,11 +88,12 @@ impl Mprisence {
                 .values()
                 .filter_map(Presence::published_activity)
                 .collect();
-            let preview_ctx = self
+            let preview_contexts: Vec<_> = self
                 .media_players
                 .values()
-                .find_map(Presence::current_render_context);
-            dbus.update_state(discord_connected, published, preview_ctx);
+                .filter_map(Presence::current_render_context)
+                .collect();
+            dbus.update_state(discord_connected, published, preview_contexts);
         }
     }
 
@@ -193,6 +199,21 @@ impl Mprisence {
             warn!("Skipping MPRIS player after discovery failure: {}", warning);
         }
         if let Some(dbus) = &self.dbus {
+            let seen_ids: Vec<String> = selected
+                .shown
+                .values()
+                .flatten()
+                .chain(selected.hidden.iter())
+                .chain(selected.suppressed.iter())
+                .map(|p| {
+                    let bus = player::canonical_player_bus_name(p.bus_name());
+                    let md = p.get_metadata().ok();
+                    let url = md.as_ref().and_then(|m| m.url());
+                    let title = md.as_ref().and_then(|m| m.title());
+                    crate::players::source_id_for_live(&cfg, p.identity(), &bus, url, title)
+                })
+                .collect();
+            dbus.record_seen_players(seen_ids);
             let mut sig_parts: Vec<String> = selected
                 .shown
                 .values()
@@ -369,6 +390,7 @@ impl Mprisence {
                     self.cover_manager.clone(),
                     self.config.clone(),
                     self.artwork_ready.clone(),
+                    self.discord_status_changed.clone(),
                 );
                 if let Err(e) = presence.initialize_discord_client() {
                     warn!(
@@ -476,6 +498,7 @@ impl Mprisence {
                     break;
                 }
                 _ = self.artwork_ready.notified() => self.publish_ready_artwork().await,
+                _ = self.discord_status_changed.notified() => self.sync_dbus_state(discord::is_discord_running()),
                 _ = interval.tick() => {
                     trace!("Running periodic presence update");
                     if let Err(e) = self.update().await {
@@ -510,7 +533,8 @@ impl Mprisence {
                         config::ConfigChange::Error(e) => {
                             error!("Configuration error: {}", e);
                             if let Some(dbus) = &self.dbus {
-                                dbus.update_config_error(Some(e));
+                                let info = self.config.last_error().unwrap_or((e, None));
+                                dbus.update_config_error(Some(info));
                             }
                         }
                     }
@@ -555,6 +579,7 @@ impl Mprisence {
                     break;
                 }
                 _ = self.artwork_ready.notified() => self.publish_ready_artwork().await,
+                _ = self.discord_status_changed.notified() => self.sync_dbus_state(discord::is_discord_running()),
                 Some(evt) = event_rx.recv() => {
                     // Collapse bursts from one listener before re-reading MPRIS state.
                     let (evt, deferred) = events::drain_latest_refresh(evt, &mut event_rx);
@@ -609,7 +634,8 @@ impl Mprisence {
                         config::ConfigChange::Error(e) => {
                             error!("Configuration error: {}", e);
                             if let Some(dbus) = &self.dbus {
-                                dbus.update_config_error(Some(e));
+                                let info = self.config.last_error().unwrap_or((e, None));
+                                dbus.update_config_error(Some(info));
                             }
                         }
                     }

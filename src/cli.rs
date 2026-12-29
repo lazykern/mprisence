@@ -209,6 +209,8 @@ impl Command {
                         let out = players::PlayersOutput {
                             format: 1,
                             players: players::list_players(&cfg, &entries),
+                            config_error: None,
+                            config_error_line: None,
                         };
                         println!(
                             "{}",

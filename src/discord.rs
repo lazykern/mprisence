@@ -79,7 +79,8 @@ impl ReplyState {
         self.last_logged_refusal = None;
     }
 
-    fn record_reply(&mut self, nonce: Option<String>, result: Result<(), String>) {
+    fn record_reply(&mut self, nonce: Option<String>, result: Result<(), String>) -> bool {
+        let prev = self.status.clone();
         match result {
             Ok(()) => {
                 if nonce.is_some() && nonce.as_deref() == self.latest_nonce.as_deref() {
@@ -93,7 +94,7 @@ impl ReplyState {
                     None => self.latest_nonce.is_some(),
                 };
                 if !matches {
-                    return;
+                    return false;
                 }
                 self.status = DiscordActivityStatus::Refused(reason.clone());
                 if self.last_logged_refusal.as_deref() != Some(reason.as_str()) {
@@ -102,6 +103,7 @@ impl ReplyState {
                 }
             }
         }
+        self.status != prev
     }
 }
 
@@ -204,6 +206,7 @@ fn spawn_reply_reader(
     mut stream: UnixStream,
     stop: Arc<AtomicBool>,
     reply_state: Arc<Mutex<ReplyState>>,
+    status_notify: Option<Arc<tokio::sync::Notify>>,
 ) -> Option<JoinHandle<()>> {
     if let Err(err) = stream.set_read_timeout(Some(REPLY_READ_TIMEOUT)) {
         debug!("Failed to set read timeout on Discord IPC socket: {}", err);
@@ -251,8 +254,14 @@ fn spawn_reply_reader(
             match serde_json::from_slice::<Value>(&body) {
                 Ok(payload) => {
                     if let Some((nonce, result)) = parse_activity_reply(&payload) {
-                        if let Ok(mut state) = reply_state.lock() {
-                            state.record_reply(nonce, result);
+                        let changed = reply_state
+                            .lock()
+                            .map(|mut state| state.record_reply(nonce, result))
+                            .unwrap_or(false);
+                        if changed {
+                            if let Some(notify) = &status_notify {
+                                notify.notify_one();
+                            }
                         }
                     }
                 }
@@ -355,6 +364,7 @@ pub struct DiscordClient {
     connected_socket: Option<IpcSocket>,
     search_dirs: Option<Vec<PathBuf>>,
     reply_state: Arc<Mutex<ReplyState>>,
+    status_notify: Option<Arc<tokio::sync::Notify>>,
     reader_stop: Option<Arc<AtomicBool>>,
     reader_handle: Option<JoinHandle<()>>,
 }
@@ -368,9 +378,14 @@ impl DiscordClient {
             connected_socket: None,
             search_dirs: None,
             reply_state: Arc::new(Mutex::new(ReplyState::default())),
+            status_notify: None,
             reader_stop: None,
             reader_handle: None,
         }
+    }
+
+    pub fn set_status_notify(&mut self, notify: Arc<tokio::sync::Notify>) {
+        self.status_notify = Some(notify);
     }
 
     #[cfg(test)]
@@ -381,6 +396,7 @@ impl DiscordClient {
             connected_socket: None,
             search_dirs: Some(search_dirs),
             reply_state: Arc::new(Mutex::new(ReplyState::default())),
+            status_notify: None,
             reader_stop: None,
             reader_handle: None,
         }
@@ -444,7 +460,12 @@ impl DiscordClient {
             return;
         };
         let stop = Arc::new(AtomicBool::new(false));
-        let handle = spawn_reply_reader(read_stream, stop.clone(), self.reply_state.clone());
+        let handle = spawn_reply_reader(
+            read_stream,
+            stop.clone(),
+            self.reply_state.clone(),
+            self.status_notify.clone(),
+        );
         self.reader_stop = Some(stop);
         self.reader_handle = handle;
     }
@@ -577,6 +598,8 @@ impl DiscordClient {
     pub fn new<T: AsRef<str>>(client_id: T) -> Self {
         Self(discord_rich_presence::DiscordIpcClient::new(client_id))
     }
+
+    pub fn set_status_notify(&mut self, _notify: Arc<tokio::sync::Notify>) {}
 
     pub fn activity_status(&self) -> DiscordActivityStatus {
         DiscordActivityStatus::Waiting
@@ -1119,16 +1142,16 @@ mod unix_client_tests {
         assert_eq!(state.status, DiscordActivityStatus::Waiting);
 
         // Stale nonce is ignored.
-        state.record_reply(Some("other-nonce".to_string()), Err("stale error".into()));
+        assert!(!state.record_reply(Some("other-nonce".to_string()), Err("stale error".into())));
         assert_eq!(state.status, DiscordActivityStatus::Waiting);
 
         // Accepted reply updates state and clears refusal dedup.
-        state.record_reply(Some(n1), Ok(()));
+        assert!(state.record_reply(Some(n1), Ok(())));
         assert_eq!(state.status, DiscordActivityStatus::Accepted);
 
         // Refusal updates state to Refused(clean reason).
         let n2 = state.begin_activity();
-        state.record_reply(Some(n2), Err("code 4000: Invalid Payload".into()));
+        assert!(state.record_reply(Some(n2), Err("code 4000: Invalid Payload".into())));
         assert_eq!(
             state.status,
             DiscordActivityStatus::Refused("code 4000: Invalid Payload".into())
@@ -1136,14 +1159,19 @@ mod unix_client_tests {
 
         // Missing nonce with newer active request is still recorded.
         let n3 = state.begin_activity();
-        state.record_reply(None, Err("protocol error".into()));
+        assert!(state.record_reply(None, Err("protocol error".into())));
         assert_eq!(
             state.status,
             DiscordActivityStatus::Refused("protocol error".into())
         );
         // Late accepted reply for n3 flips back to Accepted.
-        state.record_reply(Some(n3), Ok(()));
+        assert!(state.record_reply(Some(n3), Ok(())));
         assert_eq!(state.status, DiscordActivityStatus::Accepted);
+        // Duplicate accepted reply reports no status change.
+        let mut dup_state = state;
+        dup_state.latest_nonce = Some("dup".to_string());
+        dup_state.status = DiscordActivityStatus::Accepted;
+        assert!(!dup_state.record_reply(Some("dup".to_string()), Ok(())));
     }
 
     #[test]

@@ -63,7 +63,7 @@ struct CompiledPlayerPattern {
 }
 
 impl CompiledPattern {
-    fn matches(&self, candidate: &str) -> bool {
+    pub(crate) fn matches(&self, candidate: &str) -> bool {
         match self {
             CompiledPattern::Exact(key) => key == candidate,
             CompiledPattern::Wildcard(re) | CompiledPattern::Regex(re) => re.is_match(candidate),
@@ -452,16 +452,28 @@ impl Config {
                 (native.config.clone(), None, None, SourceRoute::Native)
             } else if let Some(url) = url {
                 if let Some((key, web)) = self.matched_web_player_for_url(Some(url)) {
+                    let suffix = matching_title_suffix(&web, title);
                     (
                         web.into_player_config(),
                         Some(key),
-                        None,
+                        suffix,
                         SourceRoute::WebPlayer,
                     )
                 } else if is_http_url(url) {
-                    let mut hidden = native.config.clone();
-                    hidden.ignore = true;
-                    (hidden, None, None, SourceRoute::UnmatchedWeb)
+                    if let Some((key, web, suffix)) =
+                        self.matched_web_player_for_title_without_patterns(title)
+                    {
+                        (
+                            web.into_player_config(),
+                            Some(key),
+                            Some(suffix),
+                            SourceRoute::WebPlayer,
+                        )
+                    } else {
+                        let mut hidden = native.config.clone();
+                        hidden.ignore = true;
+                        (hidden, None, None, SourceRoute::UnmatchedWeb)
+                    }
                 } else {
                     (native.config.clone(), None, None, SourceRoute::Native)
                 }
@@ -577,7 +589,19 @@ impl Config {
         Some((key, resolved, suffix))
     }
 
-    fn resolve_web_player_config(&self, key: &str) -> WebPlayerConfig {
+    pub fn matched_web_player_for_title_without_patterns(
+        &self,
+        title: Option<&str>,
+    ) -> Option<(String, WebPlayerConfig, String)> {
+        if !self.web_player_enabled {
+            return None;
+        }
+        let (key, _, suffix) = self.match_web_player_by_title_suffix_filtered(title?, true)?;
+        let resolved = self.resolve_web_player_config(&key);
+        Some((key, resolved, suffix))
+    }
+
+    pub fn resolve_web_player_config(&self, key: &str) -> WebPlayerConfig {
         let mut resolved = WebPlayerConfig::default();
         if let Some(layer) = self.bundled_web_player.get("default") {
             resolved = layer.default_base().apply_into_web_player(resolved);
@@ -668,7 +692,7 @@ impl Config {
         }
     }
 
-    fn try_compile_pattern(pattern: &str) -> Result<CompiledPattern, String> {
+    pub(crate) fn try_compile_pattern(pattern: &str) -> Result<CompiledPattern, String> {
         if is_regex_pattern(pattern) {
             let raw = if let Some(stripped) = pattern.strip_prefix("re:") {
                 stripped
@@ -732,8 +756,23 @@ impl Config {
         &self,
         title: &str,
     ) -> Option<(String, WebPlayerConfigLayer, String)> {
+        self.match_web_player_by_title_suffix_filtered(title, false)
+    }
+
+    fn match_web_player_by_title_suffix_filtered(
+        &self,
+        title: &str,
+        require_no_patterns: bool,
+    ) -> Option<(String, WebPlayerConfigLayer, String)> {
+        let eligible = |layer: &WebPlayerConfigLayer| {
+            !require_no_patterns || layer.effective_patterns().is_empty()
+        };
+
         // First pass: explicit title_suffix field.
         for (key, layer) in &self.merged_web_player {
+            if !eligible(layer) {
+                continue;
+            }
             if let Some(suffix) = &layer.title_suffix {
                 if !suffix.trim().is_empty() && title.ends_with(suffix.as_str()) {
                     return Some((key.clone(), layer.clone(), suffix.clone()));
@@ -743,6 +782,9 @@ impl Config {
 
         // Second pass: fallback to " | <name>" pattern.
         for (key, layer) in &self.merged_web_player {
+            if !eligible(layer) {
+                continue;
+            }
             if layer
                 .title_suffix
                 .as_deref()
@@ -929,7 +971,7 @@ struct MatchedPlayerPattern {
     rank: (u8, u8, usize),
 }
 
-fn parse_match_target(pattern: &str) -> (Option<PlayerMatchTarget>, &str) {
+pub(crate) fn parse_match_target(pattern: &str) -> (Option<PlayerMatchTarget>, &str) {
     if let Some(body) = pattern.strip_prefix("identity:") {
         (Some(PlayerMatchTarget::Identity), body)
     } else if let Some(body) = pattern.strip_prefix("bus:") {
@@ -939,7 +981,7 @@ fn parse_match_target(pattern: &str) -> (Option<PlayerMatchTarget>, &str) {
     }
 }
 
-fn matches_normalized_pattern(pattern: &str, candidate: &str) -> bool {
+pub(crate) fn matches_normalized_pattern(pattern: &str, candidate: &str) -> bool {
     let normalized = if is_regex_pattern(pattern) {
         pattern.to_string()
     } else {
@@ -978,11 +1020,11 @@ fn match_compiled_player_pattern(
     })
 }
 
-fn is_wildcard_pattern(s: &str) -> bool {
+pub(crate) fn is_wildcard_pattern(s: &str) -> bool {
     !is_regex_pattern(s) && (s.contains('*') || s.contains('?'))
 }
 
-fn is_regex_pattern(s: &str) -> bool {
+pub(crate) fn is_regex_pattern(s: &str) -> bool {
     (s.starts_with("re:") && s.len() > 3) || (s.starts_with('/') && s.ends_with('/') && s.len() > 2)
 }
 
@@ -2278,7 +2320,7 @@ impl WebPlayerConfig {
     }
 }
 
-fn url_host_for_match(url: &str) -> String {
+pub(crate) fn url_host_for_match(url: &str) -> String {
     if let Ok(parsed) = Url::parse(url) {
         if let Some(host) = parsed.host_str() {
             return host.to_string();
@@ -2287,10 +2329,50 @@ fn url_host_for_match(url: &str) -> String {
     url.to_string()
 }
 
+pub(crate) fn web_pattern_score(
+    compiled: &CompiledPattern,
+    raw: &str,
+    url_host: &str,
+) -> Option<(u8, usize)> {
+    match compiled {
+        CompiledPattern::Exact(p) if p == url_host => Some((3, raw.len())),
+        CompiledPattern::Regex(_) if compiled.matches(url_host) => Some((2, raw.len())),
+        CompiledPattern::Wildcard(_) if compiled.matches(url_host) => {
+            Some((1, pattern_specificity(raw)))
+        }
+        _ => {
+            if !is_regex_pattern(raw) && !is_wildcard_pattern(raw) && url_host.contains(raw) {
+                Some((0, raw.len()))
+            } else {
+                None
+            }
+        }
+    }
+}
+
 fn is_http_url(url: &str) -> bool {
     Url::parse(url)
         .map(|p| matches!(p.scheme(), "http" | "https"))
         .unwrap_or(false)
+}
+
+fn matching_title_suffix(web: &WebPlayerConfig, title: Option<&str>) -> Option<String> {
+    let title = title?;
+    if let Some(suffix) = web.title_suffix.as_deref() {
+        if suffix.trim().is_empty() {
+            return None;
+        }
+        if title.ends_with(suffix) {
+            return Some(suffix.to_string());
+        }
+    }
+    if let Some(name) = web.name.as_deref() {
+        let fallback = format!(" | {name}");
+        if title.ends_with(&fallback) {
+            return Some(fallback);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -2635,6 +2717,148 @@ mod web_player_tests {
     }
 
     #[test]
+    fn url_matched_web_player_strips_title_suffix_and_respects_blank_suffix() {
+        let mut cfg = Config::default();
+        cfg.user_web_player.insert(
+            "custom_radio".into(),
+            WebPlayerConfigLayer {
+                match_patterns: Some(vec!["custom.radio.test".into()]),
+                name: Some("Custom Radio".into()),
+                ignore: Some(false),
+                ..Default::default()
+            },
+        );
+        cfg.user_web_player.insert(
+            "explicit_suffix".into(),
+            WebPlayerConfigLayer {
+                match_patterns: Some(vec!["explicit.radio.test".into()]),
+                name: Some("Explicit Radio".into()),
+                title_suffix: Some(" - Live".into()),
+                ignore: Some(false),
+                ..Default::default()
+            },
+        );
+        cfg.user_web_player.insert(
+            "blank_suffix".into(),
+            WebPlayerConfigLayer {
+                match_patterns: Some(vec!["blank.radio.test".into()]),
+                name: Some("Blank Radio".into()),
+                title_suffix: Some("   ".into()),
+                ignore: Some(false),
+                ..Default::default()
+            },
+        );
+        cfg.rebuild_merged_web_player();
+        cfg.precompile_patterns();
+
+        let fallback = cfg.resolve_source(
+            "Chromium",
+            "chromium",
+            Some("https://custom.radio.test/live"),
+            Some("Show One | Custom Radio"),
+        );
+        assert_eq!(fallback.web_player_key.as_deref(), Some("custom_radio"));
+        assert_eq!(fallback.title_suffix.as_deref(), Some(" | Custom Radio"));
+
+        let explicit = cfg.resolve_source(
+            "Chromium",
+            "chromium",
+            Some("https://explicit.radio.test/live"),
+            Some("Show Two - Live"),
+        );
+        assert_eq!(explicit.web_player_key.as_deref(), Some("explicit_suffix"));
+        assert_eq!(explicit.title_suffix.as_deref(), Some(" - Live"));
+
+        let blank = cfg.resolve_source(
+            "Chromium",
+            "chromium",
+            Some("https://blank.radio.test/live"),
+            Some("Show Three | Blank Radio"),
+        );
+        assert_eq!(blank.web_player_key.as_deref(), Some("blank_suffix"));
+        assert_eq!(blank.title_suffix, None);
+    }
+
+    #[test]
+    fn title_only_web_player_matches_with_url_without_leaking_patterned_entries() {
+        let mut cfg = Config::default();
+        cfg.user_web_player.insert(
+            "addr_site".into(),
+            WebPlayerConfigLayer {
+                match_patterns: Some(vec!["addr.example".into()]),
+                name: Some("Addr Site".into()),
+                title_suffix: Some(" | Addr Site".into()),
+                ignore: Some(false),
+                ..Default::default()
+            },
+        );
+        cfg.user_web_player.insert(
+            "suffix_only".into(),
+            WebPlayerConfigLayer {
+                match_patterns: Some(vec![]),
+                name: Some("Suffix Radio".into()),
+                title_suffix: Some(" | Suffix Radio".into()),
+                ignore: Some(false),
+                ..Default::default()
+            },
+        );
+        cfg.user_web_player.insert(
+            "blank_title_only".into(),
+            WebPlayerConfigLayer {
+                match_patterns: Some(vec![]),
+                name: Some("Muted Radio".into()),
+                title_suffix: Some("".into()),
+                ignore: Some(false),
+                ..Default::default()
+            },
+        );
+        cfg.rebuild_merged_web_player();
+        cfg.precompile_patterns();
+
+        // Title-only entry matches when URL is present and no address rule matches.
+        let matched = cfg.resolve_source(
+            "Firefox",
+            "firefox",
+            Some("https://other.example/stream"),
+            Some("Night Mix | Suffix Radio"),
+        );
+        assert_eq!(matched.route, SourceRoute::WebPlayer);
+        assert_eq!(matched.web_player_key.as_deref(), Some("suffix_only"));
+        assert_eq!(matched.title_suffix.as_deref(), Some(" | Suffix Radio"));
+
+        // Address match always wins over a title-only rule.
+        let addr_wins = cfg.resolve_source(
+            "Firefox",
+            "firefox",
+            Some("https://addr.example/watch"),
+            Some("Night Mix | Suffix Radio"),
+        );
+        assert_eq!(addr_wins.web_player_key.as_deref(), Some("addr_site"));
+        assert_eq!(addr_wins.title_suffix, None);
+
+        // An entry with address patterns never matches a foreign URL via title.
+        let foreign = cfg.resolve_source(
+            "Firefox",
+            "firefox",
+            Some("https://foreign.example/watch"),
+            Some("Track | Addr Site"),
+        );
+        assert_eq!(foreign.route, SourceRoute::UnmatchedWeb);
+        assert!(foreign.web_player_key.is_none());
+        assert!(foreign.config.ignore);
+
+        // Blank title_suffix still disables matching.
+        let blank = cfg.resolve_source(
+            "Firefox",
+            "firefox",
+            Some("https://foreign.example/watch"),
+            Some("Track | Muted Radio"),
+        );
+        assert_eq!(blank.route, SourceRoute::UnmatchedWeb);
+        assert!(blank.config.ignore);
+    }
+
+    #[test]
     fn blank_title_suffix_disables_title_matching_and_overrides_bundled() {
         let mut cfg = Config::default();
         cfg.bundled_web_player.insert(
@@ -2939,22 +3163,7 @@ fn find_matching_web_player_entry(
             let raw_patterns = layer.effective_patterns();
             let raw = raw_patterns.get(idx).copied().unwrap_or("");
 
-            let score: Option<(u8, usize)> = match compiled {
-                CompiledPattern::Exact(p) if p == url_host => Some((3, raw.len())),
-                CompiledPattern::Regex(_) if compiled.matches(url_host) => Some((2, raw.len())),
-                CompiledPattern::Wildcard(_) if compiled.matches(url_host) => {
-                    Some((1, pattern_specificity(raw)))
-                }
-                _ => {
-                    // Fallback: contains match (only for non-regex, non-wildcard strings)
-                    if !is_regex_pattern(raw) && !is_wildcard_pattern(raw) && url_host.contains(raw)
-                    {
-                        Some((0, raw.len()))
-                    } else {
-                        None
-                    }
-                }
-            };
+            let score = web_pattern_score(compiled, raw, url_host);
 
             let Some(score) = score else { continue };
 

@@ -8,7 +8,7 @@ use crate::{
     player::{
         bridge_browser, canonical_player_bus_name, is_mprisence_web_bridge_bus,
         is_playerctld_no_active_error, merge_url_duplicates, select_richest_player,
-        should_suppress_native, Player, PlayerFinder,
+        should_suppress_native, BridgedSource, Player, PlayerFinder,
     },
     utils::normalize_player_identity,
 };
@@ -47,7 +47,7 @@ fn group_key(bus_name: &str, identity: &str) -> SmolStr {
     }
 }
 
-fn resolve_player(
+pub(crate) fn resolve_player(
     config: &Config,
     identity: &str,
     bus_name: &str,
@@ -74,6 +74,16 @@ fn resolve_player(
         resolution.web_player_key.as_deref(),
     );
     (resolution, allowed)
+}
+
+fn normalized_title(title: Option<&str>, suffix: Option<&str>) -> Option<String> {
+    let title = title?;
+    let stripped = match suffix {
+        Some(s) => title.strip_suffix(s).map(str::trim_end).unwrap_or(title),
+        None => title,
+    };
+    let trimmed = stripped.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 /// Single source of truth for which live players are shown on Discord.
@@ -123,7 +133,7 @@ pub fn select_active_players(config: &Config) -> Result<SelectionResult, String>
     }
 
     let merged = merge_url_duplicates(shown_candidates);
-    let bridged_sources: Vec<(String, String)> = merged
+    let bridged_sources: Vec<BridgedSource> = merged
         .values()
         .flatten()
         .filter(|p| is_mprisence_web_bridge_bus(p.bus_name()))
@@ -131,7 +141,20 @@ pub fn select_active_players(config: &Config) -> Result<SelectionResult, String>
             let metadata = p.get_metadata().ok()?;
             let browser = bridge_browser(&metadata)?;
             let url = metadata.url().map(|s| s.to_string())?;
-            Some((browser, url))
+            let raw_title = metadata.title().map(|s| s.to_string());
+            let (resolution, _) = resolve_player(
+                config,
+                p.identity(),
+                &canonical_player_bus_name(p.bus_name()),
+                Some(&url),
+                raw_title.as_deref(),
+            );
+            let title = normalized_title(raw_title.as_deref(), resolution.title_suffix.as_deref());
+            Some(BridgedSource {
+                browser,
+                url,
+                title,
+            })
         })
         .collect();
 
@@ -141,11 +164,30 @@ pub fn select_active_players(config: &Config) -> Result<SelectionResult, String>
         let drop_group = !bridged_sources.is_empty()
             && players.iter().all(|p| {
                 let canon = canonical_player_bus_name(p.bus_name());
-                let native_url = p
-                    .get_metadata()
-                    .ok()
+                let metadata = p.get_metadata().ok();
+                let native_url = metadata
+                    .as_ref()
                     .and_then(|m| m.url().map(|s| s.to_string()));
-                should_suppress_native(&canon, native_url.as_deref(), &bridged_sources)
+                let native_raw_title = metadata
+                    .as_ref()
+                    .and_then(|m| m.title().map(|s| s.to_string()));
+                let (resolution, _) = resolve_player(
+                    config,
+                    p.identity(),
+                    &canon,
+                    native_url.as_deref(),
+                    native_raw_title.as_deref(),
+                );
+                let native_title = normalized_title(
+                    native_raw_title.as_deref(),
+                    resolution.title_suffix.as_deref(),
+                );
+                should_suppress_native(
+                    &canon,
+                    native_url.as_deref(),
+                    native_title.as_deref(),
+                    &bridged_sources,
+                )
             });
         if drop_group {
             suppressed.extend(players);
@@ -160,6 +202,25 @@ pub fn select_active_players(config: &Config) -> Result<SelectionResult, String>
         hidden,
         warnings,
     })
+}
+
+fn resolve_listed_player(
+    config: &Config,
+    identity: &str,
+    bus_name: &str,
+    url: Option<&str>,
+    title: Option<&str>,
+) -> (
+    crate::config::schema::SourceResolution,
+    Option<(String, WebPlayerConfig)>,
+    bool,
+) {
+    let (resolution, allowed) = resolve_player(config, identity, bus_name, url, title);
+    let web_player_match = resolution
+        .web_player_key
+        .as_ref()
+        .map(|key| (key.clone(), config.resolve_web_player_config(key)));
+    (resolution, web_player_match, allowed)
 }
 
 fn to_listed(
@@ -189,17 +250,13 @@ fn to_listed(
         Err(_) => (None, None, None, None, None),
     };
 
-    let (resolution, allowed) = resolve_player(
+    let (resolution, web_player_match, allowed) = resolve_listed_player(
         config,
         &identity,
         &player_bus_name,
         url.as_deref(),
         title.as_deref(),
     );
-    let web_player_match = resolution
-        .web_player_key
-        .as_ref()
-        .and_then(|_| config.matched_web_player_for_url(url.as_deref()));
 
     ListedPlayer {
         id,
@@ -264,4 +321,79 @@ pub fn discover_players(config: &Config) -> Result<(Vec<ListedPlayer>, Vec<Strin
             .then_with(|| a.player_bus_name.cmp(&b.player_bus_name))
     });
     Ok((entries, selected.warnings))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::schema::WebPlayerConfigLayer;
+
+    #[test]
+    fn resolve_listed_player_preserves_web_player_match_for_url_less_title_match() {
+        let mut cfg = Config::default();
+        cfg.web_player_enabled = true;
+        cfg.user_web_player.insert(
+            "custom_radio".into(),
+            WebPlayerConfigLayer {
+                match_patterns: Some(vec!["custom.radio.test".into()]),
+                name: Some("Custom Radio".into()),
+                ignore: Some(false),
+                ..Default::default()
+            },
+        );
+        cfg.user_web_player.insert(
+            "suffix_only".into(),
+            WebPlayerConfigLayer {
+                match_patterns: Some(vec![]),
+                name: Some("Suffix Radio".into()),
+                title_suffix: Some(" | Suffix Radio".into()),
+                ignore: Some(false),
+                ..Default::default()
+            },
+        );
+        cfg.rebuild_merged_web_player();
+        cfg.precompile_patterns();
+
+        let (resolution, web_match, allowed) = resolve_listed_player(
+            &cfg,
+            "Chromium",
+            "chromium",
+            None,
+            Some("Custom Radio Show | Custom Radio"),
+        );
+        assert!(allowed);
+        assert_eq!(resolution.route, SourceRoute::WebPlayer);
+        assert_eq!(resolution.web_player_key.as_deref(), Some("custom_radio"));
+        assert_eq!(
+            web_match
+                .as_ref()
+                .map(|(k, v)| (k.as_str(), v.name.as_deref())),
+            Some(("custom_radio", Some("Custom Radio")))
+        );
+
+        let (foreign_res, foreign_match, _) = resolve_listed_player(
+            &cfg,
+            "Chromium",
+            "chromium",
+            Some("https://other.example/watch"),
+            Some("Custom Radio Show | Custom Radio"),
+        );
+        assert_eq!(foreign_res.route, SourceRoute::UnmatchedWeb);
+        assert!(foreign_match.is_none());
+
+        let (title_only_res, title_only_match, _) = resolve_listed_player(
+            &cfg,
+            "Firefox",
+            "firefox",
+            Some("https://other.example/stream"),
+            Some("Night Mix | Suffix Radio"),
+        );
+        assert_eq!(title_only_res.route, SourceRoute::WebPlayer);
+        assert_eq!(
+            title_only_match
+                .as_ref()
+                .map(|(k, v)| (k.as_str(), v.name.as_deref())),
+            Some(("suffix_only", Some("Suffix Radio")))
+        );
+    }
 }

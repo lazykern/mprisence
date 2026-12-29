@@ -59,33 +59,44 @@ try {
 } catch {}
 
 // ── esbuild entries ──
-const entryPoints = {
+const esmEntryPoints = {
   "background": "src/background.ts",
-  "content": "src/content.ts",
-  "page-world": "src/page-world.ts",
   "options": "src/options.ts",
 };
 
+const iifeEntryPoints = {
+  "content": "src/content.ts",
+  "page-world": "src/page-world.ts",
+};
+
 async function build() {
-  const ctx = await esbuild.context({
-    entryPoints,
+  const sharedOptions = {
     outdir,
     bundle: true,
     sourcemap: !isStore,
     target: "es2022",
-    format: "esm",
     platform: "browser",
     define: { __GIT_SHA__: JSON.stringify(gitSha) },
     outbase: "src",
     outExtension: { ".js": ".js" },
+  };
+  const esmCtx = await esbuild.context({
+    ...sharedOptions,
+    entryPoints: esmEntryPoints,
+    format: "esm",
+  });
+  const iifeCtx = await esbuild.context({
+    ...sharedOptions,
+    entryPoints: iifeEntryPoints,
+    format: "iife",
   });
 
   if (isWatch) {
-    await ctx.watch();
+    await Promise.all([esmCtx.watch(), iifeCtx.watch()]);
     console.log(`Watching ${target}...`);
   } else {
-    await ctx.rebuild();
-    await ctx.dispose();
+    await Promise.all([esmCtx.rebuild(), iifeCtx.rebuild()]);
+    await Promise.all([esmCtx.dispose(), iifeCtx.dispose()]);
 
     if (isStore && target === "chromium") {
       delete merged.key;

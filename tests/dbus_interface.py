@@ -197,7 +197,13 @@ def read_frame(stream):
     return opcode, json.loads(stream.read(length))
 
 
-def serve_discord(listener, events):
+def serve_discord(listener, events, reply_mode=None):
+    """Serve fake Discord IPC frames.
+
+    If `reply_mode` is a dict with key `"refuse"` (a string reason or None),
+    `SET_ACTIVITY` replies with an `ERROR` payload containing that message;
+    otherwise it replies with an accepted frame echoing the nonce.
+    """
     while True:
         try:
             conn, _ = listener.accept()
@@ -220,10 +226,22 @@ def serve_discord(listener, events):
                             args = msg.get("args", {})
                             if "activity" in args:
                                 events.put(args["activity"])
-                            c.sendall(
-                                struct.pack("<II", 1, len(b'{"evt":null}'))
-                                + b'{"evt":null}'
-                            )
+                            refuse = reply_mode.get("refuse") if reply_mode else None
+                            if refuse and msg.get("cmd") == "SET_ACTIVITY":
+                                reply = {
+                                    "cmd": "SET_ACTIVITY",
+                                    "evt": "ERROR",
+                                    "data": {"code": 4000, "message": refuse},
+                                    "nonce": msg.get("nonce"),
+                                }
+                            else:
+                                reply = {
+                                    "cmd": msg.get("cmd"),
+                                    "evt": None,
+                                    "nonce": msg.get("nonce"),
+                                }
+                            body = json.dumps(reply).encode()
+                            c.sendall(struct.pack("<II", 1, len(body)) + body)
                 except OSError:
                     pass
 
@@ -447,34 +465,123 @@ def main():
                 assert st["activities"] == []
 
                 # 2. PreviewText with sample context when nothing plays
-                prev = call_json(p, "PreviewText", dbus.Array(["{{{title}}}", "{{#bad}}"], signature="s"))
+                prev = call_json(p, "PreviewText", dbus.Array(["{{{title}}}", "{{#bad}}", "{{{album}}}"], signature="s"))
+                assert prev["source"] == "example" and prev["is_live"] is False, prev
                 assert prev["lines"][0]["text"] == "Sample Track" and prev["lines"][0]["error"] is None
                 assert prev["lines"][1]["text"] is None and prev["lines"][1]["error"]
+                assert prev["lines"][1]["line"] == 1 and prev["lines"][1]["column"] is not None, prev["lines"][1]
+                assert prev["lines"][2]["text"] == "Sample Album" and prev["lines"][2]["error"] is None
+
+                # PreviewTextForPlayer distinguishes YouTube Music app and website
+                ytm_tpl = '{{#if (eq player_id "player:youtube_music")}}app{{else if (eq player_id "web:youtube_music")}}web{{else}}other{{/if}}'
+                prev_app = call_json(p, "PreviewTextForPlayer", "player:youtube_music", dbus.Array([ytm_tpl], signature="s"))
+                prev_web = call_json(p, "PreviewTextForPlayer", "web:youtube_music", dbus.Array([ytm_tpl], signature="s"))
+                assert prev_app["source"] == "example" and prev_app["player_id"] == "player:youtube_music"
+                assert prev_app["lines"][0]["text"] == "app", prev_app
+                assert prev_web["lines"][0]["text"] == "web", prev_web
 
                 # 3. Connect Discord + start player -> Changed("state") and live fields
+                reply_mode = {"refuse": None}
                 sock = socket.socket(socket.AF_UNIX)
                 sock.bind(str(sock_path))
                 sock.listen()
-                threading.Thread(target=serve_discord, args=(sock, discord_events), daemon=True).start()
+                threading.Thread(target=serve_discord, args=(sock, discord_events, reply_mode), daemon=True).start()
                 player = FakePlayer("vlc", "VLC Media Player", mainloop=glib_ml)
                 glib_conns.append(player.conn)
 
+                def _accepted():
+                    cur = call_json(p, "GetState")
+                    acts = cur.get("activities") or []
+                    if acts and acts[0].get("discord_status") == "accepted":
+                        return cur
+                    return None
+
                 st = wait_for(
-                    lambda: (s := call_json(p, "GetState")) if s_ok(call_json(p, "GetState")) else None,
-                    "Discord activity in GetState",
-                    timeout=8.0,
+                    _accepted,
+                    "discord_status=accepted in GetState",
+                    timeout=3.0,
                 )
                 assert st["discord_connected"] is True
                 act = st["activities"][0]
+                assert act["player_id"] == "player:vlc", act
                 assert act["player_name"] == "VLC Media Player"
                 assert act["details"] == "DBus Test Song"
                 assert act["state"] == "DBus Artist"
                 assert act["duration_ms"] == 200000
                 assert act["playback_state"] == "playing"
+                assert act["discord_status"] == "accepted", act
+                assert act["discord_error"] is None, act
+                accepted_sigs = []
+                t_dead = time.monotonic() + 1.0
+                while time.monotonic() < t_dead and "state" not in accepted_sigs:
+                    try:
+                        accepted_sigs.append(changed.get(timeout=0.05))
+                    except queue.Empty:
+                        pass
+                assert "state" in accepted_sigs, f"missing Changed(state) on accepted transition: {accepted_sigs}"
 
-                # PreviewText now uses the live track
-                prev_live = call_json(p, "PreviewText", dbus.Array(["{{{title}}} - {{{player}}}"], signature="s"))
-                assert prev_live["lines"][0]["text"] == "DBus Test Song - VLC Media Player", prev_live
+                # Refusal reply updates GetState promptly and emits Changed("state")
+                # Even with a 30s fallback_poll_interval, the daemon reacts via status_notify.
+                call_json(p, "SetSetting", dbus.Array(["fallback_poll_interval"], signature="s"), "30000")
+                time.sleep(0.3)
+                while not changed.empty():
+                    changed.get_nowait()
+                reply_mode["refuse"] = "Unknown Application ID"
+                player.set_track("Refused Song", "/t/refuse")
+
+                def _refused():
+                    cur = call_json(p, "GetState")
+                    acts = cur.get("activities") or []
+                    if acts and acts[0].get("discord_status") == "refused":
+                        return cur
+                    return None
+
+                st_refused = wait_for(
+                    _refused,
+                    "discord_status=refused in GetState",
+                    timeout=3.0,
+                )
+                ref_act = st_refused["activities"][0]
+                assert ref_act["discord_status"] == "refused", ref_act
+                assert ref_act["discord_error"] and "Unknown Application ID" in ref_act["discord_error"], ref_act
+                refused_sigs = []
+                t_dead = time.monotonic() + 1.0
+                while time.monotonic() < t_dead and "state" not in refused_sigs:
+                    try:
+                        refused_sigs.append(changed.get(timeout=0.05))
+                    except queue.Empty:
+                        pass
+                assert "state" in refused_sigs, f"missing Changed(state) on refused transition: {refused_sigs}"
+
+                # Restore accept mode, 1s fallback poll, and original track for subsequent assertions
+                call_json(p, "SetSetting", dbus.Array(["fallback_poll_interval"], signature="s"), "1000")
+                reply_mode["refuse"] = None
+                player.set_track("DBus Test Song", "/t/1")
+                def _restored():
+                    cur = call_json(p, "GetState")
+                    acts = cur.get("activities") or []
+                    if acts and acts[0].get("details") == "DBus Test Song" and acts[0].get("discord_status") == "accepted":
+                        return cur
+                    return None
+
+                st = wait_for(
+                    _restored,
+                    "restored accepted DBus Test Song",
+                    timeout=3.0,
+                )
+                act = st["activities"][0]
+
+                # PreviewText now uses the live track and exposes player_id
+                prev_live = call_json(p, "PreviewText", dbus.Array(["{{{title}}} - {{{player}}} ({{{player_id}}})"], signature="s"))
+                assert prev_live["source"] == "live" and prev_live["is_live"] is True, prev_live
+                assert prev_live["player_id"] == "player:vlc", prev_live
+                assert prev_live["lines"][0]["text"] == "DBus Test Song - VLC Media Player (player:vlc)", prev_live
+
+                prev_live_p = call_json(p, "PreviewTextForPlayer", "player:vlc", dbus.Array(["{{{player_id}}}: {{{title}}}"], signature="s"))
+                assert prev_live_p["is_live"] is True and prev_live_p["lines"][0]["text"] == "player:vlc: DBus Test Song", prev_live_p
+                prev_miss_p = call_json(p, "PreviewTextForPlayer", "player:mpv", dbus.Array(["{{{player_id}}}: {{{title}}}"], signature="s"))
+                assert prev_miss_p["is_live"] is False and prev_miss_p["source"] == "example", prev_miss_p
+                assert prev_miss_p["lines"][0]["text"] == "player:mpv: Sample Track", prev_miss_p
 
                 # Drain signals, verify NO per-second Changed("state") for position,
                 # and verify daemon CPU stays flat while idle.
@@ -533,15 +640,40 @@ def main():
                 by_id = {it["id"]: it for it in gp["players"]}
                 assert by_id["player:vlc"]["running"] is True
                 assert by_id["player:vlc"]["built_in"] is True
+                assert by_id["player:vlc"]["no_details"] is False
                 assert by_id["player:strawberry"]["running"] is False
                 assert by_id["player:strawberry"]["built_in"] is True
                 assert by_id["web:youtube_music"]["built_in"] is True
 
-                # Slow player must not block GetState during GetPlayers, SetPlayerShown, or AddPlayer
+                # TestPattern uses service matching code and validates patterns
+                tp_plain = call_json(p, "TestPattern", "player", "vlc")
+                assert tp_plain["valid"] is True and tp_plain["mode"] == "plain"
+                assert any(m["id"] == "player:vlc" for m in tp_plain["matches"]), tp_plain
+                tp_wild = call_json(p, "TestPattern", "player", "bus:vl*")
+                assert tp_wild["valid"] is True and tp_wild["mode"] == "wildcard"
+                assert any(m["id"] == "player:vlc" for m in tp_wild["matches"]), tp_wild
+                tp_re = call_json(p, "TestPattern", "player", "identity:re:^vlc")
+                assert tp_re["valid"] is True and tp_re["mode"] == "regex"
+                assert any(m["id"] == "player:vlc" for m in tp_re["matches"]), tp_re
+                tp_bad = call_json(p, "TestPattern", "player", "re:[unclosed")
+                assert tp_bad["valid"] is False and tp_bad["error"] and tp_bad["matches"] == [], tp_bad
+                expect_dbus_err(p, "TestPattern", "bogus", "vlc")
+
+                # CheckImageUrl enforces length, scheme, and blocks local/private addresses
+                chk_len = call_json(p, "CheckImageUrl", "https://example.com/" + "a" * 300)
+                assert chk_len["ok"] is False and "300" in chk_len["error"], chk_len
+                chk_ftp = call_json(p, "CheckImageUrl", "ftp://example.com/a.png")
+                assert chk_ftp["ok"] is False and "http" in chk_ftp["error"].lower(), chk_ftp
+                chk_local = call_json(p, "CheckImageUrl", "http://127.0.0.1/a.png")
+                assert chk_local["ok"] is False and "private or local" in chk_local["error"].lower(), chk_local
+                print("PASS: TestPattern and CheckImageUrl validation")
+
+                # Slow player must not block GetState during GetPlayers, TestPattern, SetPlayerShown, or AddPlayer
                 slow_player = FakePlayer("slowapp", "Slow App", delay=1.2, mainloop=glib_ml)
                 glib_conns.append(slow_player.conn)
                 for label, fn in (
                     ("GetPlayers", lambda b: iface_proxy(b).GetPlayers(timeout=15)),
+                    ("TestPattern", lambda b: iface_proxy(b).TestPattern("player", "vlc", timeout=15)),
                     ("SetPlayerShown", lambda b: iface_proxy(b).SetPlayerShown("player:vlc", True, timeout=15)),
                     ("AddPlayer", lambda b: iface_proxy(b).AddPlayer("Tmp", "player", "tmpapp", timeout=15)),
                 ):
@@ -690,18 +822,116 @@ def main():
                 assert "cover = { cache = { max_size_mb = 64, ttl_hours = 24 } }" in itxt, itxt
                 print("PASS: inline tables edited in place at both depths")
 
-                # 7. SetPlayerShown, AddPlayer, RemoveEntry
-                call_json(p, "AddPlayer", "Custom App", "player", "customapp")
+                # 7. SetPlayerShown, AddPlayer, AddPlayerWithDetails, AllowAndShowPlayer, RemoveEntry
+                added = call_json(p, "AddPlayerWithDetails", "Custom App", "player", "customapp", "my_icon-1", "1234567890")
+                assert added["key"] == "custom_app" and added["id"] == "player:custom_app" and added["created"] is True
+                txt_added = cfg_path.read_text()
+                assert 'icon = "my_icon-1"' in txt_added and 'app_id = "1234567890"' in txt_added
                 gp2 = {it["id"]: it for it in call_json(p, "GetPlayers")["players"]}
                 assert gp2["player:custom_app"]["built_in"] is False
-                call_json(p, "SetPlayerShown", "player:custom_app", False)
+                assert gp2["player:custom_app"]["seen_since_start"] is False
+
+                # Running player with empty metadata reports no_details=True and flips seen_since_start=True
+                empty_player = FakePlayer("customapp", "Custom App", mainloop=glib_ml)
+                glib_conns.append(empty_player.conn)
+                empty_player.props["Metadata"] = dbus.Dictionary({}, signature="sv")
+                empty_player.props["PlaybackStatus"] = "Stopped"
+                gp_seen = {it["id"]: it for it in call_json(p, "GetPlayers")["players"]}
+                assert gp_seen["player:custom_app"]["running"] is True, gp_seen["player:custom_app"]
+                assert gp_seen["player:custom_app"]["no_details"] is True, gp_seen["player:custom_app"]
+                assert gp_seen["player:custom_app"]["seen_since_start"] is True, gp_seen["player:custom_app"]
+                empty_player.close()
+                gp_after_close = {it["id"]: it for it in call_json(p, "GetPlayers")["players"]}
+                assert gp_after_close["player:custom_app"]["running"] is False
+                assert gp_after_close["player:custom_app"]["seen_since_start"] is True
+
+                shown_res = call_json(p, "SetPlayerShown", "player:custom_app", False)
+                assert shown_res["key"] == "custom_app" and shown_res["id"] == "player:custom_app"
                 assert {it["id"]: it for it in call_json(p, "GetPlayers")["players"]}["player:custom_app"]["shown"] is False
+
+                # Adding existing player changes nothing and reports which entry it is
+                before_dup = cfg_path.read_text()
+                dup = call_json(p, "AddPlayer", "Custom App Again", "player", "customapp")
+                assert dup["already_exists"] is True and dup["created"] is False and dup["key"] == "custom_app", dup
+                assert cfg_path.read_text() == before_dup
+
+                # Validation for app_id, name, icon
+                for path, bad in [
+                    (["player", "custom_app", "app_id"], '"abc123"'),
+                    (["player", "custom_app", "app_id"], '""'),
+                    (["player", "custom_app", "name"], '""'),
+                    (["player", "custom_app", "icon"], '"file:///tmp/a.png"'),
+                    (["player", "custom_app", "icon"], '"ftp://example.com/a.png"'),
+                    (["player", "custom_app", "icon"], '"bad icon"'),
+                    (["player", "custom_app", "icon"], '"a/b"'),
+                ]:
+                    expect_dbus_err(p, "SetSetting", dbus.Array(path, signature="s"), bad)
+                assert cfg_path.read_text() == before_dup
+
+                # Inline comment preserved + SetSettings atomic batch with single Changed signal
+                cfg_path.write_text(
+                    "interval = 2000 # keep inline\n"
+                    "event_driven = true\n"
+                    "fallback_poll_interval = 1000\n"
+                    "allowed_players = [\"player:vlc\"]\n"
+                    "[cover.provider]\nprovider = []\n"
+                    "[player.custom_app]\nignore = true # stay here\n"
+                )
+                time.sleep(0.35)
+                while not changed.empty():
+                    changed.get_nowait()
+                before_batch = cfg_path.read_text()
+                expect_dbus_err(
+                    p,
+                    "SetSettings",
+                    dbus.Array(
+                        [
+                            (dbus.Array(["interval"], signature="s"), "3333"),
+                            (dbus.Array(["player", "custom_app", "app_id"], signature="s"), '"nope"'),
+                        ],
+                        signature="(ass)",
+                    ),
+                )
+                assert cfg_path.read_text() == before_batch
+                call_json(
+                    p,
+                    "SetSettings",
+                    dbus.Array(
+                        [
+                            (dbus.Array(["interval"], signature="s"), "3333"),
+                            (dbus.Array(["fallback_poll_interval"], signature="s"), "1500"),
+                        ],
+                        signature="(ass)",
+                    ),
+                )
+                batch_txt = cfg_path.read_text()
+                assert "interval = 3333 # keep inline" in batch_txt, batch_txt
+                assert "fallback_poll_interval = 1500" in batch_txt, batch_txt
+                got_settings_sigs = []
+                t_dead = time.monotonic() + 1.0
+                while time.monotonic() < t_dead:
+                    try:
+                        s = changed.get(timeout=0.05)
+                        if s == "settings":
+                            got_settings_sigs.append(s)
+                    except queue.Empty:
+                        pass
+                assert len(got_settings_sigs) == 1, f"expected 1 settings signal, got {got_settings_sigs}"
+
+                # AllowAndShowPlayer adds one entry, removes nothing, and shows player
+                allowed_res = call_json(p, "AllowAndShowPlayer", "player:custom_app")
+                assert allowed_res["key"] == "custom_app" and allowed_res["added_rule"] == "player:custom_app", allowed_res
+                after_allow = cfg_path.read_text()
+                assert "player:vlc" in after_allow and "player:custom_app" in after_allow
+                assert "ignore = false # stay here" in after_allow, after_allow
+
                 expect_dbus_err(p, "RemoveEntry", "player", "vlc")
                 expect_dbus_err(p, "RemoveEntry", "player", "default")
                 expect_dbus_err(p, "RemoveEntry", "player", "missing")
                 call_json(p, "RemoveEntry", "player", "custom_app")
-                assert "custom_app" not in cfg_path.read_text()
-                print("PASS: SetPlayerShown, AddPlayer, RemoveEntry")
+                assert "[player.custom_app]" not in cfg_path.read_text()
+                call_json(p, "ResetSetting", dbus.Array(["allowed_players"], signature="s"))
+                print("PASS: SetPlayerShown, AddPlayerWithDetails, SetSettings, inline comments, AllowAndShowPlayer, RemoveEntry")
 
                 # 8. Concurrent edits via D-Bus and CLI at the same time
                 def dbus_set(k, v):
@@ -735,13 +965,66 @@ def main():
                 print("PASS: concurrent D-Bus and CLI edits")
 
                 # 9. Broken config and read-only config
-                cfg_path.write_text("broken = [toml\n")
+                cfg_path.write_text("event_driven = true\nbroken = [toml\n")
                 st_err = wait_for(
                     lambda: (s := call_json(p, "GetState")) if call_json(p, "GetState")["config_error"] else None,
                     "config_error on broken TOML",
                     timeout=6.0,
                 )
                 assert st_err["config_error"]
+                assert st_err["config_error_line"] == 2, st_err
+                gs_broken = call_json(p, "GetSettings")
+                assert gs_broken["config_error"] and gs_broken["config_error_line"] == 2, gs_broken
+                assert gs_broken["settings"], "GetSettings should return last loaded settings"
+                gp_broken = call_json(p, "GetPlayers")
+                assert gp_broken["config_error"] and gp_broken["config_error_line"] == 2, gp_broken
+                assert gp_broken["players"], "GetPlayers should return last loaded players"
+                broken_bytes = cfg_path.read_bytes()
+                expect_dbus_err(p, "SetSetting", dbus.Array(["interval"], signature="s"), "4000")
+                expect_dbus_err(
+                    p,
+                    "SetSettings",
+                    dbus.Array([(dbus.Array(["interval"], signature="s"), "4000")], signature="(ass)"),
+                )
+                expect_dbus_err(p, "AddPlayer", "NewApp", "player", "newapp")
+                expect_dbus_err(p, "SetPlayerShown", "player:vlc", False)
+                assert cfg_path.read_bytes() == broken_bytes
+
+                # Backup & RestoreDefaults & UndoRestoreDefaults (with symlink + private mode)
+                real_cfg = root / "real_config.toml"
+                real_cfg.write_bytes(broken_bytes)
+                real_cfg.chmod(0o640)
+                cfg_path.unlink()
+                cfg_path.symlink_to(real_cfg)
+
+                b1 = call_json(p, "BackupConfig")
+                b2 = call_json(p, "BackupConfig")
+                b1_path = Path(b1["backup_path"])
+                b2_path = Path(b2["backup_path"])
+                assert b1_path.parent == real_cfg.parent
+                assert b1_path.name.startswith("config.toml.bak-")
+                assert b2_path.name == f"{b1_path.name}-2", (b1_path.name, b2_path.name)
+                assert b1_path.read_bytes() == broken_bytes
+                assert (b1_path.stat().st_mode & 0o777) <= 0o600
+
+                rd = call_json(p, "RestoreDefaults")
+                rd_bak = Path(rd["backup_path"])
+                assert rd["can_undo"] is True
+                assert rd_bak.read_bytes() == broken_bytes
+                assert call_json(p, "GetState")["restore_undo_available"] is True
+                wait_for(lambda: call_json(p, "GetState")["config_error"] is None, "config_error cleared after restore", timeout=6.0)
+
+                # Undo works while unchanged
+                call_json(p, "UndoRestoreDefaults")
+                assert real_cfg.read_bytes() == broken_bytes
+                assert call_json(p, "GetState")["restore_undo_available"] is False
+
+                # Undo refused after file changes
+                call_json(p, "RestoreDefaults")
+                real_cfg.write_text("# modified\nevent_driven = true\nfallback_poll_interval = 1000\n[cover.provider]\nprovider = []\n")
+                assert call_json(p, "GetState")["restore_undo_available"] is False
+                expect_dbus_err(p, "UndoRestoreDefaults")
+                cfg_path.unlink()
                 cfg_path.write_text("# restored\nevent_driven = true\nfallback_poll_interval = 1000\n[cover.provider]\nprovider = []\n")
                 wait_for(lambda: call_json(p, "GetState")["config_error"] is None, "config_error cleared", timeout=6.0)
 
@@ -749,7 +1032,7 @@ def main():
                 assert call_json(p, "GetState")["config_writable"] is False
                 expect_dbus_err(p, "SetSetting", dbus.Array(["interval"], signature="s"), "4000")
                 cfg_path.chmod(0o644)
-                print("PASS: broken config error reporting and read-only config")
+                print("PASS: broken config fallback+line, backup/restore/undo with symlink, read-only config")
 
                 # 10. Caller that never reads replies + large messages + bursts + Discord disconnect
                 raw_conn = dbus.bus.BusConnection(os.environ["DBUS_SESSION_BUS_ADDRESS"])

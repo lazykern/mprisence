@@ -317,7 +317,9 @@ allow_streaming = true
 
 To hide one site instead of all websites, set `ignore = true` on that site's
 entry. A website without a matching `[web_player.*]` entry is always hidden.
-Matched web players always allow streaming.
+Matched web players always allow streaming. For most sites you add yourself,
+turn on "Other websites" in the browser extension settings so the page address
+is sent to mprisence.
 
 mprisence supports two paths for browser media. Try Browser MPRIS first; switch to the bridge if metadata or controls are lacking.
 
