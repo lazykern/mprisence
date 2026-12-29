@@ -340,6 +340,24 @@ fn a_row_leaves_the_inherited_link_to_the_card() {
 }
 
 #[test]
+fn a_website_without_an_icon_leaves_the_shared_link_to_the_card() {
+    let path = std::env::temp_dir().join(format!("mprisence-web-{}.toml", std::process::id()));
+    std::fs::write(
+        &path,
+        "[web_player.default]\nicon = \"https://example.com/shared.png\"\n\
+         [web_player.mine]\nmatch_patterns = [\"mine.example\"]\nname = \"Mine\"\n",
+    )
+    .unwrap();
+    let settings = crate::store::read_file(&path);
+    std::fs::remove_file(&path).unwrap();
+    let players = PlayerIcons::from_entries(settings.unwrap().entries());
+    let icon = players.for_player("web:mine").unwrap();
+    assert_eq!(icon.icon, "https://example.com/shared.png");
+    assert!(players.is_default(icon));
+    assert!(!icon.own);
+}
+
+#[test]
 fn a_bundled_website_link_needs_no_request_in_a_row() {
     let desktop = Desktop::new();
     let icons = Icons::new(
