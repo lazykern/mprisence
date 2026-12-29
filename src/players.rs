@@ -1011,14 +1011,16 @@ fn allowed_players_only_scoped_keys(cfg: &Config) -> bool {
 }
 
 /// Whether `allowed_players` lets through a player that is not open, going by its key and
-/// match patterns. A wildcard or regular expression there leaves its names unknown, and
-/// an unknown name is not called blocked.
+/// match patterns. A player is not called blocked when those leave its names unknown:
+/// one of its patterns is a wildcard or regular expression, or a rule asks for an
+/// `identity:` or `bus:` name that none of its patterns gives.
 fn closed_player_allowed(cfg: &Config, key: &str) -> bool {
     let keys = [key.to_string()];
     if cfg.is_source_allowed("", "", &keys, None) {
         return true;
     }
     let mut unknown_names = false;
+    let mut named = Vec::new();
     let patterns = cfg
         .merged_player
         .get(key)
@@ -1030,6 +1032,7 @@ fn closed_player_allowed(cfg: &Config, key: &str) -> bool {
             unknown_names = true;
             continue;
         }
+        named.extend(target);
         let identity = if target == Some(PlayerMatchTarget::Bus) {
             ""
         } else {
@@ -1044,6 +1047,11 @@ fn closed_player_allowed(cfg: &Config, key: &str) -> bool {
             return true;
         }
     }
+    unknown_names |= cfg.allowed_players.iter().any(|rule| {
+        parse_match_target(rule)
+            .0
+            .is_some_and(|t| !named.contains(&t))
+    });
     unknown_names && !allowed_players_only_scoped_keys(cfg)
 }
 
@@ -1262,7 +1270,9 @@ mod tests {
         assert!(!blocked("vlc", "player:vlc"));
         assert!(blocked("vlc", "player:amberol"));
         assert!(!blocked("VLC Media Player", "player:vlc"));
-        assert!(blocked("identity:vlc*", "player:amberol"));
+        // Amberol's settings do not say what it calls itself or its bus.
+        assert!(!blocked("identity:vlc*", "player:amberol"));
+        assert!(!blocked("bus:vlc", "player:amberol"));
         assert!(!blocked("*amber*", "player:amberol"));
         assert!(blocked("*amber*", "player:vlc"));
         assert!(!blocked("re:^vlc_.*", "player:vlc"));
