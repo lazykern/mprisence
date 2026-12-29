@@ -41,6 +41,9 @@ pub enum MprisenceError {
     #[error("MPRIS client error: {0}")]
     MprisClient(#[from] ClientError),
 
+    #[error("Player discovery error: {0}")]
+    Discovery(String),
+
     #[error("Discord error: {0}")]
     Discord(#[from] DiscordError),
 }

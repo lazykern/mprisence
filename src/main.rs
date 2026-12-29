@@ -4,11 +4,9 @@ use cover::CoverManager;
 use error::MprisenceError;
 use log::{debug, error, info, trace, warn};
 use player::{
-    bridge_browser, canonical_player_bus_name, compute_presence_migrations,
+    compute_presence_migrations,
     events::{self, EventOutcome, PlayerEvent},
-    is_mprisence_web_bridge_bus, is_playerctld_no_active_error, merge_url_duplicates,
-    select_richest_player, select_winner_idx, should_suppress_native, BucketSummary, Player,
-    PlayerFinder, PlayerIdentifier,
+    select_richest_player, select_winner_idx, BucketSummary, PlayerIdentifier,
 };
 use presence::Presence;
 use smol_str::SmolStr;
@@ -59,10 +57,24 @@ async fn main() -> Result<(), error::Error> {
 
     match cli.command {
         Some(cmd) => {
-            if cmd.requires_config() {
-                config::initialize()?;
+            let result = if cmd.requires_config() {
+                config::initialize().map_err(error::Error::from)
+            } else {
+                Ok(())
+            };
+            let result = match result {
+                Ok(()) => cmd.execute().await,
+                Err(err) => Err(err),
+            };
+            if let Err(err) = result {
+                match err {
+                    error::Error::Settings(msg) | error::Error::Autostart(msg) => {
+                        eprintln!("{msg}");
+                    }
+                    other => eprintln!("{other}"),
+                }
+                std::process::exit(1);
             }
-            cmd.execute().await?
         }
         None => {
             info!("Starting mprisence");
@@ -215,112 +227,14 @@ impl Mprisence {
 
         trace!("Scanning for active media players");
 
-        let mut player_finder = PlayerFinder::new()?;
-        player_finder.set_player_timeout_ms(5000);
-
-        // Phase 1: collect all allowed, non-ignored players and group them by
-        // normalised identity so that multiple bus names for the same underlying
-        // player (e.g. `mpd` and `playerctld`) are treated as one logical player.
-        let mut candidates: HashMap<SmolStr, Vec<Player>> = HashMap::new();
-
-        for player in player_finder.iter_players()? {
-            let player = match player {
-                Ok(p) => p,
-                Err(err) if is_playerctld_no_active_error(err.client_error()) => {
-                    debug!("Skipping playerctld proxy without an active player during discovery");
-                    continue;
-                }
-                Err(err) => {
-                    warn!("Skipping MPRIS player after discovery failure: {}", err);
-                    continue;
-                }
-            };
-
-            let id = PlayerIdentifier::from(&player);
-
-            let metadata = player.get_metadata().ok();
-            let url = metadata
-                .as_ref()
-                .and_then(|m| m.url().map(|s| s.to_string()));
-            let title = metadata
-                .as_ref()
-                .and_then(|m| m.title().map(|s| s.to_string()));
-            let resolution = self.config.resolve_source(
-                &id.identity,
-                &id.player_bus_name,
-                url.as_deref(),
-                title.as_deref(),
-            );
-            if !self
-                .config
-                .is_source_allowed(&id.identity, &id.player_bus_name, &resolution)
-            {
-                trace!("Skipping disallowed player: {}", id.identity);
-                continue;
-            }
-            if resolution.config.ignore {
-                trace!(
-                    "Skipping ignored player: {} ({})",
-                    id.identity,
-                    url.as_deref().unwrap_or("no URL")
-                );
-                continue;
-            }
-
-            // Bridge players are one-per-tab: their canonical bus name
-            // (`mprisence_web.<site>.<hash>`) is unique per tab, so key by it.
-            // Native players are keyed by normalized identity so multiple bus
-            // names for the same player still collapse to one.
-            let norm_id = if is_mprisence_web_bridge_bus(&id.player_bus_name) {
-                id.player_bus_name.clone()
-            } else {
-                SmolStr::new(utils::normalize_player_identity(&id.identity))
-            };
-            candidates.entry(norm_id).or_default().push(player);
+        let selected = self
+            .config
+            .with_config(player::listing::select_active_players)
+            .map_err(MprisenceError::Discovery)?;
+        for warning in selected.warnings {
+            warn!("Skipping MPRIS player after discovery failure: {}", warning);
         }
-
-        // Phase 1.5: merge identity groups that share the same xesam:url, so
-        // that e.g. plasma-browser-integration and the native browser MPRIS
-        // endpoint exposing the same tab are tracked as one logical player.
-        let candidates = merge_url_duplicates(candidates);
-
-        // Phase 1.6a: when a native browser MPRIS endpoint exposes the same
-        // tab as a live bridge player, suppress the native endpoint so the tab
-        // is not double-counted. Keep unrelated native browser entries (e.g.
-        // SoundCloud in the browser when only YouTube tabs are bridged).
-        let bridged_sources: Vec<(String, String)> = candidates
-            .values()
-            .flatten()
-            .filter(|p| is_mprisence_web_bridge_bus(p.bus_name()))
-            // A D-Bus metadata error silently skips the player for this scan cycle.
-            .filter_map(|p| {
-                let metadata = p.get_metadata().ok()?;
-                let browser = bridge_browser(&metadata)?;
-                let url = metadata.url().map(|s| s.to_string())?;
-                Some((browser, url))
-            })
-            .collect();
-        let candidates: HashMap<SmolStr, Vec<Player>> = if bridged_sources.is_empty() {
-            candidates
-        } else {
-            candidates
-                .into_iter()
-                // A post-merge candidate group holds players of a single kind
-                // (bridge groups are keyed per-tab and never URL-merged), so a
-                // group is dropped only when every player in it is a native
-                // browser bus already represented by a bridge player.
-                .filter(|(_, players)| {
-                    !players.iter().all(|p| {
-                        let canon = canonical_player_bus_name(p.bus_name());
-                        let native_url = p
-                            .get_metadata()
-                            .ok()
-                            .and_then(|m| m.url().map(|s| s.to_string()));
-                        should_suppress_native(&canon, native_url.as_deref(), &bridged_sources)
-                    })
-                })
-                .collect()
-        };
+        let candidates = selected.shown;
 
         // Phase 1.6: presence-key migration. When URL-merge changes the
         // post-merge norm_id of an existing logical player (e.g. plasma
@@ -567,10 +481,12 @@ impl Mprisence {
     async fn run_polling(&mut self) -> Result<(), MprisenceError> {
         let mut interval = tokio::time::interval(Duration::from_millis(self.config.interval()));
         let mut cache_cleanup_interval = tokio::time::interval(Duration::from_secs(6 * 60 * 60));
+        let shutdown = shutdown_signal();
+        tokio::pin!(shutdown);
 
         loop {
             tokio::select! {
-                _ = shutdown_signal() => {
+                _ = &mut shutdown => {
                     info!("Shutting down mprisence");
                     self.destroy_discord_clients();
                     break;
@@ -633,9 +549,12 @@ impl Mprisence {
         }
         self.ensure_listeners(&event_tx);
 
+        let shutdown = shutdown_signal();
+        tokio::pin!(shutdown);
+
         loop {
             tokio::select! {
-                _ = shutdown_signal() => {
+                _ = &mut shutdown => {
                     info!("Shutting down mprisence");
                     self.destroy_discord_clients();
                     break;

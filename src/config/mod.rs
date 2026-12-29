@@ -254,11 +254,12 @@ impl ConfigManager {
         self.path.clone()
     }
 
-    pub fn snapshot(&self) -> Config {
-        self.config
+    pub fn with_config<R>(&self, f: impl FnOnce(&Config) -> R) -> R {
+        let guard = self
+            .config
             .read()
-            .expect("Failed to read config: RwLock poisoned")
-            .clone()
+            .expect("Failed to read config: RwLock poisoned");
+        f(&guard)
     }
 
     pub fn write(&self) -> Result<impl std::ops::DerefMut<Target = Config> + '_, ConfigError> {
@@ -330,7 +331,7 @@ fn setup_file_watcher(config_path: PathBuf, config: Arc<ConfigManager>) -> Resul
     }
     let config_filename = config_filename.unwrap();
 
-    let mut last_reload = Instant::now();
+    let mut last_reload: Option<Instant> = None;
     const DEBOUNCE_DURATION: Duration = Duration::from_millis(250);
 
     std::thread::spawn(move || {
@@ -366,10 +367,12 @@ fn setup_file_watcher(config_path: PathBuf, config: Arc<ConfigManager>) -> Resul
                                 event.paths
                             );
                             let now = Instant::now();
-                            if now.duration_since(last_reload) >= DEBOUNCE_DURATION {
+                            if last_reload
+                                .is_none_or(|prev| now.duration_since(prev) >= DEBOUNCE_DURATION)
+                            {
                                 match config_manager_clone.reload() {
                                     Ok(_) => {
-                                        last_reload = now; // Update timestamp on success
+                                        last_reload = Some(now); // Update timestamp on success
                                         log::debug!(
                                             "Config reloaded successfully after event: Kind={:?}",
                                             event.kind
