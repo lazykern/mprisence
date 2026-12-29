@@ -245,6 +245,16 @@ fn another_track_shows_on_the_card_until_the_line_is_left() {
 }
 
 #[test]
+fn the_third_line_is_written_from_its_code() {
+    let mut page = Page::new(FILE, Part::Third);
+    page.button("Code");
+    page.type_into("Third line code", "{{{year}}}");
+    page.button("Save");
+    assert_eq!(page.template("large_text"), "{{{year}}}");
+    page.comments_kept();
+}
+
+#[test]
 fn a_ready_made_choice_is_written() {
     let mut page = Page::new(FILE, Part::First);
     page.click(Role::RadioButton, "Album: Sample Album");
