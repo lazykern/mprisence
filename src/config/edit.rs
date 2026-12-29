@@ -149,6 +149,7 @@ pub fn parse_website_host(input: &str) -> Result<String, String> {
         return Err("Enter a valid website address.".to_string());
     };
     let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host).to_string();
     let valid_chars = host
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'));
@@ -283,6 +284,10 @@ mod tests {
         assert_eq!(
             parse_website_host("https://Music.Example.com/watch?v=1").unwrap(),
             "music.example.com"
+        );
+        assert_eq!(
+            parse_website_host("https://www.mixcloud.com/live").unwrap(),
+            "mixcloud.com"
         );
         assert_eq!(parse_website_host("example.com").unwrap(), "example.com");
         assert!(parse_website_host("").is_err());
