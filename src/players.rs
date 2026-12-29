@@ -1147,16 +1147,30 @@ const BROWSERS: &[&str] = &[
     "microsoft_edge",
     "opera",
     "plasma-browser-integration",
-    BRIDGE_CONFIG_KEY,
 ];
 
-/// Whether `allowed_players` lets through a website that is not open, either by name or
-/// through a browser it could play in.
+/// Whether `allowed_players` lets through a website that is not open, in any browser it
+/// could play in or as a tab the browser extension publishes under the site's name.
 fn closed_website_allowed(cfg: &Config, key: &str) -> bool {
-    cfg.is_source_allowed("", "", &[], Some(key))
-        || BROWSERS
-            .iter()
-            .any(|browser| cfg.is_source_allowed(browser, browser, &[browser.to_string()], None))
+    let allowed = |identity: &str, bus: &str, resolved_as: &str| {
+        let keys: Vec<String> = cfg
+            .resolve_player_config(resolved_as, resolved_as)
+            .matches
+            .into_iter()
+            .map(|m| m.config_key)
+            .collect();
+        cfg.is_source_allowed(identity, bus, &keys, Some(key))
+    };
+    let site = cfg
+        .effective_web_player_configs()
+        .get(key)
+        .and_then(|c| c.name.clone())
+        .unwrap_or_else(|| key.to_string());
+    let tab = format!("{BRIDGE_CONFIG_KEY}.web.{key}.p0");
+    BROWSERS
+        .iter()
+        .any(|browser| allowed(browser, browser, browser))
+        || allowed(&site, &tab, BRIDGE_CONFIG_KEY)
 }
 
 /// Whether `allowed_players` lets through a player that is not open, going by its key and
@@ -1452,8 +1466,9 @@ mod tests {
         assert!(blocked("*mpv*", "web:soundcloud"));
         assert!(!blocked("web_player:soundcloud", "web:soundcloud"));
         assert!(!blocked("Mozilla Firefox", "web:soundcloud"));
-        assert!(!blocked("player:firefox", "web:soundcloud"));
         assert!(!blocked("bus:chrom*", "web:soundcloud"));
+        assert!(!blocked("bus:mprisence_web.*", "web:soundcloud"));
+        assert!(!blocked("SoundCloud", "web:soundcloud"));
 
         // `players list` leaves out the built-in ones and reads the added ones the same way.
         cfg.allowed_players = vec!["vlc".to_string()];
@@ -1462,6 +1477,48 @@ mod tests {
         let listed = super::list_players(&cfg, &[]);
         assert_eq!(listed[0].blocked_option, Some("allowed_players"));
         assert!(!listed[0].shown);
+    }
+
+    #[test]
+    fn a_closed_website_agrees_with_the_same_site_open_in_a_browser() {
+        for (allowed, entry, expected) in [
+            ("player:firefox", None, false),
+            ("player:firefox", Some("firefox"), true),
+            ("player:my_browser", None, false),
+            ("player:my_browser", Some("my_browser"), true),
+            ("Mozilla Firefox", None, true),
+            ("bus:firefox", None, true),
+            ("vlc", None, false),
+        ] {
+            let mut cfg = crate::config::load_default_config().unwrap();
+            cfg.allowed_players = vec![allowed.to_string()];
+            if let Some(entry) = entry {
+                let layer = crate::config::schema::PlayerConfigLayer {
+                    match_patterns: Some(vec!["firefox".to_string()]),
+                    ..Default::default()
+                };
+                cfg.user_player.insert(entry.to_string(), layer);
+                cfg.rebuild_merged_player();
+            }
+            cfg.precompile_patterns();
+            let (_, open) = crate::player::listing::resolve_player(
+                &cfg,
+                "Mozilla Firefox",
+                "firefox",
+                Some("https://soundcloud.com/a/b"),
+                None,
+            );
+            let closed = super::list_players_with_builtins(&cfg, &[])
+                .into_iter()
+                .find(|item| item.id == "web:soundcloud")
+                .unwrap();
+            assert_eq!(open, expected, "open {allowed} {entry:?}");
+            assert_eq!(
+                closed.blocked_option.is_none(),
+                expected,
+                "{allowed} {entry:?}"
+            );
+        }
     }
 
     fn bridge_tab(cfg: &super::Config, bus: &str, url: &str) -> super::ListedPlayer {
