@@ -15,7 +15,8 @@ use mprisence_desktop::app::card::{preview, Part};
 use mprisence_desktop::app::players::backend::{self, PictureCheck};
 use mprisence_desktop::app::{Tab, View};
 use mprisence_desktop::model::{
-    ActivityInfo, AppSnapshot, BrokenConfig, PlayerRow, ServiceConnection, ServiceState, UiAction,
+    ActivityInfo, AppSnapshot, BrokenConfig, PlayerIcon, PlayerRow, ServiceConnection,
+    ServiceState, UiAction,
 };
 use mprisence_desktop::store::{self, read_file, Settings};
 
@@ -186,13 +187,25 @@ impl Page {
         let writes: Vec<_> = self
             .actions
             .borrow_mut()
-            .extract_if(.., |a| matches!(a, UiAction::Write { .. }))
+            .extract_if(.., |a| {
+                matches!(a, UiAction::Write { .. } | UiAction::Undo { .. })
+            })
             .collect();
         for action in writes {
-            let UiAction::Write { ticket, changes } = action else {
-                unreachable!()
+            let (ticket, result) = match action {
+                UiAction::Write { ticket, changes } => {
+                    (ticket, store::write(None, &self.config, &changes))
+                }
+                UiAction::Undo {
+                    ticket,
+                    token,
+                    changes,
+                } => (
+                    ticket,
+                    store::undo(None, &self.config, &token, &changes).map(|_| None),
+                ),
+                _ => unreachable!(),
             };
-            let result = store::write(None, &self.config, &changes);
             let view = self.harness.state_mut();
             view.forms.written(ticket, result);
             view.snapshot.settings = Some(read_file(&self.config).unwrap());
@@ -359,7 +372,7 @@ fn a_line_that_cannot_be_split_is_never_written() {
 
 #[test]
 fn the_video_switch_leaves_a_line_with_a_mistake_alone() {
-    for text in ["{{#if title}}", "{{uper title}}", "x \\"] {
+    for text in ["{{#if title}}", "{{uper title}}", "x \\", "x {"] {
         let file = FILE.replace("{{{artist_display}}}", &text.replace('\\', "\\\\"));
         let mut page = Page::new(&file, Part::First);
         for _ in 0..3 {
@@ -370,17 +383,19 @@ fn the_video_switch_leaves_a_line_with_a_mistake_alone() {
 }
 
 #[test]
-fn a_players_own_line_cannot_end_with_a_backslash() {
-    let mut page = Page::new(FILE, Part::Second);
-    page.button("Only VLC");
-    page.button("Write a separate line");
-    let before = page.file();
-    page.button("Code");
-    page.type_into("Second line code", "x \\");
-    page.harness
-        .get_by_label_contains("cannot end with a backslash");
-    page.button("Save");
-    assert_eq!(page.file(), before);
+fn a_players_own_line_cannot_end_in_a_way_that_runs_into_the_split() {
+    for typed in ["x \\", "x {"] {
+        let mut page = Page::new(FILE, Part::Second);
+        page.button("Only VLC");
+        page.button("Write a separate line");
+        let before = page.file();
+        page.button("Code");
+        page.type_into("Second line code", typed);
+        page.harness
+            .get_by_label_contains("cannot end with a backslash or {");
+        page.button("Save");
+        assert_eq!(page.file(), before, "{typed}");
+    }
 }
 
 #[test]
@@ -1188,6 +1203,315 @@ fn a_part_clicked_on_the_players_page_preview_opens_on_status() {
     harness.get_by_role_and_label(Role::CheckBox, "Show the time");
 }
 
+impl Page {
+    /// Asks the window to close, and what the page sends back.
+    fn ask_to_close(&mut self) -> Vec<egui::ViewportCommand> {
+        let root = egui::ViewportId::ROOT;
+        let events = &mut self.harness.input_mut().viewports;
+        events.entry(root).or_default().events = vec![egui::ViewportEvent::Close];
+        self.harness.step();
+        let sent = self.harness.output().viewport_output[&root]
+            .commands
+            .clone();
+        let events = &mut self.harness.input_mut().viewports;
+        events.entry(root).or_default().events.clear();
+        self.settle();
+        sent
+    }
+
+    /// Changes the file by hand and lets the page read it.
+    fn edit_by_hand(&mut self, from: &str, to: &str) {
+        let text = self.file().replace(from, to);
+        std::fs::write(&*self.config, text).unwrap();
+        let view = self.harness.state_mut();
+        view.snapshot.settings = Some(read_file(&self.config).unwrap());
+        self.settle();
+    }
+
+    /// The file is unreadable for a while, then `from` comes back as `to`.
+    fn break_and_mend(&mut self, from: &str, to: &str) {
+        let good = self.file();
+        std::fs::write(&*self.config, "[template").unwrap();
+        let view = self.harness.state_mut();
+        view.snapshot.settings = Some(read_file(&self.config).unwrap());
+        view.snapshot.config.broken = Some(BrokenConfig {
+            message: "config.toml has a mistake".into(),
+            line: Some(1),
+            editable: false,
+        });
+        self.settle();
+        assert!(self
+            .harness
+            .query_by_label_contains("changed in config.toml")
+            .is_none());
+        std::fs::write(&*self.config, good).unwrap();
+        self.harness.state_mut().snapshot.config.broken = None;
+        self.edit_by_hand(from, to);
+    }
+
+    fn code_shows(&mut self) -> String {
+        let label = "First line code";
+        self.field(label)
+            .accesskit_node()
+            .value()
+            .unwrap_or_default()
+    }
+}
+
+#[test]
+fn escape_in_a_text_piece_does_not_save() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Pieces");
+    page.button("Add text");
+    let before = page.file();
+    page.field("Text").focus();
+    page.settle();
+    page.field("Text").type_text(" ESC ");
+    page.settle();
+    page.harness.key_press(Key::Escape);
+    page.settle();
+    assert_eq!(page.file(), before);
+}
+
+#[test]
+fn a_line_changed_on_disk_is_not_overwritten_silently() {
+    for keep in [true, false] {
+        let mut page = Page::new(FILE, Part::First);
+        page.button("Code");
+        page.type_into("First line code", "mine");
+        page.edit_by_hand("\"{{{artist_display}}}\"", "\"other line\"");
+        assert!(page
+            .harness
+            .query_by_label_contains("changed in config.toml")
+            .is_none());
+        page.edit_by_hand("\"{{{title}}}\"", "\"theirs\"");
+        page.harness
+            .get_by_label("The first line changed in config.toml.");
+        page.button("Save");
+        assert_eq!(page.template("details"), "theirs");
+        page.button(if keep { "Keep mine" } else { "Use the file's" });
+        let expected = if keep { "mine" } else { "theirs" };
+        assert_eq!(page.template("details"), expected);
+        assert_eq!(page.code_shows(), expected);
+        assert!(page
+            .harness
+            .query_by_label_contains("changed in config.toml")
+            .is_none());
+    }
+}
+
+#[test]
+fn a_line_that_gains_rules_on_disk_is_not_overwritten_silently() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Code");
+    page.type_into("First line code", "mine");
+    let rules = "{{#if (eq player 'x')}}a{{/if}}";
+    page.edit_by_hand("{{{title}}}", rules);
+    page.harness
+        .get_by_label("The first line changed in config.toml.");
+    page.button("Save");
+    assert_eq!(page.template("details"), rules);
+}
+
+#[test]
+fn undo_after_a_ready_made_choice_gives_back_the_typed_code() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Code");
+    page.type_into("First line code", "MINE {{{title}}}");
+    page.button("Ready-made");
+    page.click(Role::RadioButton, "Album: Sample Album");
+    assert_eq!(page.template("details"), "{{{album}}}");
+    page.button("Code");
+    assert_eq!(page.code_shows(), "{{{album}}}");
+    page.button("Undo");
+    assert_eq!(page.template("details"), "{{{title}}}");
+    assert_eq!(page.code_shows(), "MINE {{{title}}}");
+}
+
+#[test]
+fn closing_asks_only_with_unsaved_text() {
+    use egui::ViewportCommand::CancelClose;
+    let mut page = Page::new(FILE, Part::First);
+    assert!(!page.ask_to_close().contains(&CancelClose));
+    page.button("Code");
+    page.type_into("First line code", "mine");
+    assert!(page.ask_to_close().contains(&CancelClose));
+    page.button("Keep the window open");
+    assert_eq!(page.template("details"), "{{{title}}}");
+    assert!(page.ask_to_close().contains(&CancelClose));
+    page.harness
+        .get_by_role_and_label(Role::Button, "Save and close")
+        .click();
+    page.settle();
+    assert_eq!(page.template("details"), "mine");
+    assert!(!page.ask_to_close().contains(&CancelClose));
+}
+
+#[test]
+fn closing_with_a_mistake_does_not_offer_to_save() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Code");
+    page.type_into("First line code", "{{#if title}}");
+    page.ask_to_close();
+    assert!(page.harness.query_by_label("Save and close").is_none());
+    page.button("Discard and close");
+    assert_eq!(page.template("details"), "{{{title}}}");
+}
+
+#[test]
+fn the_card_shows_the_time_discord_gets() {
+    let video = |mut snap: AppSnapshot| {
+        for act in &mut snap.state.as_mut().unwrap().activities {
+            act.activity_type = "watching".into();
+        }
+        snap
+    };
+    for (time, listening, watching) in [
+        ("show = false", None, None),
+        (
+            "as_elapsed = true",
+            Some("1:38 played"),
+            Some("1:38 played"),
+        ),
+        (
+            "as_elapsed = false",
+            Some("1:38 of 4:21"),
+            Some("2:43 left"),
+        ),
+    ] {
+        let file = format!("{FILE}[time]\n{time}\n");
+        let still = || {
+            let mut snap = playing();
+            snap.state_fetched_at = None;
+            snap
+        };
+        for (snap, shown) in [(still(), listening), (video(still()), watching)] {
+            let page = Page::with(snap, &file, Part::Name);
+            for said in ["played", "left", " of "] {
+                let there = shown.is_some_and(|s| s.contains(said));
+                let found = page.harness.query_all_by_label_contains(said).count();
+                assert_eq!(found > 0, there, "{time} {said}");
+            }
+            if let Some(shown) = shown {
+                page.harness.get_by_label(shown);
+            }
+            let listed = page.harness.query_by_label("Not on the card now");
+            assert!(listed.is_some());
+        }
+    }
+}
+
+#[test]
+fn the_player_icon_stays_when_its_picture_does_not_load() {
+    let mut snap = playing();
+    for act in &mut snap.state.as_mut().unwrap().activities {
+        act.cover_url = Some("https://example.invalid/cover.png".into());
+    }
+    let icon = PlayerIcon {
+        icon: "https://example.invalid/icon.png".into(),
+        show_icon: true,
+        own: true,
+    };
+    snap.icons.0.insert(("player".into(), "vlc".into()), icon);
+    let (harness, _) = harness(snap, 700.0);
+    harness.get_by_role_and_label(Role::Button, "Change player icon");
+}
+
+#[test]
+fn a_last_line_break_is_not_a_cut_and_a_blank_line_is_not_drawn() {
+    let mut snap = playing();
+    for act in &mut snap.state.as_mut().unwrap().activities {
+        act.state = "Test Album\n".into();
+        act.large_text = " \n".into();
+    }
+    let (harness, _) = harness(snap, 700.0);
+    harness.get_by_label("Test Album");
+    assert!(harness.query_by_label_contains("\n").is_none());
+    harness.get_by_label("Not on the card now");
+    // Only the button that brings it back, with no part on the card.
+    let third = harness.get_by_role_and_label(Role::Button, "Change third line");
+    assert!(third.rect().height() < 24.0);
+}
+
+#[test]
+fn back_returns_the_keyboard_to_the_part() {
+    for part_name in ["Change second line", "Change player icon"] {
+        let (mut harness, _) = harness(playing(), 700.0);
+        harness
+            .get_by_role_and_label(Role::Button, part_name)
+            .focus();
+        harness.run();
+        harness.key_press(Key::Enter);
+        harness.run();
+        harness.get_by_role_and_label(Role::Button, "Back");
+        harness.key_press(Key::Enter);
+        harness.run();
+        assert!(harness
+            .get_by_role_and_label(Role::Button, part_name)
+            .is_focused());
+    }
+}
+
+#[test]
+fn tab_meets_the_cover_arrows_as_they_are_drawn() {
+    let mut page = Page::new(
+        "[cover.provider]\nprovider = [\"musicbrainz\", \"catbox\"]\n",
+        Part::Cover,
+    );
+    let arrow = |page: &Page, way: &str| {
+        let label = format!("Try Catbox {way}");
+        page.harness
+            .get_by_role_and_label(Role::Button, &label)
+            .rect()
+    };
+    assert!(arrow(&page, "earlier").left() < arrow(&page, "later").left());
+    page.harness
+        .get_by_role_and_label(Role::Button, "Try MusicBrainz later")
+        .focus();
+    page.settle();
+    page.harness.key_press(Key::Tab);
+    page.settle();
+    let mut met = Vec::new();
+    for _ in 0..12 {
+        for way in ["earlier", "later"] {
+            let label = format!("Try Catbox {way}");
+            let node = page.harness.get_by_role_and_label(Role::Button, &label);
+            if node.is_focused() {
+                met.push(way);
+            }
+        }
+        page.harness.key_press(Key::Tab);
+        page.settle();
+    }
+    // The last source has no later place, so only the arrow that works is met.
+    assert_eq!(met.first(), Some(&"earlier"));
+}
+
+#[test]
+fn turn_on_in_a_panel_asks_for_the_players_section() {
+    let mut snap = playing();
+    snap.state.as_mut().unwrap().activities = vec![activity("player:newapp", "New App")];
+    let mut page = Page::with(snap, FILE, Part::Name);
+    page.button("Turn on New App");
+    assert!(page.actions.borrow().iter().any(|a| matches!(
+        a,
+        UiAction::TogglePlayer { id, shown: true } if id == "player:newapp"
+    )));
+}
+
+#[test]
+fn the_website_settings_button_opens_that_website() {
+    let mut snap = website();
+    snap.settings = Some(settings_from(FILE).1);
+    let (mut harness, _actions) = harness(snap, 480.0);
+    harness
+        .get_by_role_and_label(Role::Button, "Website settings")
+        .click();
+    harness.run();
+    assert!(harness.state().tab == Tab::Players);
+    assert_eq!(harness.state().players.previewed(), Some(WEBSITE));
+}
+
 #[test]
 fn text_typed_in_a_piece_does_not_overwrite_a_change_on_disk() {
     let mut page = Page::new(FILE, Part::First);
@@ -1201,4 +1525,114 @@ fn text_typed_in_a_piece_does_not_overwrite_a_change_on_disk() {
     page.harness.key_press(Key::Tab);
     page.settle();
     assert_eq!(page.file(), changed);
+}
+
+#[test]
+fn typing_after_save_before_the_write_answers_is_not_a_change_on_disk() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Code");
+    page.type_into("First line code", "mine");
+    page.harness
+        .get_by_role_and_label(Role::Button, "Save")
+        .click();
+    page.harness.run();
+    page.field("First line code").focus();
+    page.harness.run();
+    page.field("First line code").type_text(" more");
+    page.harness.run();
+    assert!(page.code_shows().contains("more"), "{}", page.code_shows());
+    assert!(page
+        .harness
+        .query_by_label_contains("changed in config.toml")
+        .is_none());
+    page.settle();
+    assert!(page
+        .harness
+        .query_by_label_contains("changed in config.toml")
+        .is_none());
+    assert_eq!(page.template("details"), "mine");
+    page.button("Save");
+    assert!(page.template("details").contains("more"));
+}
+
+#[test]
+fn undo_keeps_what_was_typed_after_the_choice() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Code");
+    page.type_into("First line code", "first");
+    page.button("Ready-made");
+    page.click(Role::RadioButton, "Album: Sample Album");
+    page.button("Code");
+    page.type_into("First line code", "second");
+    page.button("Undo");
+    assert_eq!(page.template("details"), "{{{title}}}");
+    assert_eq!(page.code_shows(), "second");
+    assert!(page
+        .harness
+        .query_by_label_contains("changed in config.toml")
+        .is_none());
+}
+
+#[test]
+fn a_draft_outlives_a_broken_file_whose_line_did_not_change() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Code");
+    page.type_into("First line code", "mine");
+    page.break_and_mend("artist_display", "album");
+    assert_eq!(page.code_shows(), "mine");
+    assert!(page
+        .harness
+        .query_by_label_contains("changed in config.toml")
+        .is_none());
+    assert_eq!(page.template("details"), "{{{title}}}");
+    page.button("Save");
+    assert_eq!(page.template("details"), "mine");
+}
+
+#[test]
+fn a_draft_outlives_a_broken_file_whose_line_changed() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Code");
+    page.type_into("First line code", "mine");
+    page.break_and_mend("{{{title}}}", "theirs");
+    assert_eq!(page.code_shows(), "mine");
+    page.harness
+        .get_by_label("The first line changed in config.toml.");
+    assert_eq!(page.template("details"), "theirs");
+    page.button("Keep mine");
+    assert_eq!(page.template("details"), "mine");
+}
+
+#[test]
+fn leaving_a_piece_after_a_broken_file_writes_nothing() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Pieces");
+    page.button("Add text");
+    let before = page.file();
+    page.field("Text").focus();
+    page.settle();
+    page.field("Text").type_text(" mine");
+    page.settle();
+    page.break_and_mend("artist_display", "album");
+    let mended = before.replace("artist_display", "album");
+    page.field("Text").focus();
+    page.settle();
+    page.harness.key_press(Key::Tab);
+    page.settle();
+    assert_eq!(page.file(), mended);
+}
+
+#[test]
+fn closing_names_a_typed_field_and_never_its_text() {
+    let mut page = Page::new(FILE, Part::Name);
+    page.field("Name").focus();
+    page.settle();
+    page.field("Name").type_text("SECRETTEXT");
+    page.settle();
+    let sent = page.ask_to_close();
+    assert!(sent.contains(&egui::ViewportCommand::CancelClose));
+    page.harness
+        .get_by_role_and_label(Role::Button, "Discard and close");
+    assert!(page.harness.query_by_label("Save and close").is_none());
+    assert!(page.harness.query_all_by_label("Name").count() > 1);
 }

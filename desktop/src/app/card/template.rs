@@ -88,6 +88,123 @@ pub const HELPERS: [&str; 16] = [
     "log",
 ];
 
+/// How long the quoted string at the start of `text` is, with its quotes.
+pub fn string_end(text: &str) -> Option<usize> {
+    let mut chars = text.char_indices();
+    let (_, quote) = chars.next().filter(|(_, c)| matches!(c, '"' | '\''))?;
+    while let Some((i, c)) = chars.next() {
+        if c == '\\' {
+            chars.next();
+        } else if c == quote {
+            return Some(i + 1);
+        }
+    }
+    None
+}
+
+/// What the engine reads in a quoted string.
+pub fn unquote(quoted: &str) -> String {
+    let body = &quoted[1..quoted.len() - 1];
+    let json = if quoted.starts_with('\'') {
+        body.replace("\\'", "'").replace('"', "\\\"")
+    } else {
+        body.to_string()
+    };
+    serde_json::from_str(&format!("\"{json}\"")).unwrap_or_else(|_| body.to_string())
+}
+
+/// The text from `from` up to the next tag as the engine shows it, and where
+/// that tag starts. A backslash before `{{` makes it text.
+pub fn raw(source: &str, from: usize) -> (String, Option<usize>) {
+    let mut out = String::new();
+    let mut i = from;
+    while let Some(found) = source[i..].find("{{") {
+        let at = i + found;
+        let before = &source[i..at];
+        match before.len() - before.trim_end_matches('\\').len() {
+            0 => {
+                out.push_str(before);
+                return (out, Some(at));
+            }
+            1 => {
+                let braces = if source[at + 2..].starts_with("{{") {
+                    4
+                } else {
+                    2
+                };
+                out.push_str(&before[..before.len() - 1]);
+                out.push_str(&source[at..at + braces]);
+                i = at + braces;
+            }
+            _ => {
+                out.push_str(&before[..before.len() - 1]);
+                return (out, Some(at));
+            }
+        }
+    }
+    out.push_str(&source[i..]);
+    (out, None)
+}
+
+/// Where the tag whose inside starts at `from` closes. Braces in a quoted
+/// string do not count.
+pub fn tag_end(source: &str, from: usize, closing: &str) -> Option<usize> {
+    let comment = source[from..]
+        .trim_start_matches('~')
+        .trim_start()
+        .starts_with('!');
+    let mut i = from;
+    while !comment && i < source.len() {
+        let rest = &source[i..];
+        if rest.starts_with(closing) {
+            return Some(i);
+        }
+        if rest.starts_with("{{") {
+            return None;
+        }
+        i += match rest.chars().next()? {
+            '"' | '\'' => match string_end(rest) {
+                Some(end) => end,
+                None => break,
+            },
+            c => c.len_utf8(),
+        };
+    }
+    // A quote that is never closed is reported by what reads the tag.
+    let end = from + source[from..].find(closing)?;
+    (comment || !source[from..end].contains("{{")).then_some(end)
+}
+
+/// The line with every quoted string inside its tags written the way `quote` does.
+pub fn requote(source: &str, quote: impl Fn(&str) -> String) -> String {
+    let mut out = String::new();
+    let mut done = 0;
+    let mut from = 0;
+    while let (_, Some(at)) = raw(source, from) {
+        let triple = source[at + 2..].starts_with('{');
+        let closing = if triple { "}}}" } else { "}}" };
+        let inner = at + 2 + usize::from(triple);
+        let Some(end) = tag_end(source, inner, closing) else {
+            break;
+        };
+        let mut i = inner;
+        while i < end {
+            let rest = &source[i..end];
+            if let Some(len) = string_end(rest) {
+                out.push_str(&source[done..i]);
+                out.push_str(&quote(&unquote(&rest[..len])));
+                i += len;
+                done = i;
+            } else {
+                i += rest.chars().next().map_or(1, char::len_utf8);
+            }
+        }
+        from = end + closing.len();
+    }
+    out.push_str(&source[done..]);
+    out
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum Token {
     Str(String),
@@ -104,11 +221,9 @@ fn lex(text: &str, at: usize) -> Result<Vec<Token>, Mistake> {
     while let Some(first) = rest.chars().next() {
         let used = match first {
             '"' | '\'' => {
-                let end = rest[1..]
-                    .find(first)
-                    .ok_or_else(|| mistake("A quote is never closed", at))?;
-                out.push(Token::Str(rest[1..1 + end].to_string()));
-                end + 2
+                let end = string_end(rest).ok_or_else(|| mistake("A quote is never closed", at))?;
+                out.push(Token::Str(unquote(&rest[..end])));
+                end
             }
             '(' => {
                 out.push(Token::Open);
@@ -215,21 +330,18 @@ pub fn parse(source: &str) -> Result<Vec<Node>, Mistake> {
     let mut stack: Vec<Frame> = Vec::new();
     let mut i = 0;
     while i < source.len() {
-        let Some(found) = source[i..].find("{{") else {
-            push(&mut stack, &mut root, Node::Text(source[i..].to_string()));
+        let (text, tag) = raw(source, i);
+        if !text.is_empty() {
+            push(&mut stack, &mut root, Node::Text(text));
+        }
+        let Some(j) = tag else {
             break;
         };
-        let j = i + found;
-        if j > i {
-            push(&mut stack, &mut root, Node::Text(source[i..j].to_string()));
-        }
         let triple = source[j + 2..].starts_with('{');
         let closing = if triple { "}}}" } else { "}}" };
         let open = if triple { "{{{" } else { "{{" };
         let inner_from = j + open.len();
-        let end = source[inner_from..].find(closing).map(|e| inner_from + e);
-        let end = end.filter(|&e| !source[inner_from..e].contains("{{"));
-        let Some(end) = end else {
+        let Some(end) = tag_end(source, inner_from, closing) else {
             return Err(unclosed(source, j, open, closing));
         };
         let after = end + closing.len();
@@ -581,18 +693,17 @@ pub fn near<'a>(word: &str, known: impl IntoIterator<Item = &'a str>) -> Option<
 /// Replaces a value name inside brackets only, leaving quoted text alone.
 pub fn swap_name(source: &str, from: &str, to: &str) -> String {
     let mut out = String::new();
-    let mut rest = source;
-    while let Some(start) = rest.find("{{") {
-        out.push_str(&rest[..start]);
-        let Some(end) = rest[start..].find("}}") else {
-            rest = &rest[start..];
+    let mut done = 0;
+    while let (_, Some(at)) = raw(source, done) {
+        out.push_str(&source[done..at]);
+        done = at;
+        let Some(end) = tag_end(source, at + 2, "}}") else {
             break;
         };
-        let tag = &rest[start..start + end + 2];
-        swap_in_tag(tag, from, to, &mut out);
-        rest = &rest[start + end + 2..];
+        swap_in_tag(&source[at..end + 2], from, to, &mut out);
+        done = end + 2;
     }
-    out.push_str(rest);
+    out.push_str(&source[done..]);
     out
 }
 
@@ -601,7 +712,7 @@ fn swap_in_tag(tag: &str, from: &str, to: &str, out: &mut String) {
     let mut rest = tag;
     while let Some(first) = rest.chars().next() {
         let used = if first == '"' || first == '\'' {
-            let end = rest[1..].find(first).map_or(rest.len(), |e| e + 2);
+            let end = string_end(rest).unwrap_or(rest.len());
             out.push_str(&rest[..end]);
             end
         } else if word(first) {

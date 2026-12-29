@@ -70,6 +70,10 @@ impl View {
             sources.extend(pattern_probes(&whole));
             sources.push(whole);
         }
+        for draft in self.card.drafts.values() {
+            sources.extend(pattern_probes(&draft.text));
+            sources.push(draft.text.clone());
+        }
         let state = self.snapshot.state.as_ref();
         let track = state
             .and_then(|s| s.activities.iter().find(|a| a.player_id == player))
@@ -123,17 +127,16 @@ impl View {
             return;
         };
         let forms = &self.forms;
-        let card = &mut self.card;
-        card.drafts.retain(|target, draft| {
+        self.card.settle_drafts(forms);
+        if self.snapshot.config.unreadable() {
+            return;
+        }
+        self.card.drafts.retain(|target, draft| {
             let path = target.0.path();
             let held = settings.current(&path);
-            let held = stored(held.as_str().unwrap_or_default(), target);
-            let sending = forms.is_sending(&path);
-            let moved_on = !sending && card.typed.get(target).is_some_and(|over| *over != held);
-            sending || (*draft != held && !moved_on)
+            forms.is_sending(&path)
+                || draft.text != stored(held.as_str().unwrap_or_default(), target)
         });
-        card.typed
-            .retain(|target, _| card.drafts.contains_key(target));
     }
 
     fn publishes(&self, player: &str) -> bool {
@@ -198,6 +201,10 @@ impl View {
                     notes.0[i].push(LONG);
                 }
             }
+        }
+        // What Discord draws: nothing for a blank line, and no break after the words.
+        for text in [&mut shown.details, &mut shown.state, &mut shown.large_text] {
+            *text = normalized(text).trim_end().replace(['\r', '\n'], " ");
         }
         (shown, notes)
     }

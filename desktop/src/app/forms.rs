@@ -38,6 +38,8 @@ pub enum Undo {
 
 #[derive(Debug, Clone)]
 pub struct Saved {
+    /// The write this announces.
+    pub ticket: u64,
     pub text: String,
     pub undo: Undo,
 }
@@ -176,6 +178,7 @@ impl Forms {
             .filter(|_| undoable)
             .map_or(Undo::None, Undo::Changes);
         let saved = Saved {
+            ticket: 0,
             text: text.into(),
             undo,
         };
@@ -185,6 +188,7 @@ impl Forms {
 
     pub fn submit_undo(&mut self, token: String, changes: Vec<Change>) -> UiAction {
         let saved = Saved {
+            ticket: 0,
             text: "Undone".into(),
             undo: Undo::None,
         };
@@ -235,6 +239,7 @@ impl Forms {
                     }
                 }
                 let mut saved = pending.saved.clone();
+                saved.ticket = ticket;
                 if let (Undo::Changes(changes), Some(token)) = (&saved.undo, token) {
                     saved.undo = Undo::Write {
                         token,
@@ -263,6 +268,7 @@ impl Forms {
                 let pending = self.pending.remove(at);
                 if pending.undoing {
                     self.saved = Some(Saved {
+                        ticket,
                         text: reason,
                         undo: Undo::None,
                     });
@@ -289,12 +295,20 @@ impl Forms {
                 self.drafts.clear();
                 self.errors.clear();
                 let undo = if can_undo { Undo::Restore } else { Undo::None };
-                self.saved = Some(Saved { text, undo });
+                self.saved = Some(Saved {
+                    ticket: 0,
+                    text,
+                    undo,
+                });
             }
             Err(reason) => {
                 self.errors.insert(key("app.restore"), reason);
             }
         }
+    }
+
+    pub fn waiting(&self, ticket: u64) -> bool {
+        self.pending.iter().any(|p| p.ticket == ticket && !p.done)
     }
 
     /// Whether a write of `path` is still unanswered.

@@ -252,6 +252,7 @@ impl PlayersPage {
                             changes: Vec::new(),
                         });
                     forms.saved = Some(Saved {
+                        ticket: 0,
                         text: format!("{label} removed"),
                         undo,
                     });
@@ -270,6 +271,7 @@ impl PlayersPage {
                         }
                     }
                     forms.saved = Some(Saved {
+                        ticket: 0,
                         text: format!("{label} added to allowed players"),
                         undo: match allowed.undo {
                             Some(token) => Undo::Write {
@@ -297,6 +299,7 @@ impl PlayersPage {
     /// Something was just added or turned on, so its short setup form opens.
     fn added(&mut self, asked: &str, id: String, new: Option<String>, forms: &mut Forms) {
         forms.saved = new.map(|label| Saved {
+            ticket: 0,
             text: format!("{label} added"),
             undo: Undo::Remove {
                 id: id.clone(),

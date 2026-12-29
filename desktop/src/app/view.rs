@@ -169,12 +169,15 @@ impl View {
 
         crate::icons::set_players(ui.ctx(), &self.snapshot.icons);
         self.forms.observe_mode(&self.snapshot);
+        // Answered writes settle before a mended file clears their errors.
+        self.card.settle_drafts(&self.forms);
         if self.forms.observe_file(&self.snapshot) {
-            self.card.restored();
+            self.card.mended();
             self.card.picture = None;
             self.players.close_editors();
         }
         self.request_preview(&mut actions);
+        self.guard_close(&ctx, &palette, &mut actions);
         self.draw_notices(ui, edge, &palette, &mut actions);
 
         let status = self.tab == Tab::Status && !self.search.open;
@@ -651,6 +654,7 @@ impl View {
                         ui.label(small(&saved.text));
                         if saved.undo != Undo::None && controls::button(ui, "Undo", "Undo", true, p)
                         {
+                            self.card.undone(saved.ticket);
                             self.undo(saved.undo, actions);
                         }
                     }

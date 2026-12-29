@@ -262,3 +262,143 @@ fn an_unknown_name_is_found_and_only_a_close_one_suggested() {
         "titel {{title}} {{#if (eq title \"titel\")}}"
     );
 }
+
+/// Every short string over the characters a template treats specially.
+fn awkward() -> Vec<String> {
+    let chars = ['{', '}', '\\', '"', '\'', '~', 'a'];
+    let mut all = vec![String::new()];
+    let mut from = 0;
+    for _ in 0..4 {
+        let to = all.len();
+        for i in from..to {
+            for c in chars {
+                let mut longer = all[i].clone();
+                longer.push(c);
+                all.push(longer);
+            }
+        }
+        from = to;
+    }
+    all.extend(
+        [
+            "{{title}}",
+            "q{{title}}",
+            "\\{{x",
+            "{{{{raw}}}}",
+            "a{{!}}b",
+            "{{else}}",
+        ]
+        .map(String::from),
+    );
+    all.remove(0);
+    all
+}
+
+#[test]
+fn typed_text_is_shown_as_typed_wherever_it_stands() {
+    let c = context("player:vlc");
+    let title = render("{{{title}}}", &c);
+    let album = render("{{{album}}}", &c);
+    let artists = c.metadata.artists.clone();
+    for typed in awkward() {
+        let text = || Piece::Text(typed.clone());
+        let when = Piece::When(When {
+            op: Op::Is,
+            value: "title".into(),
+            text: typed.clone(),
+            then: vec![text()],
+            otherwise: Some(vec![text(), value("album")]),
+            guarded: false,
+        });
+        let list = Piece::List {
+            name: "artists".into(),
+            between: typed.clone(),
+        };
+        let separator = Piece::Separator(typed.clone());
+        for (pieces, shown) in [
+            (vec![text()], typed.clone()),
+            (vec![text(), value("title")], format!("{typed}{title}")),
+            (vec![value("title"), text()], format!("{title}{typed}")),
+            (vec![when], format!("{typed}{album}")),
+            (
+                vec![value("title"), separator, value("album")],
+                format!("{title}{typed}{album}"),
+            ),
+            (vec![list], artists.join(&typed)),
+        ] {
+            let written = pieces::write(&pieces);
+            assert_eq!(render(&written, &c), shown, "{typed:?} {written}");
+            assert_eq!(
+                pieces::pieces(&written),
+                Some(pieces),
+                "{typed:?} {written}"
+            );
+
+            let mut split = Split {
+                base: written.clone(),
+                ..Default::default()
+            };
+            split.set(Some("player:vlc"), written.clone());
+            let whole = split.join();
+            assert_eq!(render(&whole, &c), shown, "{typed:?} {whole}");
+            assert_eq!(lines::unjoin(&whole), split, "{typed:?} {whole}");
+        }
+    }
+}
+
+#[test]
+fn a_condition_takes_any_text() {
+    let mut c = context("player:vlc");
+    let mut texts = awkward();
+    texts.extend(
+        [
+            r"\d+",
+            r"\(Live\)",
+            r"back\slash",
+            r#"a"b'c"#,
+            "a}}b",
+            "line\nbreak",
+        ]
+        .map(String::from),
+    );
+    for typed in texts {
+        c.metadata.title = Some(typed.clone());
+        let when = Piece::When(When {
+            op: Op::Is,
+            value: "title".into(),
+            text: typed.clone(),
+            then: vec![Piece::Text("yes".into())],
+            otherwise: Some(vec![Piece::Text("no".into())]),
+            guarded: false,
+        });
+        let written = pieces::write(std::slice::from_ref(&when));
+        assert_eq!(render(&written, &c), "yes", "{typed:?} {written}");
+        assert_eq!(
+            pieces::pieces(&written),
+            Some(vec![when]),
+            "{typed:?} {written}"
+        );
+    }
+    for (pattern, title) in [(r"\d+", "track 12"), (r"\(Live\)", "Song (Live)")] {
+        c.metadata.title = Some(title.into());
+        let written = pieces::write(&[Piece::When(When {
+            op: Op::Regex,
+            value: "title".into(),
+            text: pattern.into(),
+            then: vec![Piece::Text("yes".into())],
+            otherwise: None,
+            guarded: false,
+        })]);
+        assert_eq!(render(&written, &c), "yes", "{written}");
+    }
+    let hand = r#"{{#if (eq title 'say "x"')}}yes{{/if}}"#;
+    assert!(pieces::pieces(hand).is_some());
+}
+
+#[test]
+fn every_value_has_its_own_name() {
+    let mut names = std::collections::BTreeSet::new();
+    for (name, label) in lines::VALUES.iter().flat_map(|(_, values)| values.iter()) {
+        assert!(names.insert(label), "{name} is also called {label}");
+    }
+}

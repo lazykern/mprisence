@@ -6,6 +6,7 @@ use egui::{
     StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo,
 };
 
+mod drafts;
 pub mod lines;
 mod panels;
 mod piece_view;
@@ -16,6 +17,7 @@ mod shown;
 pub mod template;
 mod text;
 
+use self::drafts::{Closing, Draft, GivenUp};
 use self::lines::Line;
 use self::pieces::{At, Piece};
 use super::players::backend::PictureCheck;
@@ -24,7 +26,9 @@ use super::status::{CARD_GAP, PART_PAD};
 use super::view::{Tab, View, HEADING_ROW};
 use std::collections::BTreeMap;
 
-use mprisence::config::schema::DEFAULT_PLAYER_APP_ID;
+use mprisence::config::schema::{
+    DEFAULT_PLAYER_APP_ID, DEFAULT_TIME_AS_ELAPSED, DEFAULT_TIME_SHOW,
+};
 
 use crate::bidi::reorder_for_display;
 use crate::controls;
@@ -133,7 +137,7 @@ fn draw_activity(ui: &Ui, activity: &str, center: egui::Pos2, color: Color32) {
     }
 }
 
-fn tip_button(ui: &mut Ui, label: &str, name: &str, p: &Palette) -> bool {
+fn tip_button(ui: &mut Ui, label: &str, name: &str, p: &Palette) -> Response {
     let font = theme::font_regular(13.0);
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, p.ink);
     let size = Vec2::new(galley.size().x + 16.0, TIP_BUTTON);
@@ -147,7 +151,7 @@ fn tip_button(ui: &mut Ui, label: &str, name: &str, p: &Palette) -> bool {
     if response.has_focus() {
         theme::draw_focus_ring(ui, rect, 4.0, p);
     }
-    response.clicked()
+    response
 }
 
 /// The open panel. The player is kept here so a write never moves to another one
@@ -179,6 +183,8 @@ pub enum Picker {
 pub struct CardEditor {
     pub open: Option<Panel>,
     focus_back: bool,
+    /// The part that takes the keyboard again after Back.
+    return_focus: Option<Part>,
     /// The last thing done was with the mouse, so Back takes no focus.
     by_pointer: bool,
     focus_code: bool,
@@ -186,10 +192,12 @@ pub struct CardEditor {
     every: Option<bool>,
     steps: BTreeMap<Target, Step>,
     /// Text typed and not saved, kept until the file holds it.
-    drafts: BTreeMap<Target, String>,
-    /// Drafts typed into a piece, with the text they were typed over. Only these
-    /// may be saved by leaving the field.
-    typed: BTreeMap<Target, String>,
+    drafts: BTreeMap<Target, Draft>,
+    /// Writes that carry a draft, until the file answers.
+    sent: Vec<(u64, Target, String)>,
+    /// What an Undo of that write gives back.
+    given_up: Option<(u64, Vec<GivenUp>)>,
+    closing: Closing,
     /// The pieces of one text, kept so an emptied piece does not vanish.
     pieces: Option<(Target, String, Vec<Piece>)>,
     chosen: Option<At>,
@@ -197,6 +205,8 @@ pub struct CardEditor {
     query: String,
     /// The text field of a piece was left in this frame.
     left_field: bool,
+    /// That field was left with Escape, which saves nothing.
+    escaped: bool,
     pub picture: Option<panels::PictureEdit>,
     focus_picture: bool,
     /// The friends list choice is for every player.
@@ -259,7 +269,8 @@ impl CardEditor {
     /// The defaults replaced the file, so nothing typed belongs to it.
     pub fn restored(&mut self) {
         self.drafts.clear();
-        self.typed.clear();
+        self.sent.clear();
+        self.given_up = None;
         self.leave_line();
     }
 
@@ -377,6 +388,7 @@ impl View {
         let title = theme::heading(&mut head, panel.part.title(), p);
         self.mark("card_panel_title", title.rect);
         if back.clicked() {
+            self.card.return_focus = (!self.card.by_pointer).then_some(panel.part);
             self.card.close();
             return false;
         }
@@ -487,6 +499,7 @@ impl View {
         let response = ui.interact(rect, id, Sense::click());
         response.widget_info(|| WidgetInfo::labeled(Role::Button, true, part.change_label()));
         controls::named(ui, &response, &part.change_label());
+        self.take_focus_back(part, &response);
         if response.has_focus() {
             theme::draw_focus_ring(ui, rect, 4.0, p);
         }
@@ -556,7 +569,10 @@ impl View {
             (Part::Second, act.state.is_empty()),
             (Part::Third, act.large_text.is_empty()),
             (Part::Icon, !self.badge_shown(act)),
-            (Part::Time, act.position_ms.is_none()),
+            (
+                Part::Time,
+                act.position_ms.is_none() || self.time_counts_up().is_none(),
+            ),
         ];
         let tip = self.card.open.is_none();
         let gone = missing.iter().any(|(_, gone)| *gone);
@@ -576,8 +592,12 @@ impl View {
                 ui.spacing_mut().interact_size.y = TIP_BUTTON;
                 controls::hint(ui, "Not on the card now", p);
                 for (part, gone) in missing {
-                    if gone && tip_button(ui, part.title(), &part.change_label(), p) {
-                        *clicked = Some(part);
+                    if gone {
+                        let tip = tip_button(ui, part.title(), &part.change_label(), p);
+                        self.take_focus_back(part, &tip);
+                        if tip.clicked() {
+                            *clicked = Some(part);
+                        }
                     }
                 }
             });
@@ -653,7 +673,26 @@ impl View {
         }
     }
 
-    fn badge_shown(&self, act: &ActivityInfo) -> bool {
+    fn take_focus_back(&mut self, part: Part, response: &Response) {
+        if self.card.open.is_none() && self.card.return_focus == Some(part) {
+            self.card.return_focus = None;
+            response.request_focus();
+        }
+    }
+
+    /// Whether the time Discord gets counts up, or nothing when it gets none.
+    pub(in crate::app) fn time_counts_up(&self) -> Option<bool> {
+        let settings = self.snapshot.settings.as_ref();
+        let on = |key: &str, default: bool| {
+            let path = ["time".to_string(), key.to_string()];
+            settings
+                .and_then(|s| self.forms.value(s, &path).as_bool())
+                .unwrap_or(default)
+        };
+        on("show", DEFAULT_TIME_SHOW).then(|| on("as_elapsed", DEFAULT_TIME_AS_ELAPSED))
+    }
+
+    pub(in crate::app) fn badge_shown(&self, act: &ActivityInfo) -> bool {
         act.cover_url.is_some()
             && self
                 .snapshot

@@ -5,11 +5,13 @@ use egui::{
     Id, RichText, Role, Sense, TextEdit, Ui, Vec2, WidgetInfo,
 };
 
+use super::drafts::{self, Draft, GivenUp};
 use super::lines::{self, Line, Split};
 use super::template::{self, Mistake};
 use super::{Editor, Panel, Step, Target};
 use crate::bidi::reorder_for_display;
 use crate::controls;
+use crate::model::UiAction;
 use crate::store::{Change, Settings};
 use crate::theme::{self, Palette, SPACE_12, SPACE_16, SPACE_4, SPACE_8};
 
@@ -98,7 +100,7 @@ impl super::CardEditor {
     pub(super) fn text_of(&self, whole: &str, target: &Target) -> String {
         self.drafts
             .get(target)
-            .cloned()
+            .map(|d| d.text.clone())
             .unwrap_or_else(|| stored(whole, target))
     }
 
@@ -123,7 +125,7 @@ impl super::CardEditor {
     pub(super) fn dirty(&self, whole: &str, target: &Target) -> bool {
         self.drafts
             .get(target)
-            .is_some_and(|d| *d != stored(whole, target))
+            .is_some_and(|d| d.text != stored(whole, target))
     }
 
     /// The line with every draft of it put in.
@@ -132,7 +134,7 @@ impl super::CardEditor {
             whole.to_string(),
             |whole, (target, draft)| match &target.1 {
                 Some(player) if lines::unjoin(&whole).own_line(player).is_none() => whole,
-                _ => compose(&whole, target, draft),
+                _ => compose(&whole, target, &draft.text),
             },
         )
     }
@@ -192,13 +194,13 @@ impl super::CardEditor {
     }
 }
 
-/// A last backslash would swallow a tag put after the text.
+/// A last backslash or `{` would run into a tag put after the text.
 fn ends_in_escape(text: &str) -> bool {
-    (text.len() - text.trim_end_matches('\\').len()) % 2 == 1
+    text.ends_with(['\\', '{'])
 }
 
 /// Whether the line around `text` would stop it from being read.
-fn cut_off(whole: &str, target: &Target, text: &str) -> bool {
+pub(super) fn cut_off(whole: &str, target: &Target, text: &str) -> bool {
     ends_in_escape(text) && compose(whole, target, text) != text
 }
 
@@ -235,30 +237,51 @@ impl Editor<'_> {
             .unwrap_or_default()
     }
 
-    fn write(&mut self, changes: Vec<(Line, String)>, said: String) {
-        let Some(settings) = self.rows.snapshot.settings.as_ref() else {
-            return;
-        };
+    fn write(&mut self, changes: Vec<(Line, String)>, said: String) -> Option<u64> {
+        let settings = self.rows.snapshot.settings.as_ref()?;
         let changes = changes
             .into_iter()
             .map(|(line, text)| Change::set(&line.path(), text))
             .collect();
         let action = self.rows.forms.submit(settings, changes, said, true);
+        let ticket = match action {
+            UiAction::Write { ticket, .. } => Some(ticket),
+            _ => None,
+        };
         self.rows.actions.push(action);
+        ticket
     }
 
-    /// Writes `text` for the target and forgets its draft.
+    /// Writes `text` for the target. The draft stays until the file has it.
     pub(super) fn save(&mut self, target: &Target, text: &str) {
         if self.rows.readonly() || cut_off(&self.whole(target.0), target, text) {
             return;
         }
-        let whole = compose(&self.whole(target.0), target, text);
-        self.card.drafts.remove(target);
-        self.card.typed.remove(target);
-        self.write(
-            vec![(target.0, whole)],
-            format!("{} changed", target.0.label()),
-        );
+        let whole = self.whole(target.0);
+        let held = stored(&whole, target);
+        let lost = self.card.drafts.get(target).cloned();
+        let lost = lost.filter(|d| d.text != text && d.text != held);
+        let draft = Draft {
+            text: text.to_string(),
+            base: held,
+            typed: false,
+        };
+        self.card.drafts.insert(target.clone(), draft);
+        let said = format!("{} changed", target.0.label());
+        let Some(ticket) = self.write(vec![(target.0, compose(&whole, target, text))], said) else {
+            return;
+        };
+        self.card
+            .sent
+            .push((ticket, target.clone(), text.to_string()));
+        if let Some(lost) = lost {
+            let given_up = GivenUp {
+                target: target.clone(),
+                draft: lost,
+                left: Some(text.to_string()),
+            };
+            self.card.given_up = Some((ticket, vec![given_up]));
+        }
     }
 
     /// The first heading of a panel.
@@ -298,6 +321,7 @@ impl Editor<'_> {
             return;
         }
         self.third_line_note(ui, line, panel);
+        self.conflicts(ui, line);
         let whole = self.whole(line);
         let split = lines::unjoin(&whole);
         let player = panel.player_id.clone();
@@ -425,23 +449,7 @@ impl Editor<'_> {
     }
 
     pub(super) fn player_name(&self, id: &str) -> String {
-        let snap = self.rows.snapshot;
-        snap.players
-            .iter()
-            .find(|r| r.id == id)
-            .map(|r| r.name.clone())
-            .or_else(|| {
-                let (kind, key) = id.split_once(':')?;
-                let section = if kind == "web" {
-                    "web_player"
-                } else {
-                    "player"
-                };
-                let path = [section.to_string(), key.to_string(), "name".to_string()];
-                let name = snap.settings.as_ref()?.current(&path);
-                name.as_str().filter(|n| !n.is_empty()).map(str::to_owned)
-            })
-            .unwrap_or_else(|| id.split_once(':').map_or(id, |(_, key)| key).to_string())
+        drafts::player_name(self.rows.snapshot, id)
     }
 
     /// Ready-made, Pieces and Code.
@@ -473,8 +481,10 @@ impl Editor<'_> {
             ui.horizontal_wrapped(|ui| {
                 if step != Step::Code && dirty {
                     controls::hint(ui, "Not saved", &p);
-                    let ok =
-                        writable && self.card.can_save(&text) && !cut_off(&whole, target, &text);
+                    let ok = writable
+                        && self.card.can_save(&text)
+                        && !self.card.conflicted(&whole, target)
+                        && !cut_off(&whole, target, &text);
                     if !bad && controls::primary(ui, "Save", "Save", ok, &p) {
                         self.save(target, &text);
                     }
@@ -490,11 +500,19 @@ impl Editor<'_> {
                         if let Some(player) = &target.1 {
                             split.remove(player);
                         }
-                        self.card.drafts.remove(target);
+                        let lost = self.card.drafts.remove(target);
                         self.card.leave_line();
                         self.card.every = Some(false);
                         let said = format!("{} changed", target.0.label());
-                        self.write(vec![(target.0, split.join())], said);
+                        let ticket = self.write(vec![(target.0, split.join())], said);
+                        if let (Some(ticket), Some(lost)) = (ticket, lost) {
+                            let given_up = GivenUp {
+                                target: target.clone(),
+                                draft: lost,
+                                left: None,
+                            };
+                            self.card.given_up = Some((ticket, vec![given_up]));
+                        }
                     }
                 }
             });
@@ -589,6 +607,7 @@ impl Editor<'_> {
         let writable = !self.rows.readonly() && mistaken.is_none();
         if controls::check(ui, on, writable, VIDEO_LABEL, Some(VIDEO_LABEL), &p) {
             let mut changes = Vec::new();
+            let mut lost = Vec::new();
             for line in [Line::First, Line::Second] {
                 let target = (line, target.1.clone());
                 let whole = self.whole(line);
@@ -600,12 +619,26 @@ impl Editor<'_> {
                     continue;
                 }
                 let next = line.with_video(&stored(&whole, &target), !on);
+                let conflicted = self.card.conflicted(&whole, &target);
                 if let Some(draft) = self.card.drafts.get_mut(&target) {
-                    *draft = line.with_video(draft, !on);
+                    let before = draft.clone();
+                    draft.text = line.with_video(&draft.text, !on);
+                    lost.push(GivenUp {
+                        target: target.clone(),
+                        draft: before,
+                        left: Some(draft.text.clone()),
+                    });
+                    if !conflicted {
+                        draft.base.clone_from(&next);
+                    }
                 }
                 changes.push((line, compose(&whole, &target, &next)));
             }
-            self.write(changes, "Video lines changed".into());
+            if let Some(ticket) = self.write(changes, "Video lines changed".into()) {
+                if !lost.is_empty() {
+                    self.card.given_up = Some((ticket, lost));
+                }
+            }
         }
     }
 
@@ -702,15 +735,19 @@ impl Editor<'_> {
             response.request_focus();
         }
         if response.changed() {
-            self.card.drafts.insert(target.clone(), text.clone());
+            let held = stored(&whole, target);
+            self.card.set_draft(target, text.clone(), held);
         }
         let whole = self.whole(line);
         let dirty = self.card.dirty(&whole, target);
         ui.add_space(SPACE_4);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = SPACE_8;
-            let ok =
-                writable && dirty && self.card.can_save(&text) && !cut_off(&whole, target, &text);
+            let ok = writable
+                && dirty
+                && self.card.can_save(&text)
+                && !self.card.conflicted(&whole, target)
+                && !cut_off(&whole, target, &text);
             if controls::primary(ui, "Save", "Save", ok, &p) {
                 self.save(target, &text);
             }
@@ -746,7 +783,7 @@ impl Editor<'_> {
             let said = format!("{at}{}. Fix it before saving.", problem.message);
             (said, p.bad, problem.fix)
         } else if cut_off(&self.whole(target.0), target, text) {
-            let said = "This text cannot end with a backslash. Fix it before saving.";
+            let said = "This text cannot end with a backslash or {. Fix it before saving.";
             (said.to_string(), p.bad, None)
         } else {
             let Ok(nodes) = template::parse(text) else {
@@ -781,8 +818,10 @@ impl Editor<'_> {
         if let Some((label, fixed)) = fix {
             if self.button(ui, &label, &label, writable) {
                 let step = self.card.steps.get(target).copied();
-                self.card.drafts.insert(target.clone(), fixed.clone());
-                if step != Some(Step::Code) {
+                let whole = self.whole(target.0);
+                let held = stored(&whole, target);
+                self.card.set_draft(target, fixed.clone(), held);
+                if step != Some(Step::Code) && !self.card.conflicted(&whole, target) {
                     self.save(target, &fixed);
                 }
             }
@@ -811,7 +850,8 @@ impl Editor<'_> {
         let after = CCursor::new(from + added.chars().count());
         state.cursor.set_char_range(Some(CCursorRange::one(after)));
         state.store(ui.ctx(), id);
-        self.card.drafts.insert(target.clone(), text);
+        let held = stored(&whole, target);
+        self.card.set_draft(target, text, held);
         ui.memory_mut(|m| m.request_focus(id));
     }
 

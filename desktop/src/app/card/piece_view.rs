@@ -55,10 +55,7 @@ impl Editor<'_> {
             Piece::Text(s) => (visible(s), format!("Text: {s}")),
             Piece::Separator(s) => (visible(s), format!("Separator: {s}")),
             Piece::Value { name, .. } => (label(name), format!("Value: {}", label(name))),
-            Piece::List { name, .. } => (
-                format!("Each of {}", label(name)),
-                format!("List: {}", label(name)),
-            ),
+            Piece::List { name, .. } => (label(name).to_string(), format!("List: {}", label(name))),
             Piece::When(w) => {
                 let words = self.condition_words(w);
                 (words.clone(), words)
@@ -166,12 +163,13 @@ impl Editor<'_> {
     fn edit(&mut self, target: &Target, list: Vec<Piece>, typed: bool) {
         let text = pieces::write(&list);
         self.card.pieces = Some((target.clone(), text.clone(), list));
-        if typed {
-            let over = stored(&self.whole(target.0), target);
-            self.card.typed.insert(target.clone(), over);
-        }
-        if typed || self.card.problem(&text).is_some() {
-            self.card.drafts.insert(target.clone(), text);
+        let whole = self.whole(target.0);
+        if typed || self.card.problem(&text).is_some() || self.card.conflicted(&whole, target) {
+            let held = stored(&whole, target);
+            self.card.set_draft(target, text, held);
+            if let Some(draft) = self.card.drafts.get_mut(target).filter(|_| typed) {
+                draft.typed = true;
+            }
         } else {
             self.save(target, &text);
         }
@@ -319,13 +317,15 @@ impl Editor<'_> {
 
     /// Typed text is saved when the field is left.
     fn leave_typing(&mut self, ui: &Ui, target: &Target) {
-        let left = std::mem::take(&mut self.card.left_field)
-            && !ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
-        if !left || self.rows.readonly() || !self.card.typed.contains_key(target) {
+        let left = std::mem::take(&mut self.card.left_field);
+        ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        // Only text typed into a piece is saved by leaving its field.
+        let typed = self.card.drafts.get(target).is_some_and(|d| d.typed);
+        if !left || !typed || self.rows.readonly() {
             return;
         }
         let whole = self.whole(target.0);
-        if !self.card.dirty(&whole, target) {
+        if !self.card.dirty(&whole, target) || self.card.conflicted(&whole, target) {
             return;
         }
         let text = self.card.text_of(&whole, target);
@@ -345,7 +345,12 @@ impl Editor<'_> {
             lines: 1,
         }
         .show(ui, text);
-        self.card.left_field |= edited.response.lost_focus();
+        // Leaving reports for more than one frame, so Escape is remembered.
+        if edited.response.gained_focus() {
+            self.card.escaped = false;
+        }
+        self.card.escaped |= edited.escaped;
+        self.card.left_field |= edited.response.lost_focus() && !self.card.escaped;
         edited.changed
     }
 
@@ -360,9 +365,7 @@ impl Editor<'_> {
             Piece::Separator(_) => "Separator".to_string(),
             Piece::When(_) => "Condition".to_string(),
             Piece::Value { name, .. } => lines::value_label(name).unwrap_or(name).to_string(),
-            Piece::List { name, .. } => {
-                format!("Each of {}", lines::value_label(name).unwrap_or(name))
-            }
+            Piece::List { name, .. } => lines::value_label(name).unwrap_or(name).to_string(),
         };
         let (place, count) = match pieces::list(&mut list, at) {
             Some((siblings, i)) => (i, siblings.len()),
