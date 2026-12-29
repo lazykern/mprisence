@@ -448,6 +448,11 @@ impl View {
         self.forms.hit = None;
     }
 
+    /// Differs from one page to another.
+    pub(super) fn page(&self) -> (Tab, Id, bool) {
+        (self.tab, self.players.page_id(), self.search.open)
+    }
+
     pub fn open_tab(&mut self, tab: Tab, actions: &mut Vec<UiAction>) {
         let palette = Palette::for_scheme(self.snapshot.theme);
         self.leave_page(&palette, actions);
