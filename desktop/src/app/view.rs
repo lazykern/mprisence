@@ -113,6 +113,8 @@ impl View {
         let mut actions = Vec::new();
         let ctx = ui.ctx().clone();
         let palette = theme::apply_theme(&ctx, self.snapshot.theme);
+        // This ui was made before the theme was set, and its panels copy its style.
+        ui.set_style(ctx.global_style());
         let width = ctx.content_rect().width();
         let edge = theme::edge(width);
         let wide = width >= WIDE_FROM;
