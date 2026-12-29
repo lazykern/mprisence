@@ -1,14 +1,16 @@
 use std::sync::{Arc, Mutex};
 
 use eframe::egui;
-use mprisence_desktop::{activation, app, single_instance, tray};
+use mprisence_desktop::{activation, app, ipc, single_instance, tray};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 fn main() -> eframe::Result<()> {
     env_logger::init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--tray") {
-        if let Err(err) = tray::run_tray() {
+        let done = tray::run_tray();
+        ipc::finish_spawns();
+        if let Err(err) = done {
             eprintln!("mprisence-desktop --tray: {err}");
             std::process::exit(1);
         }
@@ -92,6 +94,7 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(desktop))
         }),
     );
+    ipc::finish_spawns();
     result
 }
 
