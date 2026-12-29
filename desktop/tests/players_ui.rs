@@ -10,7 +10,7 @@ use egui::{Key, Modifiers};
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::Harness;
 use mprisence::config::edit::{remove_source_entry, SourceKind};
-use mprisence_desktop::app::players::backend::{PatternTest, PictureCheck};
+use mprisence_desktop::app::players::backend::{Matched, PatternTest, PictureCheck};
 use mprisence_desktop::app::players::{Action, Reply};
 use mprisence_desktop::app::{Tab, View};
 use mprisence_desktop::model::{AppSnapshot, PlayerRow, ServiceConnection, ServiceState, UiAction};
@@ -991,4 +991,42 @@ fn adding_what_is_there_drops_the_earlier_added_message() {
     page.harness
         .get_by_label("NTS Radio เพลง 🎧 is already added");
     assert!(page.harness.query_by_label("Undo").is_none());
+}
+
+#[test]
+fn a_player_that_is_already_saved_opens_instead_of_being_added() {
+    let mut page = page_sized(OWN, many(), 700.0);
+    page.button("Add a player or website");
+    page.button("Add a website");
+    page.type_into("Web address", "example.org");
+    page.button("Add");
+    page.answer(Reply::Added(Ok(store::Added {
+        id: "web:radio".into(),
+        already_exists: false,
+    })));
+    page.harness.get_by_label("example.org added");
+    page.button("Add a player or website");
+    page.type_into("Text to compare", "vlc");
+    page.harness.step();
+    page.harness.step();
+    page.answer(Reply::Pattern {
+        kind: "player",
+        pattern: "vlc".into(),
+        result: Ok(PatternTest {
+            valid: true,
+            matches: vec![Matched {
+                id: "player:vlc".into(),
+                name: "VLC media player".into(),
+            }],
+        }),
+    });
+    let before = page.asked().len();
+    page.button("Add");
+    assert!(page.asked()[before..]
+        .iter()
+        .all(|a| !matches!(a, Action::Add { .. })));
+    page.harness
+        .get_by_label("VLC media player is already added");
+    assert!(page.harness.query_by_label("example.org added").is_none());
+    assert_eq!(page.harness.state().players.previewed(), Some("player:vlc"));
 }
