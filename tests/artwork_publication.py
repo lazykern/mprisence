@@ -168,6 +168,18 @@ class Watcher:
         raise AssertionError("activity frames never settled")
 
 
+def expect_waiting_for_cover():
+    proxy = dbus.SessionBus(private=True).get_object("io.github.lazykern.mprisence", "/io/github/lazykern/mprisence")
+    deadline = time.time() + 0.5
+    while True:
+        reply = json.loads(str(proxy.GetPlayers(dbus_interface="io.github.lazykern.mprisence1")))
+        reasons = [row["not_shown_reason"] for row in reply["players"] if row["running"]]
+        if reasons == ["waiting_for_cover"]:
+            return
+        assert time.time() < deadline, reply
+        time.sleep(0.02)
+
+
 def exercise(player, root, event_driven, mode):
     """Run one mode. `mode` is one of icon, previous, hidden."""
     watcher = Watcher()
@@ -246,6 +258,7 @@ provider = []
             if mode == "hidden":
                 # The track change clears the activity until the cover lands.
                 watcher.poll_clear()
+                expect_waiting_for_cover()
             # A seek on the same track neither restarts the lookup nor pushes
             # the cover before it is ready; the next frame is the player icon.
             player.change("Slow", position=63)

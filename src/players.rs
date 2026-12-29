@@ -82,6 +82,8 @@ pub struct PlayerItem {
     pub seen_since_start: Option<bool>,
     pub blocked_reason: Option<&'static str>,
     pub blocked_option: Option<&'static str>,
+    /// Why a ticked, playing player is not on Discord.
+    pub not_shown_reason: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub built_in: Option<bool>,
 }
@@ -292,6 +294,7 @@ pub fn list_players(cfg: &Config, entries: &[ListedPlayer]) -> Vec<PlayerItem> {
                 seen_since_start: None,
                 blocked_reason,
                 blocked_option,
+                not_shown_reason: None,
                 built_in: None,
             });
         }
@@ -328,6 +331,7 @@ pub fn list_players(cfg: &Config, entries: &[ListedPlayer]) -> Vec<PlayerItem> {
             seen_since_start: None,
             blocked_reason,
             blocked_option,
+            not_shown_reason: None,
             built_in: None,
         });
     }
@@ -360,6 +364,7 @@ pub fn list_players(cfg: &Config, entries: &[ListedPlayer]) -> Vec<PlayerItem> {
             seen_since_start: None,
             blocked_reason,
             blocked_option,
+            not_shown_reason: None,
             built_in: None,
         });
     }
@@ -451,6 +456,7 @@ pub fn list_players_with_builtins_and_seen(
                 seen_since_start: None,
                 blocked_reason,
                 blocked_option,
+                not_shown_reason: None,
                 built_in: Some(true),
             });
         }
@@ -473,6 +479,15 @@ pub fn list_players_with_builtins_and_seen(
             .then_with(|| a.id.cmp(&b.id))
     });
     items
+}
+
+/// Puts each reason, keyed by id, on the rows the user expects to see on Discord.
+pub fn set_not_shown_reasons(items: &mut [PlayerItem], reasons: &HashMap<String, &'static str>) {
+    for item in items {
+        if item.shown && item.state == Some("playing") && item.blocked_option.is_none() {
+            item.not_shown_reason = reasons.get(&item.id).copied();
+        }
+    }
 }
 
 pub fn remove_entry(kind: &str, key: &str) -> Result<(), String> {
@@ -1267,6 +1282,26 @@ mod tests {
         assert_eq!(by_id["player:vlc"].seen_since_start, None);
         assert_eq!(by_id["player:my_unseen_app"].seen_since_start, Some(false));
         assert_eq!(by_id["player:my_seen_app"].seen_since_start, Some(true));
+    }
+
+    #[test]
+    fn a_reason_is_only_put_on_a_ticked_playing_row_without_a_block() {
+        let cfg = crate::config::load_default_config().unwrap();
+        let mut items = super::list_players_with_builtins(&cfg, &[]);
+        items.truncate(4);
+        let reasons: std::collections::HashMap<_, _> =
+            items.iter().map(|i| (i.id.clone(), "stalled")).collect();
+        for item in &mut items {
+            item.shown = true;
+            item.state = Some("playing");
+            item.blocked_option = None;
+        }
+        items[1].shown = false;
+        items[2].state = Some("paused");
+        items[3].blocked_option = Some("allow_streaming");
+        super::set_not_shown_reasons(&mut items, &reasons);
+        let set: Vec<_> = items.iter().map(|i| i.not_shown_reason).collect();
+        assert_eq!(set, [Some("stalled"), None, None, None]);
     }
 
     #[test]

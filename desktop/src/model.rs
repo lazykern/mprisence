@@ -99,6 +99,20 @@ pub fn refusal_text(reason: Option<&str>) -> String {
     }
 }
 
+pub fn not_shown_text(reason: Option<&str>) -> &'static str {
+    match reason {
+        Some("discord_connection") => {
+            "mprisence cannot connect to Discord. Try restarting Discord."
+        }
+        Some("unreadable_player") => {
+            "mprisence cannot read this player. Try restarting the player."
+        }
+        Some("waiting_for_cover") => "It is waiting for the cover picture.",
+        Some("stalled") => "It looks stuck or finished. Try pausing and playing again.",
+        _ => "It is not on Discord yet.",
+    }
+}
+
 fn without_code(reason: &str) -> &str {
     let Some(rest) = reason.trim().strip_prefix("code ") else {
         return reason.trim();
@@ -127,6 +141,7 @@ pub struct PlayerRow {
     pub running: bool,
     pub blocked_reason: Option<String>,
     pub blocked_option: Option<String>,
+    pub not_shown_reason: Option<String>,
     pub built_in: Option<bool>,
 }
 
