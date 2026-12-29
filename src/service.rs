@@ -87,7 +87,7 @@ pub fn start() -> Result<String, String> {
                 return Err(format!("mprisence exited immediately ({exit})"));
             }
         }
-        if is_running_after_start(st.systemd.available && st.systemd.installed) {
+        if daemon_pid().is_some() {
             return Ok("mprisence is running".to_string());
         }
         thread::sleep(POLL_STEP);
@@ -141,12 +141,4 @@ pub fn stop() -> Result<String, String> {
     }
 
     Err("mprisence did not stop in time".to_string())
-}
-
-fn is_running_after_start(systemd_managed: bool) -> bool {
-    if systemd_managed {
-        autostart::systemd_active() == Some(true) || daemon_pid().is_some()
-    } else {
-        daemon_pid().is_some()
-    }
 }
