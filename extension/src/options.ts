@@ -24,7 +24,7 @@ async function refresh(): Promise<void> {
     // Storage says on but permission gone: normalize to off.
     await chrome.storage.local.set({ genericEnabled: false });
   } else {
-    setStatus(checkbox.checked ? "Active on unsupported sites." : "");
+    setStatus(checkbox.checked ? "Active on other websites." : "");
   }
 }
 
@@ -33,11 +33,18 @@ checkbox.addEventListener("change", async () => {
     const granted = await chrome.permissions.request(ALL_URLS).catch(() => false);
     if (!granted) {
       checkbox.checked = false;
-      setStatus("Permission denied - the generic fallback stays off.");
+      setStatus("Permission denied. Other websites stays off.");
       return;
     }
     await chrome.storage.local.set({ genericEnabled: true });
-    setStatus("Active on unsupported sites. Refresh open media tabs to pick it up.");
+    const res = await chrome.runtime
+      .sendMessage({ type: "inject-generic" })
+      .catch(() => null);
+    if (res && res.injected === true) {
+      setStatus("Active on other websites.");
+    } else {
+      setStatus("Reload pages that are already open.");
+    }
   } else {
     await chrome.storage.local.set({ genericEnabled: false });
     await chrome.permissions.remove(ALL_URLS).catch(() => undefined);

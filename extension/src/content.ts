@@ -92,6 +92,10 @@ function getTabId(): number | undefined {
 // Art-only events: page-world also dispatches YTM square cover art
 // (yt3.googleusercontent.com) fetched via InnerTube API. These have
 // empty title/artist - merge art_url into last provider metadata.
+const contentAlreadyLoaded = Boolean((globalThis as any).__mprisence_content_loaded);
+(globalThis as any).__mprisence_content_loaded = true;
+
+if (!contentAlreadyLoaded) {
 window.addEventListener("mprisence-media-state", ((event: CustomEvent) => {
   const data = event.detail;
   if (data?.type === "media-state") {
@@ -196,6 +200,7 @@ window.addEventListener("mprisence-media-state", ((event: CustomEvent) => {
     }
   }
 }) as EventListener);
+}
 
 // ─── Last known stable fields from page-world path ───────────
 
@@ -435,6 +440,7 @@ function sendUpdate(result: ProviderResult, force = false): void {
 
 // ─── Listen for commands from background script ───────────────────
 
+if (!contentAlreadyLoaded) {
 try {
   chrome.runtime.onMessage.addListener(
     (msg: any, _sender: chrome.runtime.MessageSender, sendResponse: (response?: any) => void) => {
@@ -462,6 +468,7 @@ try {
 } catch (err) {
   markExtensionContextDead(err);
 }
+}
 
 // ─── Init ────────────────────────────────────────────────────────
 
@@ -475,6 +482,7 @@ function sendRemove(): void {
   safeSendMessage({ type: "remove", source_id: `${sourceIdBase}:frame` });
 }
 
+if (!contentAlreadyLoaded) {
 if (isSupportedPage()) {
   startObserving();
   triggerUpdate();
@@ -487,4 +495,5 @@ if (isSupportedPage()) {
   // commands back (listener above). Clean up the source on navigation.
   window.addEventListener("beforeunload", sendRemove);
   window.addEventListener("pagehide", sendRemove);
+}
 }
