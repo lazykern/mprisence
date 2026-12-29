@@ -21,13 +21,33 @@ PROPERTIES = "org.freedesktop.DBus.Properties"
 PLAYER = "org.mpris.MediaPlayer2.Player"
 ROOT = "org.mpris.MediaPlayer2"
 BUS_NAME = "io.github.lazykern.mprisence"
+# A closed connection still has messages queued on the GLib loop, and dbus-python
+# crashes if its Python object is gone when they are dispatched.
+_CLOSED_PLAYERS = []
+
+
+def _run_on_glib(fn):
+    done = threading.Event()
+    result = {}
+
+    def wrapper():
+        try:
+            result["val"] = fn()
+        except BaseException as exc:
+            result["err"] = exc
+        finally:
+            done.set()
+        return False
+
+    GLib.idle_add(wrapper)
+    done.wait()
+    if "err" in result:
+        raise result["err"]
+    return result.get("val")
 
 
 class FakePlayer(dbus.service.Object):
     def __init__(self, bus_suffix, identity, path="/org/mpris/MediaPlayer2"):
-        self.conn = dbus.bus.BusConnection(os.environ["DBUS_SESSION_BUS_ADDRESS"])
-        self.name = dbus.service.BusName(f"org.mpris.MediaPlayer2.{bus_suffix}", self.conn)
-        super().__init__(self.conn, path)
         self.identity = identity
         self.props = {
             "Identity": identity,
@@ -37,6 +57,13 @@ class FakePlayer(dbus.service.Object):
             "Metadata": dbus.Dictionary({}, signature="sv"),
         }
 
+        def setup():
+            self.conn = dbus.bus.BusConnection(os.environ["DBUS_SESSION_BUS_ADDRESS"])
+            self.name = dbus.service.BusName(f"org.mpris.MediaPlayer2.{bus_suffix}", self.conn)
+            dbus.service.Object.__init__(self, self.conn, path)
+
+        _run_on_glib(setup)
+
     def set_track(self, title, url="file:///music/song.flac", track_id="/t/1", status="Playing"):
         md = {
             "xesam:title": title,
@@ -45,15 +72,24 @@ class FakePlayer(dbus.service.Object):
         }
         if url:
             md["xesam:url"] = dbus.String(url)
-        self.props["PlaybackStatus"] = status
-        self.props["Metadata"] = dbus.Dictionary(md, signature="sv")
-        self.PropertiesChanged(
-            PLAYER, {"PlaybackStatus": status, "Metadata": self.props["Metadata"]}, []
-        )
+
+        def update():
+            self.props["PlaybackStatus"] = status
+            self.props["Metadata"] = dbus.Dictionary(md, signature="sv")
+            self.PropertiesChanged(
+                PLAYER, {"PlaybackStatus": status, "Metadata": self.props["Metadata"]}, []
+            )
+
+        _run_on_glib(update)
 
     def close(self):
-        self.remove_from_connection()
-        self.conn.close()
+        def teardown():
+            self.remove_from_connection()
+            del self.name
+            self.conn.close()
+
+        _run_on_glib(teardown)
+        _CLOSED_PLAYERS.append(self)
 
     @dbus.service.method(PROPERTIES, in_signature="ss", out_signature="v")
     def Get(self, interface, name):
