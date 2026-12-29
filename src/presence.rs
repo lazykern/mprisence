@@ -996,6 +996,11 @@ impl Presence {
             last_event: now, // latest event is right now
         };
 
+        if self.retry_delivery(&track).await? {
+            self.health.lock().observe_progress(&input);
+            return Ok(());
+        }
+
         // --- Early-exit: skip Discord pushes if nothing changed since last
         //     tick, but still let health observe normal position progress so
         //     browser sources don't look "silent" after long playback.
@@ -1084,6 +1089,48 @@ impl Presence {
         }
 
         Ok(())
+    }
+
+    /// Sends the current activity again when Discord did not take it, and
+    /// reconnects when Discord closed the connection. Returns whether it did.
+    async fn retry_delivery(&mut self, track: &TrackFingerprint) -> Result<bool, DiscordError> {
+        let Some(client) = self.discord_client.clone() else {
+            return Ok(false);
+        };
+        let shown = self.discord_activity_is_set.load(Ordering::Relaxed);
+        let (due, lost) = {
+            let client = client.lock();
+            (client.retry_due(), client.connection_lost())
+        };
+        if !due {
+            return Ok(false);
+        }
+        client.lock().start_retry();
+        if lost {
+            debug!(
+                "Discord closed the connection for {}, reconnecting",
+                self.player.identity()
+            );
+            if let Err(err) = client.lock().reconnect() {
+                self.last_published = None;
+                self.needs_reconnection.store(true, Ordering::Relaxed);
+                return Err(DiscordError::ReconnectionError(err.to_string()));
+            }
+        }
+        if !shown {
+            return Ok(lost);
+        }
+        debug!(
+            "Sending the activity for {} to Discord again",
+            self.player.identity()
+        );
+        let art_decision = self.health.lock().art_decision(track);
+        let result = self.update_activity(art_decision, None, None).await;
+        if matches!(result, Err(DiscordError::ActivityError(_))) {
+            self.last_player_state = None;
+            self.needs_reconnection.store(true, Ordering::Relaxed);
+        }
+        result.map(|_| true)
     }
 
     /// Push current player state to Discord without consuming the player.

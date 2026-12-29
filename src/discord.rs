@@ -11,6 +11,8 @@ use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
+use std::collections::VecDeque;
 use std::env;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(unix)]
@@ -19,6 +21,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 #[cfg(unix)]
 use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 use std::time::SystemTime;
 
 #[cfg(unix)]
@@ -29,6 +33,19 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(unix)]
 const MAX_REFUSAL_REASON_UTF16: usize = 200;
+/// Pause after each send that got no answer. The activity is given up on after
+/// the last one.
+#[cfg(unix)]
+const RETRY_PAUSES: [Duration; 3] = [
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+    Duration::from_secs(20),
+];
+/// Discord takes 5 updates in 20 seconds; a retry leaves one of them free.
+#[cfg(unix)]
+const RATE_WINDOW: Duration = Duration::from_secs(20);
+#[cfg(unix)]
+const MAX_SENDS_BEFORE_RETRY: usize = 4;
 
 /// Latest Discord response to `SET_ACTIVITY` on a player's IPC connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +62,22 @@ struct ReplyState {
     status: DiscordActivityStatus,
     last_logged_refusal: Option<String>,
     next_seq: u64,
+    delivery: Delivery,
+}
+
+/// What it takes to decide on a resend. It outlives a reconnection.
+#[cfg(unix)]
+#[derive(Debug, Default)]
+struct Delivery {
+    /// Sends within the rate window, oldest first.
+    sent: VecDeque<Instant>,
+    unanswered: bool,
+    /// Discord closed the connection.
+    lost: bool,
+    retries: usize,
+    retrying: bool,
+    /// When the last retry began, which may not have led to a send.
+    retried_at: Option<Instant>,
 }
 
 #[cfg(unix)]
@@ -55,6 +88,7 @@ impl Default for ReplyState {
             status: DiscordActivityStatus::Waiting,
             last_logged_refusal: None,
             next_seq: 1,
+            delivery: Delivery::default(),
         }
     }
 }
@@ -67,10 +101,52 @@ impl ReplyState {
         let nonce = format!("mprisence-{}-{seq}", std::process::id());
         self.latest_nonce = Some(nonce.clone());
         self.status = DiscordActivityStatus::Waiting;
+        self.record_send(Instant::now());
         nonce
     }
 
+    fn record_send(&mut self, now: Instant) {
+        let delivery = &mut self.delivery;
+        if !std::mem::take(&mut delivery.retrying) {
+            delivery.retries = 0;
+        }
+        delivery.unanswered = true;
+        delivery
+            .sent
+            .retain(|sent| now.duration_since(*sent) < RATE_WINDOW);
+        delivery.sent.push_back(now);
+    }
+
+    /// Whether the last activity should be sent again: Discord neither
+    /// accepted nor refused it, or closed the connection since.
+    fn retry_due(&self, now: Instant) -> bool {
+        let delivery = &self.delivery;
+        if matches!(self.status, DiscordActivityStatus::Refused(_))
+            || !(delivery.unanswered || delivery.lost)
+        {
+            return false;
+        }
+        let Some(pause) = RETRY_PAUSES.get(delivery.retries) else {
+            return false;
+        };
+        let recent = delivery
+            .sent
+            .iter()
+            .filter(|sent| now.duration_since(**sent) < RATE_WINDOW)
+            .count();
+        let latest = delivery.sent.back().copied().max(delivery.retried_at);
+        recent < MAX_SENDS_BEFORE_RETRY && latest.is_some_and(|at| now.duration_since(at) >= *pause)
+    }
+
+    fn start_retry(&mut self, now: Instant) {
+        self.delivery.retried_at = Some(now);
+        self.delivery.retries += 1;
+        self.delivery.retrying = true;
+    }
+
     fn clear_pending(&mut self) {
+        self.delivery.unanswered = false;
+        self.delivery.retrying = false;
         self.latest_nonce = None;
         self.status = DiscordActivityStatus::Waiting;
     }
@@ -87,6 +163,8 @@ impl ReplyState {
             Ok(()) => {
                 if nonce.is_some() && nonce.as_deref() == self.latest_nonce.as_deref() {
                     self.status = DiscordActivityStatus::Accepted;
+                    self.delivery.unanswered = false;
+                    self.delivery.retries = 0;
                     self.last_logged_refusal = None;
                 }
             }
@@ -99,6 +177,7 @@ impl ReplyState {
                     return false;
                 }
                 self.status = DiscordActivityStatus::Refused(reason.clone());
+                self.delivery.unanswered = false;
                 if self.last_logged_refusal.as_deref() != Some(reason.as_str()) {
                     warn!("Discord refused activity update: {}", reason);
                     self.last_logged_refusal = Some(reason);
@@ -226,6 +305,16 @@ fn spawn_reply_reader(
                 }
                 Err(err) => debug!("Ignoring malformed Discord IPC reply: {}", err),
             }
+        }
+        // `stop_reader` takes this back when the end was our own doing.
+        if let Ok(mut state) = reply_state.lock() {
+            state.delivery.lost = true;
+            if state.status == DiscordActivityStatus::Accepted {
+                state.status = DiscordActivityStatus::Waiting;
+            }
+        }
+        if let Some(notify) = &status_notify {
+            notify.notify_one();
         }
     })
 }
@@ -386,6 +475,25 @@ impl DiscordClient {
         self.send(payload, 1)
     }
 
+    pub fn connection_lost(&self) -> bool {
+        self.reply_state
+            .lock()
+            .is_ok_and(|state| state.delivery.lost)
+    }
+
+    pub fn retry_due(&self) -> bool {
+        self.reply_state
+            .lock()
+            .is_ok_and(|state| state.retry_due(Instant::now()))
+    }
+
+    /// Counts the next send as a resend of the last one.
+    pub fn start_retry(&mut self) {
+        if let Ok(mut state) = self.reply_state.lock() {
+            state.start_retry(Instant::now());
+        }
+    }
+
     pub fn clear_pending(&mut self) {
         if let Ok(mut state) = self.reply_state.lock() {
             state.clear_pending();
@@ -401,6 +509,9 @@ impl DiscordClient {
         if let Some((socket, handle)) = self.reader.take() {
             let _ = socket.shutdown(Shutdown::Both);
             let _ = handle.join();
+            if let Ok(mut state) = self.reply_state.lock() {
+                state.delivery.lost = false;
+            }
         }
     }
 
@@ -575,6 +686,16 @@ impl DiscordClient {
     ) -> Result<(), discord_rich_presence::error::Error> {
         discord_rich_presence::DiscordIpc::set_activity(&mut self.0, activity)
     }
+
+    pub fn connection_lost(&self) -> bool {
+        false
+    }
+
+    pub fn retry_due(&self) -> bool {
+        false
+    }
+
+    pub fn start_retry(&mut self) {}
 
     pub fn clear_pending(&mut self) {}
 
@@ -905,6 +1026,104 @@ mod unix_client_tests {
         fn drop(&mut self) {
             self.shutdown();
         }
+    }
+
+    fn after(start: Instant, seconds: u64) -> Instant {
+        start + Duration::from_secs(seconds)
+    }
+
+    #[test]
+    fn an_unanswered_activity_is_resent_with_growing_pauses_then_dropped() {
+        let start = Instant::now();
+        let mut state = ReplyState::default();
+        assert!(!state.retry_due(start), "nothing sent yet");
+        state.record_send(start);
+        assert!(!state.retry_due(after(start, 4)));
+        let mut at = 0;
+        for pause in [5, 10, 20] {
+            at += pause;
+            assert!(!state.retry_due(after(start, at - 1)), "{at}");
+            assert!(state.retry_due(after(start, at)), "{at}");
+            state.start_retry(after(start, at));
+            state.record_send(after(start, at));
+        }
+        assert!(!state.retry_due(after(start, 600)));
+        state.record_send(after(start, 600));
+        assert!(
+            state.retry_due(after(start, 605)),
+            "a new activity starts over"
+        );
+    }
+
+    #[test]
+    fn a_retry_leaves_room_under_the_rate_limit() {
+        let start = Instant::now();
+        let mut state = ReplyState::default();
+        for second in 0..4 {
+            state.record_send(after(start, second));
+        }
+        assert!(!state.retry_due(after(start, 9)));
+        assert!(state.retry_due(after(start, 20)));
+    }
+
+    #[test]
+    fn answered_refused_and_cleared_activities_are_not_resent() {
+        let start = Instant::now();
+        for end in [
+            |s: &mut ReplyState, n: String| {
+                s.record_reply(Some(n), Ok(()));
+            },
+            |s: &mut ReplyState, n: String| {
+                s.record_reply(Some(n), Err("no".to_string()));
+                s.delivery.lost = true;
+            },
+            |s: &mut ReplyState, _| s.clear_pending(),
+        ] {
+            let mut state = ReplyState::default();
+            let nonce = state.begin_activity();
+            end(&mut state, nonce);
+            assert!(!state.retry_due(after(start, 60)));
+        }
+    }
+
+    #[test]
+    fn a_closed_socket_is_noticed_and_only_then() {
+        let dir = TempDir::new("closed-by-discord");
+        let listener = UnixListener::bind(dir.path().join("discord-ipc-0")).unwrap();
+        let (close, closing) = std::sync::mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut header = [0u8; 8];
+                stream.read_exact(&mut header).unwrap();
+                let len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+                stream.read_exact(&mut vec![0u8; len]).unwrap();
+                stream.write_all(&1u32.to_le_bytes()).unwrap();
+                stream.write_all(&2u32.to_le_bytes()).unwrap();
+                stream.write_all(b"{}").unwrap();
+                let _ = closing.recv();
+            }
+        });
+
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let mut client =
+            DiscordClient::with_search_dirs("test-app", vec![dir.path().to_path_buf()]);
+        client.set_status_notify(notify);
+        client.connect().unwrap();
+        assert!(!client.connection_lost());
+        close.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !client.connection_lost() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(client.connection_lost());
+
+        client.reconnect().unwrap();
+        assert!(!client.connection_lost());
+        client.close().unwrap();
+        assert!(!client.connection_lost(), "closing it ourselves is no loss");
+        close.send(()).unwrap();
+        server.join().unwrap();
     }
 
     #[test]
