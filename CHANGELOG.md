@@ -1,5 +1,23 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- Add `mprisence start`, `mprisence stop`, and `mprisence status [--json]` to
+  manage the running process via the systemd user service when installed or a
+  session bus name otherwise, without changing autostart.
+- Clear Discord activity cleanly on `SIGTERM` and `SIGINT` before exiting.
+- Add `mprisence players list --json`, `mprisence players enable <id>`,
+  `mprisence players disable <id>`, and
+  `mprisence players add <name> --player|--website` for managing sources and
+  writing `config.toml` atomically while preserving comments, order, unknown
+  keys, and file permissions (first part of
+  [#87](https://github.com/lazykern/mprisence/issues/87) and
+  [#88](https://github.com/lazykern/mprisence/issues/88)).
+- Add `--login-only` to `mprisence autostart enable` and `disable` to change
+  login start without starting or stopping the running process.
+
 ## [1.11.1] - 2026-12-29
 
 ### Fixed

@@ -164,6 +164,37 @@ To explicitly choose the desktop-login fallback:
 mprisence autostart enable --method desktop
 ```
 
+Use `--login-only` with `autostart enable` or `autostart disable` to change
+login start without starting or stopping mprisence right now.
+
+### 5. Control mprisence and players
+
+Start or stop the background process without changing autostart:
+
+```bash
+mprisence start
+mprisence stop
+mprisence status --json
+```
+
+When a systemd user unit is installed, `start` and `stop` use
+`systemctl --user`. Otherwise they manage the process using its session bus
+name. If autostart is enabled, `mprisence stop` warns that mprisence will
+start again at the next login.
+
+Inspect, show, hide, or add players and websites:
+
+```bash
+mprisence players list --json
+mprisence players enable vlc
+mprisence players disable vlc
+mprisence players add "My Player" --player my_player
+mprisence players add "Example" --website https://example.com
+```
+
+JSON commands print `"format": 1` to stdout only, and errors print one plain
+sentence to stderr with a non-zero exit code.
+
 ## Configuration
 
 > [!TIP]
