@@ -1,6 +1,7 @@
 //! Small controls the pages share. Each takes the name a screen reader says.
 
-use egui::{Id, Key, Response, RichText, Role, Sense, TextEdit, Ui, Vec2, WidgetInfo};
+use egui::style::WidgetVisuals;
+use egui::{Id, Key, Rect, Response, RichText, Role, Sense, TextEdit, Ui, Vec2, WidgetInfo};
 
 use crate::theme::{self, Palette, SPACE_4, SPACE_8};
 
@@ -52,6 +53,17 @@ pub fn check(
     .inner
 }
 
+/// The mark that says a box opens a list.
+pub fn chevron(ui: &Ui, rect: Rect, visuals: &WidgetVisuals, _open: bool) {
+    let c = rect.center();
+    let at = |x: f32, y: f32| c + Vec2::new(x, y);
+    let stroke = egui::Stroke::new(1.5, visuals.fg_stroke.color);
+    ui.painter()
+        .line_segment([at(-4.0, -2.0), at(0.0, 2.0)], stroke);
+    ui.painter()
+        .line_segment([at(0.0, 2.0), at(4.0, -2.0)], stroke);
+}
+
 /// Returns the option picked, when it differs from the one shown.
 pub fn choice(
     ui: &mut Ui,
@@ -67,6 +79,7 @@ pub fn choice(
     let response = ui
         .add_enabled_ui(enabled, |ui| {
             egui::ComboBox::from_id_salt(id)
+                .icon(chevron)
                 .selected_text(RichText::new(shown).color(if enabled { p.ink } else { p.dim }))
                 .show_ui(ui, |ui| {
                     for (i, option) in options.iter().enumerate() {

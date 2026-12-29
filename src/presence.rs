@@ -35,8 +35,8 @@ use crate::{
     player::{
         canonical_player_bus_name, cmus,
         events::{self, EventOutcome, PlayerEvent, PlayerEventKind},
-        health, is_browser_source as classify_browser_source, PlaybackState, Player, PlayerFinder,
-        PlayerIdentifier,
+        health, is_browser_source as classify_browser_source, ClientError, PlaybackState, Player,
+        PlayerFinder, PlayerIdentifier,
     },
     template::{ActivityTexts, TemplateManager},
     utils,
@@ -215,6 +215,23 @@ fn warn_if_invalid_icon(icon: &str, player_identity: &str) {
         "Player icon for {} may not display in Discord ({}): {}",
         player_identity, reason, icon
     );
+}
+
+/// Why a player has no activity, for the causes that outlast a moment.
+fn pick_not_shown_reason(
+    disconnected: bool,
+    unreadable: bool,
+    waiting_for_cover: bool,
+    stalled: bool,
+) -> Option<&'static str> {
+    [
+        (disconnected, "discord_connection"),
+        (unreadable, "unreadable_player"),
+        (waiting_for_cover, "waiting_for_cover"),
+        (stalled, "stalled"),
+    ]
+    .into_iter()
+    .find_map(|(applies, reason)| applies.then_some(reason))
 }
 
 /// Bundled inputs to `Presence::build_activity`. Borrows everywhere
@@ -475,6 +492,13 @@ impl ArtworkTracker {
             .is_some_and(|job| job.generation == generation)
     }
 
+    /// Whether a push is being held back until the cover arrives.
+    fn is_holding_push(&self) -> bool {
+        self.job
+            .as_ref()
+            .is_some_and(|job| job.deadline.is_some() && !job.fallback_published)
+    }
+
     fn is_settled(&self, generation: u64) -> bool {
         self.settled == Some(generation)
     }
@@ -609,6 +633,7 @@ pub struct Presence {
     needs_initial_connection: AtomicBool,
     needs_reconnection: AtomicBool,
     error_logged: AtomicBool,
+    metadata_unreadable: AtomicBool,
     last_reconnect_attempt: Mutex<Instant>,
     update_generation: u64,
     artwork_ready: Arc<Notify>,
@@ -698,6 +723,7 @@ impl Presence {
             needs_initial_connection: AtomicBool::new(true),
             needs_reconnection: AtomicBool::new(false),
             error_logged: AtomicBool::new(false),
+            metadata_unreadable: AtomicBool::new(false),
             last_reconnect_attempt: Mutex::new(Instant::now()),
             update_generation: 0,
             artwork_ready,
@@ -741,6 +767,26 @@ impl Presence {
         let mut activity = self.last_published.clone()?;
         activity.discord_status = self.discord_activity_status();
         Some(activity)
+    }
+
+    pub fn not_shown_reason(&self) -> Option<&'static str> {
+        if self.discord_client.is_none() || self.last_published.is_some() {
+            return None;
+        }
+        pick_not_shown_reason(
+            self.needs_initial_connection.load(Ordering::Relaxed)
+                || self.needs_reconnection.load(Ordering::Relaxed),
+            self.metadata_unreadable.load(Ordering::Relaxed),
+            self.artwork.is_holding_push(),
+            matches!(*self.health.lock(), health::PlayerHealth::Stalled { .. }),
+        )
+    }
+
+    fn read_metadata(&self) -> Result<MprisMetadata, ClientError> {
+        let metadata = self.player.get_metadata();
+        self.metadata_unreadable
+            .store(metadata.is_err(), Ordering::Relaxed);
+        metadata
     }
 
     pub fn current_render_context(&self) -> Option<crate::template::RenderContext> {
@@ -924,7 +970,7 @@ impl Presence {
                 .await
                 .unwrap_or(raw_status)
         };
-        let metadata = match self.player.get_metadata() {
+        let metadata = match self.read_metadata() {
             Ok(m) => m,
             Err(e) => {
                 warn!("Failed to get metadata for player: {}", e);
@@ -1090,6 +1136,8 @@ impl Presence {
             *self.last_reconnect_attempt.lock() = now;
 
             discord_client.lock().reconnect().map_err(|err| {
+                // Discord no longer has the activity, so it must not look published.
+                self.last_published = None;
                 if !self.error_logged.load(Ordering::Relaxed) {
                     error!("Failed to reconnect to Discord: {}", err);
                     self.error_logged.store(true, Ordering::Relaxed);
@@ -1280,7 +1328,7 @@ impl Presence {
             "Building Discord activity for player: {}",
             self.player.identity()
         );
-        let metadata = match self.player.get_metadata() {
+        let metadata = match self.read_metadata() {
             Ok(metadata) => metadata,
             Err(e) => {
                 warn!("Failed to get metadata for player: {}", e);
@@ -1920,7 +1968,7 @@ impl Presence {
 
         self.ensure_connection()?;
 
-        let metadata = match self.player.get_metadata() {
+        let metadata = match self.read_metadata() {
             Ok(metadata) => metadata,
             Err(err) => {
                 warn!("Failed to get metadata in handle_event: {}", err);
@@ -2127,6 +2175,34 @@ async fn recheck_playback_status(bus_name: &str) -> Option<PlaybackStatus> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_the_cause_that_blocks_the_others_first() {
+        let pick = pick_not_shown_reason;
+        assert_eq!(pick(false, false, false, false), None);
+        assert_eq!(pick(true, true, true, true), Some("discord_connection"));
+        assert_eq!(pick(false, true, true, true), Some("unreadable_player"));
+        assert_eq!(pick(false, false, true, true), Some("waiting_for_cover"));
+        assert_eq!(pick(false, false, false, true), Some("stalled"));
+    }
+
+    #[tokio::test]
+    async fn only_a_lookup_with_a_deadline_holds_the_push() {
+        let mut tracker = ArtworkTracker::new();
+        assert!(!tracker.is_holding_push());
+        for (timeout, holds) in [(None, false), (Some(Duration::from_secs(60)), true)] {
+            tracker.job = Some(PendingArtwork::start(
+                1,
+                health::ArtDecision::default(),
+                Arc::new(Notify::new()),
+                timeout,
+                |_| std::future::pending(),
+            ));
+            assert_eq!(tracker.is_holding_push(), holds);
+        }
+        tracker.job.as_mut().unwrap().fallback_published = true;
+        assert!(!tracker.is_holding_push());
+    }
 
     fn track(title: &str, length: u64) -> TrackFingerprint {
         TrackFingerprint {

@@ -691,3 +691,34 @@ fn a_ticked_player_that_is_playing_is_never_called_nothing() {
     harness.get_by_label("Spotify is playing");
     harness.get_by_label("It is not on Discord yet.");
 }
+
+#[test]
+fn a_playing_player_says_why_it_is_not_on_discord() {
+    for (reason, words) in [
+        (
+            "discord_connection",
+            "mprisence cannot connect to Discord. Try restarting Discord.",
+        ),
+        (
+            "unreadable_player",
+            "mprisence cannot read this player. Try restarting the player.",
+        ),
+        ("waiting_for_cover", "It is waiting for the cover picture."),
+        (
+            "stalled",
+            "It looks stuck or finished. Try pausing and playing again.",
+        ),
+        ("something_new", "It is not on Discord yet."),
+    ] {
+        let mut snap = streaming_off("player:spotify", true);
+        snap.players[0].blocked_option = None;
+        let mut silent = snap.players[0].clone();
+        silent.id = "player:amarok".into();
+        silent.name = "Amarok".into();
+        snap.players[0].not_shown_reason = Some(reason.into());
+        snap.players.insert(0, silent);
+        let (harness, _) = acting(snap);
+        harness.get_by_label("Spotify is playing");
+        harness.get_by_label(words);
+    }
+}

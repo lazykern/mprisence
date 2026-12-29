@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
+use super::players::AllowedHelp;
 use crate::model::{AppSnapshot, UiAction};
 use crate::store::{key, Change, Settings};
 
@@ -13,6 +14,11 @@ pub type Path = Vec<String>;
 pub enum Undo {
     None,
     Changes(Vec<Change>),
+    /// Takes out what was just added.
+    Remove {
+        id: String,
+        label: String,
+    },
     Restore,
 }
 
@@ -55,6 +61,8 @@ pub struct Forms {
     /// The row painted as that result.
     pub hit: Option<Path>,
     pub provider_order: Vec<String>,
+    /// The pattern help of the allowed players row.
+    pub allowed: AllowedHelp,
     next_ticket: u64,
     /// The service keeps what it needs to undo its own restore.
     undo_needs_service: bool,

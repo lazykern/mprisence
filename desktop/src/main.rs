@@ -4,10 +4,69 @@ use eframe::egui;
 use mprisence_desktop::{activation, app, single_instance, tray};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
+const HELP: &str = "Usage: mprisence-desktop [--tray]
+
+  --tray         Show only the tray icon
+  -h, --help     Show this help
+  -V, --version  Show the version";
+
+#[derive(Debug, Default, PartialEq)]
+struct Args {
+    tray: bool,
+    message: Option<String>,
+    size: Option<(f32, f32)>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Command {
+    Run(Args),
+    Help,
+    Version,
+    Unknown(String),
+}
+
+fn parse_args(args: impl IntoIterator<Item = String>) -> Command {
+    let mut parsed = Args::default();
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Command::Help,
+            "-V" | "--version" => return Command::Version,
+            "--tray" => parsed.tray = true,
+            "--message" => parsed.message = args.next(),
+            "--size" => parsed.size = args.next().as_deref().and_then(parse_size),
+            _ => return Command::Unknown(arg),
+        }
+    }
+    Command::Run(parsed)
+}
+
+fn parse_size(value: &str) -> Option<(f32, f32)> {
+    let (w, h) = value.split_once('x')?;
+    Some((w.parse().ok()?, h.parse().ok()?))
+}
+
 fn main() -> eframe::Result<()> {
+    let raw = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned());
+    let args = match parse_args(raw) {
+        Command::Run(args) => args,
+        Command::Help => {
+            println!("{HELP}");
+            return Ok(());
+        }
+        Command::Version => {
+            println!("mprisence-desktop {}", mprisence::VERSION);
+            return Ok(());
+        }
+        Command::Unknown(arg) => {
+            eprintln!("mprisence-desktop: unknown argument '{arg}'. Try --help.");
+            std::process::exit(2);
+        }
+    };
     env_logger::init();
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--tray") {
+    if args.tray {
         if let Err(err) = tray::run_tray() {
             eprintln!("mprisence-desktop --tray: {err}");
             std::process::exit(1);
@@ -15,11 +74,7 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
-    let message = args
-        .iter()
-        .position(|a| a == "--message")
-        .and_then(|i| args.get(i + 1))
-        .cloned();
+    let message = args.message;
 
     let raiser: Arc<Mutex<Option<activation::Raiser>>> = Arc::new(Mutex::new(None));
     let wake_slot: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
@@ -55,7 +110,7 @@ fn main() -> eframe::Result<()> {
         single_instance::InstanceAcquire::Unavailable => None,
     };
 
-    let (win_w, win_h) = parse_window_size(&args).unwrap_or((700.0, 640.0));
+    let (win_w, win_h) = args.size.unwrap_or((700.0, 640.0));
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("mprisence")
         .with_inner_size([win_w, win_h])
@@ -95,18 +150,6 @@ fn main() -> eframe::Result<()> {
     result
 }
 
-fn parse_window_size(args: &[String]) -> Option<(f32, f32)> {
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        if arg == "--size" {
-            let val = iter.next()?;
-            let (w, h) = val.split_once('x')?;
-            return Some((w.parse().ok()?, h.parse().ok()?));
-        }
-    }
-    None
-}
-
 fn build_window_icon() -> Option<egui::IconData> {
     let (w, h, argb) = tray::build_logo_argb32();
     let mut rgba = Vec::with_capacity(argb.len());
@@ -121,4 +164,46 @@ fn build_window_icon() -> Option<egui::IconData> {
         width: w as u32,
         height: h as u32,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Command {
+        parse_args(args.iter().map(|a| a.to_string()))
+    }
+
+    #[test]
+    fn reads_every_argument() {
+        assert_eq!(parse(&[]), Command::Run(Args::default()));
+        for help in ["-h", "--help"] {
+            assert_eq!(parse(&[help]), Command::Help);
+        }
+        for version in ["-V", "--version"] {
+            assert_eq!(parse(&[version]), Command::Version);
+        }
+        assert_eq!(
+            parse(&["--tray"]),
+            Command::Run(Args {
+                tray: true,
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            parse(&["--message", "--help", "--size", "440x360"]),
+            Command::Run(Args {
+                message: Some("--help".into()),
+                size: Some((440.0, 360.0)),
+                ..Default::default()
+            })
+        );
+        assert_eq!(parse(&["--size", "big"]), Command::Run(Args::default()));
+        for unknown in ["--bogus", "-x", "file.mp3", ""] {
+            assert_eq!(
+                parse(&["--tray", unknown]),
+                Command::Unknown(unknown.into())
+            );
+        }
+    }
 }

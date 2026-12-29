@@ -90,6 +90,7 @@ fn players() {
             seen_since_start: None,
             blocked_reason: Some("not allowed"),
             blocked_option: Some("allowed_players"),
+            not_shown_reason: Some("stalled"),
             built_in: Some(true),
         }],
         config_error: None,
@@ -98,6 +99,10 @@ fn players() {
     assert_eq!(
         reply.players[0].blocked_option.as_deref(),
         Some("allowed_players")
+    );
+    assert_eq!(
+        reply.players[0].not_shown_reason.as_deref(),
+        Some("stalled")
     );
 }
 

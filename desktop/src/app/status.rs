@@ -547,10 +547,14 @@ fn empty_card_words(open: &[&PlayerRow]) -> (String, &'static str) {
             "Online music is off for this player.",
         );
     }
-    match open.iter().find(playing) {
+    let explained = open
+        .iter()
+        .filter(playing)
+        .find(|p| p.not_shown_reason.is_some());
+    match explained.or_else(|| open.iter().find(playing)) {
         Some(player) => (
             format!("{} is playing", player.name),
-            "It is not on Discord yet.",
+            crate::model::not_shown_text(player.not_shown_reason.as_deref()),
         ),
         None => (
             "Nothing playing".into(),

@@ -83,6 +83,8 @@ struct SharedState {
     preview_contexts: HashMap<String, RenderContext>,
     preview_order: Vec<String>,
     seen_players: HashSet<String>,
+    /// Reasons by player bus name.
+    not_shown: HashMap<String, &'static str>,
 }
 
 enum PlayerOp {
@@ -301,9 +303,12 @@ impl DbusHandle {
         discord_connected: bool,
         published: Vec<PublishedActivity>,
         preview_contexts: Vec<RenderContext>,
+        not_shown: HashMap<String, &'static str>,
     ) {
-        let emit = {
+        let (emit, players_changed) = {
             let mut st = self.shared.lock();
+            let players_changed = st.not_shown != not_shown;
+            st.not_shown = not_shown;
             st.discord_connected = discord_connected;
             st.published = published;
             st.preview_contexts.clear();
@@ -317,13 +322,16 @@ impl DbusHandle {
             let sig = serde_json::to_string(&build_state_output(&st, false)).unwrap_or_default();
             if sig != st.last_state_sig {
                 st.last_state_sig = sig;
-                true
+                (true, players_changed)
             } else {
-                false
+                (false, players_changed)
             }
         };
         if emit {
             self.emit_changed("state");
+        }
+        if players_changed {
+            self.emit_changed("players");
         }
     }
 
@@ -429,6 +437,7 @@ pub fn start_server(conn: Arc<SyncConnection>, cfg_manager: Arc<ConfigManager>) 
         preview_contexts: HashMap::new(),
         preview_order: Vec::new(),
         seen_players: HashSet::new(),
+        not_shown: HashMap::new(),
     };
     initial.last_state_sig =
         serde_json::to_string(&build_state_output(&initial, false)).unwrap_or_default();
@@ -457,6 +466,7 @@ pub fn start_server(conn: Arc<SyncConnection>, cfg_manager: Arc<ConfigManager>) 
                         }
                     };
                     let (entries, _) = discover_players(&cfg)?;
+                    let mut not_shown = HashMap::new();
                     let seen_snapshot = {
                         let mut st = shared_players.lock();
                         for entry in entries
@@ -464,19 +474,24 @@ pub fn start_server(conn: Arc<SyncConnection>, cfg_manager: Arc<ConfigManager>) 
                             .filter(|e| !e.is_duplicate && !e.is_suppressed)
                         {
                             let id = players::source_id_for_listed(&cfg, &entries, entry);
+                            if let Some(reason) = st.not_shown.get(&entry.player_bus_name) {
+                                not_shown.insert(id.clone(), *reason);
+                            }
                             st.seen_players.insert(id);
                         }
                         st.seen_players.clone()
                     };
                     match op {
                         PlayerOp::GetPlayers => {
+                            let mut items = players::list_players_with_builtins_and_seen(
+                                &cfg,
+                                &entries,
+                                Some(&seen_snapshot),
+                            );
+                            players::set_not_shown_reasons(&mut items, &not_shown);
                             let out = players::PlayersOutput {
                                 format: 1,
-                                players: players::list_players_with_builtins_and_seen(
-                                    &cfg,
-                                    &entries,
-                                    Some(&seen_snapshot),
-                                ),
+                                players: items,
                                 config_error,
                                 config_error_line,
                             };
