@@ -10,8 +10,8 @@ _for_each_user_manager() {
 
 post_install() {
   _for_each_user_manager daemon-reload
-  echo ">>> Run the following command to enable and start the mprisence service:"
-  echo ">>> systemctl --user enable --now mprisence.service"
+  echo ">>> To start mprisence and keep it running, run as your user:"
+  echo ">>> mprisence autostart enable"
 }
 
 post_upgrade() {
