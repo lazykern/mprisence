@@ -107,29 +107,42 @@ pub fn read_file(config: &Path) -> Result<Settings, String> {
     parse_reply(&json).map_err(|e| e.message())
 }
 
-/// Changes that belong together go in one write.
-pub fn write(conn: Option<&Connection>, config: &Path, changes: &[Change]) -> Result<(), String> {
-    let owned = match conn {
-        Some(conn) => name_has_owner(conn).map_err(|e| e.message())?,
-        None => false,
-    };
+fn pairs(changes: &[Change]) -> Vec<(Vec<String>, String)> {
     let text = |value: &Option<Value>| match value {
         Some(v) => v.to_string(),
         None => "null".to_string(),
     };
-    let Some(conn) = conn.filter(|_| owned) else {
+    changes
+        .iter()
+        .map(|c| (c.path.clone(), text(&c.value)))
+        .collect()
+}
+
+/// The undo token in a reply. An older service sends none.
+fn token(reply: Result<String, CallError>) -> Result<Option<String>, String> {
+    #[derive(serde::Deserialize)]
+    struct Reply {
+        undo: Option<String>,
+    }
+    let json = reply.map_err(|e| e.message())?;
+    Ok(serde_json::from_str::<Reply>(&json)
+        .ok()
+        .and_then(|r| r.undo))
+}
+
+/// Changes that belong together go in one write. Returns what `undo` takes, if it can be undone.
+pub fn write(
+    conn: Option<&Connection>,
+    config: &Path,
+    changes: &[Change],
+) -> Result<Option<String>, String> {
+    let Some(conn) = service(conn)? else {
         return match changes {
             [Change { path, value: None }] => settings::reset_setting(config, path),
-            _ => {
-                let pairs: Vec<_> = changes
-                    .iter()
-                    .map(|c| (c.path.clone(), text(&c.value)))
-                    .collect();
-                settings::set_settings(config, &pairs)
-            }
+            _ => settings::set_settings(config, &pairs(changes)),
         };
     };
-    let sent = match changes {
+    token(match changes {
         [Change { path, value: None }] => {
             call_text(conn, "ResetSetting", (path.clone(),), WRITE_TIMEOUT)
         }
@@ -142,15 +155,23 @@ pub fn write(conn: Option<&Connection>, config: &Path, changes: &[Change]) -> Re
             (path.clone(), value.to_string()),
             WRITE_TIMEOUT,
         ),
-        _ => {
-            let pairs: Vec<_> = changes
-                .iter()
-                .map(|c| (c.path.clone(), text(&c.value)))
-                .collect();
-            call_text(conn, "SetSettings", (pairs,), WRITE_TIMEOUT)
-        }
-    };
-    sent.map(|_| ()).map_err(|e| e.message())
+        _ => call_text(conn, "SetSettings", (pairs(changes),), WRITE_TIMEOUT),
+    })
+}
+
+/// Takes back the write `token` came from. `changes` set the old values if the file has moved on.
+pub fn undo(
+    conn: Option<&Connection>,
+    config: &Path,
+    token: &str,
+    changes: &[Change],
+) -> Result<(), String> {
+    match service(conn)? {
+        Some(conn) => call_text(conn, "UndoWrite", (token, pairs(changes)), WRITE_TIMEOUT)
+            .map(|_| ())
+            .map_err(|e| e.message()),
+        None => mprisence::config::undo::undo(config, token, &pairs(changes)),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
@@ -201,12 +222,14 @@ pub fn add_source(
     })
 }
 
-pub fn remove_source(conn: Option<&Connection>, website: bool, name: &str) -> Result<(), String> {
+pub fn remove_source(
+    conn: Option<&Connection>,
+    website: bool,
+    name: &str,
+) -> Result<Option<String>, String> {
     let kind = if website { "website" } else { "player" };
     match service(conn)? {
-        Some(conn) => call_text(conn, "RemoveEntry", (kind, name), WRITE_TIMEOUT)
-            .map(|_| ())
-            .map_err(|e| e.message()),
+        Some(conn) => token(call_text(conn, "RemoveEntry", (kind, name), WRITE_TIMEOUT)),
         None => players::remove_entry(kind, name),
     }
 }
@@ -221,12 +244,25 @@ pub fn turn_on(conn: Option<&Connection>, id: &str) -> Result<String, String> {
     }
 }
 
-pub fn allow_and_show(conn: Option<&Connection>, id: &str) -> Result<String, String> {
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct Allowed {
+    pub id: String,
+    /// What `undo` takes. An older service sends none.
+    #[serde(default)]
+    pub undo: Option<String>,
+}
+
+pub fn allow_and_show(conn: Option<&Connection>, id: &str) -> Result<Allowed, String> {
     match service(conn)? {
         Some(conn) => {
-            parse_added(call_text(conn, "AllowAndShowPlayer", (id,), WRITE_TIMEOUT)).map(|r| r.id)
+            let json = call_text(conn, "AllowAndShowPlayer", (id,), WRITE_TIMEOUT)
+                .map_err(|e| e.message())?;
+            serde_json::from_str(&json).map_err(|e| e.to_string())
         }
-        None => players::allow_and_show_player(id).map(|r| r.id),
+        None => players::allow_and_show_player(id).map(|r| Allowed {
+            id: r.id,
+            undo: r.undo,
+        }),
     }
 }
 

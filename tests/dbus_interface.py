@@ -999,8 +999,26 @@ def main():
                 expect_dbus_err(p, "RemoveEntry", "player", "vlc")
                 expect_dbus_err(p, "RemoveEntry", "player", "default")
                 expect_dbus_err(p, "RemoveEntry", "player", "missing")
-                call_json(p, "RemoveEntry", "player", "custom_app")
+                before_remove = cfg_path.read_text()
+                removed = call_json(p, "RemoveEntry", "player", "custom_app")
                 assert "[player.custom_app]" not in cfg_path.read_text()
+                assert "SECRET" not in json.dumps(removed).upper(), removed
+                no_changes = dbus.Array([], signature="(ass)")
+                call_json(p, "UndoWrite", removed["undo"], no_changes)
+                assert cfg_path.read_text() == before_remove
+                expect_dbus_err(p, "UndoWrite", removed["undo"], no_changes)
+                expect_dbus_err(p, "UndoWrite", "not a token", no_changes)
+                assert cfg_path.read_text() == before_remove
+                call_json(p, "RemoveEntry", "player", "custom_app")
+                path = dbus.Array(["interval"], signature="s")
+                written = call_json(p, "SetSetting", path, "4444")
+                call_json(p, "UndoWrite", written["undo"], dbus.Array([(path, "3333")], signature="(ass)"))
+                assert "interval = 3333 # keep inline" in cfg_path.read_text()
+                secret = dbus.Array(["cover", "provider", "imgbb", "api_key"], signature="s")
+                was = cfg_path.read_text()
+                assert "undo" not in call_json(p, "SetSetting", secret, '"SECRET_new"')
+                assert "undo" not in call_json(p, "ResetSetting", secret)
+                cfg_path.write_text(was)
                 call_json(p, "ResetSetting", dbus.Array(["allowed_players"], signature="s"))
                 print("PASS: SetPlayerShown, AddPlayerWithDetails, SetSettings, inline comments, AllowAndShowPlayer, RemoveEntry")
 

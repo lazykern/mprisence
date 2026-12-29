@@ -16,6 +16,7 @@ use crate::{
             validate_pattern, Config, PlayerConfigLayer, WebPlayerConfigLayer,
             MIN_ARTWORK_TIMEOUT_MS,
         },
+        undo,
     },
     template,
     utils::normalize_player_identity,
@@ -72,7 +73,7 @@ fn read_user_toml(path: &Path) -> Result<toml::Value, String> {
     toml::from_str(&text).map_err(|e| format!("config.toml has a syntax error: {e}"))
 }
 
-fn user_has_path(user: &toml::Value, path: &[String]) -> bool {
+pub(crate) fn user_has_path(user: &toml::Value, path: &[String]) -> bool {
     let mut cur = user;
     for (idx, seg) in path.iter().enumerate() {
         let Some(table) = cur.as_table() else {
@@ -119,6 +120,38 @@ fn both_patterns(entry: &Map<String, Value>) -> Value {
         }
     }
     patterns.into()
+}
+
+/// Takes `path` out of `value`, with every table that leaves empty.
+pub(crate) fn remove_empty(value: &mut toml::Value, path: &[String]) {
+    fn walk(value: &mut toml::Value, path: &[String], idx: usize) {
+        let Some(table) = value.as_table_mut() else {
+            return;
+        };
+        let map_key = idx == 1 && matches!(path[0].as_str(), "player" | "web_player");
+        let found: Vec<String> = table
+            .keys()
+            .filter(|k| {
+                **k == path[idx]
+                    || map_key
+                        && normalize_player_identity(k) == normalize_player_identity(&path[idx])
+            })
+            .cloned()
+            .collect();
+        for key in found {
+            if idx + 1 < path.len() {
+                let Some(child) = table.get_mut(&key) else {
+                    continue;
+                };
+                walk(child, path, idx + 1);
+                if child.as_table().is_some_and(|t| !t.is_empty()) {
+                    continue;
+                }
+            }
+            table.remove(&key);
+        }
+    }
+    walk(value, path, 0);
 }
 
 fn collect_global_entries(
@@ -639,7 +672,7 @@ fn resolve_map_key_like(table: &dyn TableLike, idx: usize, path: &[String]) -> S
     }
 }
 
-fn keys_in(doc: &DocumentMut, path: &[String]) -> Vec<String> {
+pub(crate) fn keys_in(doc: &DocumentMut, path: &[String]) -> Vec<String> {
     let mut table: Option<&dyn TableLike> = Some(doc.as_table());
     let mut keys = Vec::with_capacity(path.len());
     for idx in 0..path.len() {
@@ -651,7 +684,7 @@ fn keys_in(doc: &DocumentMut, path: &[String]) -> Vec<String> {
 }
 
 fn remove_path_and_prune(doc: &mut DocumentMut, path: &[String]) -> Result<(), String> {
-    remove_keeping_comments(doc, &keys_in(doc, path), Removal::Setting)
+    remove_keeping_comments(doc, &keys_in(doc, path), Removal::Setting).map(|_| ())
 }
 
 fn reset_path(doc: &mut DocumentMut, path: &[String]) -> Result<(), String> {
@@ -661,12 +694,12 @@ fn reset_path(doc: &mut DocumentMut, path: &[String]) -> Result<(), String> {
     remove_path_and_prune(doc, path)
 }
 
-enum PreparedChange {
+pub(crate) enum PreparedChange {
     Set(Vec<String>, Item),
     Reset(Vec<String>),
 }
 
-fn prepare_setting(
+pub(crate) fn prepare_setting(
     path: &[String],
     value_json: &str,
     defaults: &Config,
@@ -686,7 +719,10 @@ fn prepare_setting(
     Ok(PreparedChange::Set(path.to_vec(), item))
 }
 
-fn apply_prepared_change(doc: &mut DocumentMut, change: PreparedChange) -> Result<(), String> {
+pub(crate) fn apply_prepared_change(
+    doc: &mut DocumentMut,
+    change: PreparedChange,
+) -> Result<(), String> {
     match change {
         PreparedChange::Reset(path) => reset_path(doc, &path),
         PreparedChange::Set(path, item) => {
@@ -723,23 +759,51 @@ fn apply_prepared_change(doc: &mut DocumentMut, change: PreparedChange) -> Resul
     }
 }
 
-pub fn set_setting(cfg_path: &Path, path: &[String], value_json: &str) -> Result<(), String> {
+/// The paths a change to `path` writes.
+pub(crate) fn touched(path: &[String]) -> Vec<Vec<String>> {
+    let mut paths = vec![path.to_vec()];
+    if is_pattern_list(path) {
+        paths.push(single_pattern(path));
+    }
+    paths
+}
+
+/// Returns what `undo::undo` needs to take the change back.
+fn recorded(
+    cfg_path: &Path,
+    paths: &[&[String]],
+    mutate: impl FnOnce(&mut DocumentMut) -> Result<(), String>,
+) -> Result<Option<String>, String> {
+    let (before, after) = edit_config_atomic(cfg_path, mutate)?;
+    let paths: Vec<Vec<String>> = paths.iter().flat_map(|path| touched(path)).collect();
+    Ok(undo::record(&before, &after, &paths))
+}
+
+pub fn set_setting(
+    cfg_path: &Path,
+    path: &[String],
+    value_json: &str,
+) -> Result<Option<String>, String> {
     let defaults = load_default_config().map_err(|e| e.to_string())?;
     let change = prepare_setting(path, value_json, &defaults)?;
-    edit_config_atomic(cfg_path, |doc| apply_prepared_change(doc, change))
+    recorded(cfg_path, &[path], |doc| apply_prepared_change(doc, change))
         .map_err(|e| friendly_config_error(path, e))
 }
 
-pub fn set_settings(cfg_path: &Path, changes: &[(Vec<String>, String)]) -> Result<(), String> {
+pub fn set_settings(
+    cfg_path: &Path,
+    changes: &[(Vec<String>, String)],
+) -> Result<Option<String>, String> {
     if changes.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let defaults = load_default_config().map_err(|e| e.to_string())?;
     let mut prepared = Vec::with_capacity(changes.len());
     for (path, value_json) in changes {
         prepared.push(prepare_setting(path, value_json, &defaults)?);
     }
-    edit_config_atomic(cfg_path, |doc| {
+    let paths: Vec<&[String]> = changes.iter().map(|(path, _)| path.as_slice()).collect();
+    recorded(cfg_path, &paths, |doc| {
         for change in prepared {
             apply_prepared_change(doc, change)?;
         }
@@ -756,10 +820,10 @@ pub fn set_settings(cfg_path: &Path, changes: &[(Vec<String>, String)]) -> Resul
     })
 }
 
-pub fn reset_setting(cfg_path: &Path, path: &[String]) -> Result<(), String> {
+pub fn reset_setting(cfg_path: &Path, path: &[String]) -> Result<Option<String>, String> {
     let defaults = load_default_config().map_err(|e| e.to_string())?;
     validate_path(path, &defaults)?;
-    edit_config_atomic(cfg_path, |doc| reset_path(doc, path))
+    recorded(cfg_path, &[path], |doc| reset_path(doc, path))
 }
 
 #[cfg(test)]

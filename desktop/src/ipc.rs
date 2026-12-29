@@ -409,7 +409,7 @@ pub enum BackendEvent {
     /// `ticket` is the one sent with the write.
     Written {
         ticket: u64,
-        result: Result<(), String>,
+        result: Result<Option<String>, String>,
     },
     Restored {
         result: Result<String, String>,
@@ -429,12 +429,23 @@ pub enum BackendEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackendCommand {
     Refresh,
-    SetPlayerShown { id: String, shown: bool },
+    SetPlayerShown {
+        id: String,
+        shown: bool,
+    },
     StartService,
     StopService,
     RestartService,
     OpenPath(String),
-    Write { ticket: u64, changes: Vec<Change> },
+    Write {
+        ticket: u64,
+        changes: Vec<Change>,
+    },
+    Undo {
+        ticket: u64,
+        token: String,
+        changes: Vec<Change>,
+    },
     RestoreDefaults,
     UndoRestore,
     ReadStartup,
@@ -570,6 +581,15 @@ impl Worker {
             }
             BackendCommand::Write { ticket, changes } => {
                 let result = store::write(self.conn.as_ref(), &self.config_path, &changes);
+                self.send(BackendEvent::Written { ticket, result });
+            }
+            BackendCommand::Undo {
+                ticket,
+                token,
+                changes,
+            } => {
+                let done = store::undo(self.conn.as_ref(), &self.config_path, &token, &changes);
+                let result = done.map(|()| None);
                 self.send(BackendEvent::Written { ticket, result });
             }
             BackendCommand::RestoreDefaults => {

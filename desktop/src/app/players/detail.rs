@@ -3,7 +3,7 @@
 use egui::{Ui, Vec2};
 
 use super::sources::{find, Block, Source};
-use super::{allow, before, fields, patterns, widgets, Action, PlayersPage, Sub};
+use super::{allow, fields, patterns, widgets, Action, PlayersPage, Sub};
 use crate::app::rows::Rows;
 use crate::catalog::{lookup, Setting};
 use crate::controls;
@@ -199,26 +199,12 @@ fn remove(ui: &mut Ui, page: &mut PlayersPage, rows: &mut Rows, source: &Source)
         let spoken = format!("Yes, remove {}", source.label);
         if controls::primary(ui, "Remove", &spoken, enabled, &p) {
             page.ask_remove = false;
-            let paths: Vec<Vec<String>> = rows
-                .snapshot
-                .settings
-                .iter()
-                .flat_map(|s| s.entries())
-                .filter(|e| e.modified && !e.secret)
-                .filter(|e| {
-                    e.path.len() == 3
-                        && e.path[0] == source.section()
-                        && Some(e.path[1].as_str()) == source.key()
-                })
-                .map(|e| e.path.clone())
-                .collect();
-            let undo = before(rows, &paths);
             PlayersPage::ask(
                 rows,
                 Action::Remove {
                     id: source.id.clone(),
                     label: source.label.clone(),
-                    undo,
+                    undoable: true,
                 },
             );
         }

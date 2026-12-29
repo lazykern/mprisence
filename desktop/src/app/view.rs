@@ -624,8 +624,11 @@ impl View {
                 actions.push(UiAction::Players(players::Action::Remove {
                     id,
                     label,
-                    undo: Vec::new(),
+                    undoable: false,
                 }))
+            }
+            Undo::Write { token, changes } => {
+                actions.push(self.forms.submit_undo(token, changes));
             }
             Undo::Changes(changes) => {
                 if let Some(settings) = self.snapshot.settings.as_ref() {

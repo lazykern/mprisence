@@ -18,6 +18,7 @@ pub mod edit;
 mod error;
 pub mod schema;
 pub mod settings;
+pub mod undo;
 
 pub use error::ConfigError;
 pub use schema::Config;

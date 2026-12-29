@@ -34,7 +34,8 @@ pub enum Action {
     Remove {
         id: String,
         label: String,
-        undo: Vec<Change>,
+        /// Whether to offer to put it back.
+        undoable: bool,
     },
     AllowAndShow {
         id: String,
@@ -91,13 +92,13 @@ pub enum Reply {
     Removed {
         id: String,
         label: String,
-        undo: Vec<Change>,
-        result: Result<(), String>,
+        undoable: bool,
+        result: Result<Option<String>, String>,
     },
     Allowed {
         label: String,
         undo: Vec<Change>,
-        result: Result<String, String>,
+        result: Result<store::Allowed, String>,
     },
 }
 
@@ -138,7 +139,11 @@ pub fn run(conn: Option<&Connection>, action: Action) -> Reply {
             website,
             target,
         } => Reply::Added(store::add_source(conn, &name, website, &target)),
-        Action::Remove { id, label, undo } => {
+        Action::Remove {
+            id,
+            label,
+            undoable,
+        } => {
             let result = match id.split_once(':') {
                 Some((kind, key)) => store::remove_source(conn, kind == "web", key),
                 None => Err(format!("Could not find {label}.")),
@@ -146,7 +151,7 @@ pub fn run(conn: Option<&Connection>, action: Action) -> Reply {
             Reply::Removed {
                 id,
                 label,
-                undo,
+                undoable,
                 result,
             }
         }
