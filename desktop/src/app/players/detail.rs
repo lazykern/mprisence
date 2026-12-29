@@ -79,6 +79,7 @@ fn every(
     let all = Source {
         id: format!("{}:default", if website { "web" } else { "player" }),
         label: format!("Every {word}"),
+        spoken: format!("Every {word}"),
         website,
         running: false,
         title: None,

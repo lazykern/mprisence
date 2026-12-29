@@ -413,7 +413,7 @@ pub fn row(ui: &mut Ui, page: &mut PlayersPage, rows: &mut Rows, source: &Source
                 } else {
                     "Add a name"
                 };
-                if controls::button(ui, add, add, can, &p) {
+                if controls::button(ui, &format!("+ {add}"), add, can, &p) {
                     open = Some((None, None));
                 }
                 if modified && !source.is_added() && can {

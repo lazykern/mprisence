@@ -149,44 +149,33 @@ pub fn page_head(ui: &mut Ui, title: &str, p: &Palette) -> bool {
     back
 }
 
-/// A name that opens something, over an optional dim line.
-pub fn name_button(
-    ui: &mut Ui,
-    label: &str,
-    name: &str,
-    under: Option<&str>,
-    dim: bool,
-    p: &Palette,
-) -> bool {
+/// A name that opens something.
+pub fn name_button(ui: &mut Ui, label: &str, name: &str, dim: bool, p: &Palette) -> bool {
     let width = ui.available_width();
-    let backdrop = ui.painter().add(egui::Shape::Noop);
-    let drawn = ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 0.0;
-        ui.set_width(width);
-        let line = |ui: &mut Ui, text: &str, size: f32, color: Color32| {
-            let shown = crate::bidi::reorder_for_display(text);
-            let text = RichText::new(shown.as_ref())
-                .font(theme::font_regular(size))
-                .color(color);
-            ui.add(egui::Label::new(text).truncate().selectable(false));
-        };
-        line(ui, label, 14.0, if dim { p.dim } else { p.ink });
-        if let Some(under) = under {
-            line(ui, under, 13.0, p.dim);
-        }
-    });
-    let rect = drawn.response.rect;
-    let id = ui.scope_id().with(("name", name));
-    let response = ui.interact(rect, id, Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click());
     response.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
     controls::named(ui, &response, name);
     if response.hovered() {
-        let shape = egui::Shape::rect_filled(rect.expand(3.0), 4, p.hov);
-        ui.painter().set(backdrop, shape);
+        let around = rect.expand2(Vec2::new(4.0, 0.0));
+        ui.painter()
+            .rect_filled(around, CornerRadius::same(4), p.hov);
     }
     if response.has_focus() {
         theme::draw_focus_ring(ui, rect, 4.0, p);
     }
+    let color = if dim { p.dim } else { p.ink };
+    let shown = crate::bidi::reorder_for_display(label).into_owned();
+    let mut job = egui::text::LayoutJob::simple_singleline(shown, theme::font_regular(14.0), color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+    let text = ui.painter().layout_job(job);
+    let at = rect.left_center() - Vec2::new(0.0, text.size().y / 2.0);
+    let elided = text.elided;
+    ui.painter().galley(at, text, color);
+    let response = if elided {
+        response.on_hover_text(label)
+    } else {
+        response
+    };
     response.clicked()
 }
 

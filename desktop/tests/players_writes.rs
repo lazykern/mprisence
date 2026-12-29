@@ -74,10 +74,7 @@ fn scenario(conn: &Connection, config: &Path, mode: &str) {
             id: "new-player:bus:quodlibet".into(),
         },
     );
-    let Reply::TurnedOn {
-        result: Ok(id), ..
-    } = turned
-    else {
+    let Reply::TurnedOn { result: Ok(id), .. } = turned else {
         panic!("{mode}: {turned:?}");
     };
     assert_eq!(id, "player:quodlibet", "{mode}");
@@ -140,7 +137,9 @@ fn scenario(conn: &Connection, config: &Path, mode: &str) {
     assert_eq!(rules, ["player:vlc", "player:cmus"], "{mode}");
     assert_eq!(file["player"]["cmus"]["ignore"].as_bool(), Some(false));
     kept(config, mode);
-    assert!(std::fs::read_to_string(config).unwrap().contains("# beside"));
+    assert!(std::fs::read_to_string(config)
+        .unwrap()
+        .contains("# beside"));
 }
 
 #[test]

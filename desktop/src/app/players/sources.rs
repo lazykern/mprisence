@@ -1,6 +1,6 @@
 //! The players and websites the page can name.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use crate::model::AppSnapshot;
@@ -17,6 +17,8 @@ pub struct Source {
     /// As the service names it: `player:`, `web:`, `new-player:` or `new-web:`.
     pub id: String,
     pub label: String,
+    /// The label, told apart from another with the same words.
+    pub spoken: String,
     pub website: bool,
     pub running: bool,
     pub title: Option<String>,
@@ -93,6 +95,7 @@ pub fn sources(snapshot: &AppSnapshot) -> Vec<Source> {
             .map(|row| Source {
                 id: row.id.clone(),
                 label: row.name.clone(),
+                spoken: String::new(),
                 website: row.kind == "website",
                 running: row.running,
                 title: row.title.clone().filter(|t| !t.trim().is_empty()),
@@ -108,6 +111,17 @@ pub fn sources(snapshot: &AppSnapshot) -> Vec<Source> {
             .collect()
     };
     out.sort_by_cached_key(|s| (s.label.to_lowercase(), s.id.clone()));
+    let mut seen = BTreeMap::<String, usize>::new();
+    for source in &out {
+        *seen.entry(source.label.clone()).or_default() += 1;
+    }
+    for source in &mut out {
+        source.spoken = if seen[&source.label] > 1 {
+            format!("{} ({})", source.label, source.word())
+        } else {
+            source.label.clone()
+        };
+    }
     out
 }
 
@@ -136,6 +150,7 @@ fn from_settings(settings: &Settings) -> Vec<Source> {
             Source {
                 id: format!("{}:{name}", if website { "web" } else { "player" }),
                 label: field("name").as_str().unwrap_or(&name).to_string(),
+                spoken: String::new(),
                 website,
                 running: false,
                 title: None,

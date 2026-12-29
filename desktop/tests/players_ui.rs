@@ -217,7 +217,8 @@ fn seeded(section: &str, name: &str) -> String {
         if name == "default" {
             text += "ignore_unmatched = true # beside the key\n";
         } else {
-            text += "match_patterns = [\"old\"] # beside the key\nignore = false # beside the key\n";
+            text +=
+                "match_patterns = [\"old\"] # beside the key\nignore = false # beside the key\n";
         }
     }
     text
@@ -271,7 +272,9 @@ fn change_every_option(section: &str, name: &str) {
     page.enter();
     assert!(page.apply().is_empty(), "written before the check");
     let url = "https://example.com/new.png".to_string();
-    assert!(page.asked().contains(&Action::CheckPicture { url: url.clone() }));
+    assert!(page
+        .asked()
+        .contains(&Action::CheckPicture { url: url.clone() }));
     page.answer(Reply::Picture {
         url: url.clone(),
         result: Ok(PictureCheck {
@@ -429,7 +432,8 @@ fn many() -> Vec<PlayerRow> {
     ]
 }
 
-const OWN: &str = "[web_player.nts]\nname = \"NTS Radio เพลง 🎧\"\nmatch_patterns = [\"nts.live\"]\n";
+const OWN: &str =
+    "[web_player.nts]\nname = \"NTS Radio เพลง 🎧\"\nmatch_patterns = [\"nts.live\"]\n";
 
 #[test]
 fn the_list_has_its_groups_and_filters() {
@@ -511,16 +515,19 @@ fn the_keyboard_opens_a_player_and_comes_back() {
     page.harness.run();
     page.harness.key_press(Key::Space);
     page.harness.run();
-    assert!(page.actions.borrow().iter().any(
-        |a| matches!(a, UiAction::TogglePlayer { id, shown: true } if id == "player:elisa")
-    ));
+    assert!(page
+        .actions
+        .borrow()
+        .iter()
+        .any(|a| matches!(a, UiAction::TogglePlayer { id, shown: true } if id == "player:elisa")));
 }
 
 #[test]
 fn a_new_player_is_turned_on_and_an_unseen_website_says_so() {
     let mut page = page_sized(OWN, many(), 700.0);
     page.button("Tauon settings");
-    page.harness.get_by_label("Turn on Tauon to change its settings.");
+    page.harness
+        .get_by_label("Turn on Tauon to change its settings.");
     page.button("Turn on Tauon");
     let id = "new-player:bus:tauon".to_string();
     assert_eq!(page.asked(), vec![Action::TurnOn { id }]);
@@ -552,7 +559,8 @@ fn a_blocked_player_is_allowed_and_shown() {
 fn adding_says_what_is_missing_and_finds_what_is_there() {
     let mut page = page_sized(OWN, many(), 700.0);
     page.button("Add a player or website");
-    page.harness.get_by_role_and_label(Role::Button, "Add Tauon");
+    page.harness
+        .get_by_role_and_label(Role::Button, "Add Tauon");
     page.button("Add");
     page.harness.get_by_label("Type the name of the player.");
     page.button("Add a website");
@@ -606,7 +614,10 @@ fn a_typed_pattern_is_tried_on_what_is_open() {
     page.harness
         .get_by_label("The ( at character 1 is never closed.");
     page.button("Add )");
-    assert!(page.harness.query_by_label_contains("never closed").is_none());
+    assert!(page
+        .harness
+        .query_by_label_contains("never closed")
+        .is_none());
 }
 
 #[test]
@@ -615,12 +626,18 @@ fn a_bad_picture_link_is_never_saved() {
     page.button("Old name settings");
     page.button("Change the player icon");
     for (link, said) in [
-        ("/home/me/a.png", "This is a file on this computer, and Discord cannot use it."),
+        (
+            "/home/me/a.png",
+            "This is a file on this computer, and Discord cannot use it.",
+        ),
         (
             "https://example.com/a.svg",
             "This is an SVG picture. Discord takes PNG, JPEG, WebP, GIF and AVIF.",
         ),
-        ("not a link", "This is not a web address. It starts with https://."),
+        (
+            "not a link",
+            "This is not a web address. It starts with https://.",
+        ),
     ] {
         page.type_into("Picture link", link);
         page.enter();
@@ -681,10 +698,15 @@ fn nothing_leaves_a_narrow_or_wide_window() {
         let mut page = page_sized(&text, many(), width);
         let inside = |page: &Page, what: &str| {
             let mut seen = 0;
-            for node in page.harness.query_all(egui_kittest::kittest::by().predicate(|_| true)) {
+            for node in page
+                .harness
+                .query_all(egui_kittest::kittest::by().predicate(|_| true))
+            {
                 let role = node.accesskit_node().role();
-                if !matches!(role, Role::Button | Role::CheckBox | Role::TextInput | Role::ComboBox)
-                {
+                if !matches!(
+                    role,
+                    Role::Button | Role::CheckBox | Role::TextInput | Role::ComboBox
+                ) {
                     continue;
                 }
                 let rect = node.rect();
@@ -706,4 +728,17 @@ fn nothing_leaves_a_narrow_or_wide_window() {
         page.button("Add a website");
         inside(&page, "add website");
     }
+}
+
+#[test]
+fn a_player_and_a_website_of_one_name_are_told_apart() {
+    let players = vec![
+        row("player:youtube_music", "YouTube Music"),
+        row("web:youtube_music", "YouTube Music"),
+    ];
+    let mut page = page_sized("", players, 700.0);
+    page.harness
+        .get_by_role_and_label(Role::CheckBox, "Show YouTube Music (player) on Discord");
+    page.button("YouTube Music (website) settings");
+    page.harness.get_by_label("Website settings");
 }

@@ -10,7 +10,7 @@ use crate::controls;
 use crate::cover::CoverCache;
 use crate::model::UiAction;
 use crate::store::{key, Change};
-use crate::theme::{self, SPACE_12, SPACE_4, SPACE_8};
+use crate::theme::{self, SPACE_12, SPACE_4};
 
 const CELL: f32 = 190.0;
 const GAP: f32 = 18.0;
@@ -18,7 +18,7 @@ const GAP: f32 = 18.0;
 /// The box that shows or hides one player, by whatever way its state is written.
 pub fn source_check(ui: &mut Ui, rows: &mut Rows, source: &Source) {
     let p = rows.p;
-    let name = format!("Show {} on Discord", source.label);
+    let name = format!("Show {} on Discord", source.spoken);
     let ignore = source
         .key()
         .map(|k| vec![source.section().to_string(), k.to_string(), "ignore".into()]);
@@ -61,8 +61,8 @@ fn bar(ui: &mut Ui, page: &mut PlayersPage, rows: &mut Rows) {
         (Filter::Shown, ("Shown", "Only shown players")),
         (Filter::Hidden, ("Hidden", "Only hidden players")),
     ];
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(10.0, SPACE_8);
+    ui.horizontal(|ui| {
+        ui.set_min_height(28.0);
         let options = filters.map(|(_, words)| words);
         let on = filters.iter().position(|(f, _)| *f == page.filter);
         ui.allocate_ui(Vec2::new(200.0, 28.0), |ui| {
@@ -70,15 +70,13 @@ fn bar(ui: &mut Ui, page: &mut PlayersPage, rows: &mut Rows) {
                 page.filter = filters[i].0;
             }
         });
-        let label = "Add a player or website";
-        let room = ui.available_width();
-        if room > 190.0 {
-            ui.add_space(room - 190.0);
-        }
-        if controls::button(ui, label, label, !rows.readonly(), &p) {
-            page.leave();
-            page.sub = Sub::Add(Default::default());
-        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let label = "Add a player or website";
+            if controls::button(ui, label, label, !rows.readonly(), &p) {
+                page.leave();
+                page.sub = Sub::Add(Default::default());
+            }
+        });
     });
     ui.add_space(SPACE_4);
 }
@@ -121,9 +119,9 @@ fn cell(ui: &mut Ui, page: &mut PlayersPage, rows: &mut Rows, source: &Source) {
         source_check(ui, rows, source);
         let (icon, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
         theme::draw_player_icon(ui, icon, &source.id, &source.label);
-        let name = format!("{} settings", source.label);
+        let name = format!("{} settings", source.spoken);
         let dim = source.blocked.is_some();
-        if widgets::name_button(ui, &source.label, &name, None, dim, &p) {
+        if widgets::name_button(ui, &source.label, &name, dim, &p) {
             page.open_source(&source.id);
         }
     });
@@ -157,8 +155,6 @@ fn setup(
                 field.to_string(),
             ]
         };
-        let label = format!("Settings for {}", s.label);
-        widgets::words(ui, &label, 13.0, p.dim);
         fields::name(ui, rows, s, &path("name"), "Name on Discord");
         fields::picture(ui, page, rows, covers, s, &path("icon"), "Icon");
 
@@ -256,6 +252,7 @@ pub fn show(ui: &mut Ui, page: &mut PlayersPage, rows: &mut Rows, covers: &mut C
         ui.add_space(SPACE_12);
         theme::heading(ui, title, &p);
         ui.add_space(SPACE_4);
+        ui.spacing_mut().item_spacing.y = 0.0;
         for line in found.chunks(columns) {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = GAP;
@@ -265,7 +262,7 @@ pub fn show(ui: &mut Ui, page: &mut PlayersPage, rows: &mut Rows, covers: &mut C
                         Layout::top_down(Align::Min),
                         |ui| {
                             ui.set_width(width);
-                            cell(ui, page, rows, source);
+                            ui.push_id(&source.id, |ui| cell(ui, page, rows, source));
                         },
                     );
                     if !matches!(page.sub, Sub::List) {

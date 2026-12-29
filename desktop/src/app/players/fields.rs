@@ -99,17 +99,19 @@ pub fn name(ui: &mut Ui, rows: &mut Rows, source: &Source, path: &[String], labe
         let unsaved = rows.forms.drafts.get(path).is_some_and(|d| *d != stored);
         let mut save = edited.entered;
         let mut cancel = edited.escaped;
-        ui.horizontal_wrapped(|ui| {
-            if unsaved {
-                save |= controls::primary(ui, "Save", "Save Name", can, &p);
-                cancel |= controls::button(ui, "Cancel", "Cancel Name", true, &p);
-            }
-            let resettable = modified && !added && !rows.readonly();
-            if resettable && controls::button(ui, "Reset", "Reset Name", true, &p) {
-                rows.forms.drafts.remove(path);
-                submit(rows, vec![Change::reset(path)], "Reset");
-            }
-        });
+        let resettable = modified && !added && !rows.readonly();
+        if unsaved || resettable {
+            ui.horizontal_wrapped(|ui| {
+                if unsaved {
+                    save |= controls::primary(ui, "Save", "Save Name", can, &p);
+                    cancel |= controls::button(ui, "Cancel", "Cancel Name", true, &p);
+                }
+                if resettable && controls::button(ui, "Reset", "Reset Name", true, &p) {
+                    rows.forms.drafts.remove(path);
+                    submit(rows, vec![Change::reset(path)], "Reset");
+                }
+            });
+        }
         let typed = text.trim();
         if cancel {
             rows.forms.drafts.remove(path);
@@ -414,7 +416,7 @@ pub fn picture(
                 preview(ui, covers, source, &current);
                 let can = enabled(rows, path);
                 let label = "Add a picture link";
-                edit |= controls::button(ui, label, label, can, &p);
+                edit |= controls::button(ui, "+ Add a picture link", label, can, &p);
             });
         }
         if let Some(error) = rows.forms.errors.get(path) {
@@ -478,7 +480,7 @@ pub fn title(
         } else {
             let can = enabled(rows, path);
             let label = "Add a page title";
-            edit |= controls::button(ui, label, label, can, &p);
+            edit |= controls::button(ui, "+ Add a page title", label, can, &p);
         }
         let resettable = set && !editing && !rows.readonly();
         if resettable && controls::button(ui, "Reset", "Reset Page title", true, &p) {

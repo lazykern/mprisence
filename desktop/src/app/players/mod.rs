@@ -58,6 +58,8 @@ pub struct PlayersPage {
     show_all: Option<Vec<String>>,
     /// Bring the setup form into view once.
     scroll: bool,
+    /// The player just opened here, for the preview to turn to once.
+    preview: Option<String>,
     to_allowed: bool,
 }
 
@@ -82,6 +84,7 @@ impl PlayersPage {
 
     fn open_source(&mut self, id: &str) {
         self.leave();
+        self.preview = Some(id.to_string());
         self.sub = Sub::Source {
             id: Some(id.to_string()),
             website: id.starts_with("web:") || id.starts_with("new-web:"),
@@ -95,6 +98,10 @@ impl PlayersPage {
             Sub::Source { id, .. } => id.as_deref(),
             _ => self.setup.as_deref(),
         }
+    }
+
+    pub fn take_preview(&mut self) -> Option<String> {
+        self.preview.take()
     }
 
     /// Returns true when the person asked for the allowed players.
@@ -185,6 +192,7 @@ impl PlayersPage {
             _ => {
                 self.leave();
                 self.filter = Filter::All;
+                self.preview = Some(id.clone());
                 self.setup = Some(id);
                 self.scroll = true;
             }

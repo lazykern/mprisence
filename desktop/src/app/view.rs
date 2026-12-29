@@ -384,6 +384,18 @@ impl View {
         }
     }
 
+    /// A narrow window has the preview above the settings of a player that is showing.
+    fn draw_player_preview(&mut self, ui: &mut Ui, p: &Palette) {
+        let Some(id) = self.players.previewed() else {
+            return;
+        };
+        let state = self.snapshot.state.as_ref();
+        if state.is_some_and(|s| s.activities.iter().any(|a| a.player_id == id)) {
+            self.draw_stage(ui, false, Instant::now(), p);
+            ui.add_space(SPACE_12);
+        }
+    }
+
     /// The Allowed players row of the Settings page.
     fn show_allowed(&mut self, actions: &mut Vec<UiAction>) {
         self.open_tab(Tab::Settings, actions);
@@ -407,6 +419,10 @@ impl View {
             .show(ui, |ui| {
                 let margin = Margin::symmetric(edge as i8, SPACE_12 as i8);
                 Frame::new().inner_margin(margin).show(ui, |ui| {
+                    let players = !self.search.open && self.tab == Tab::Players;
+                    if players && ui.ctx().content_rect().width() < WIDE_FROM {
+                        self.draw_player_preview(ui, p);
+                    }
                     let mut rows = Rows {
                         forms: &mut self.forms,
                         snapshot: &self.snapshot,
@@ -415,8 +431,8 @@ impl View {
                     };
                     if !self.search.open && self.tab == Tab::Players {
                         let asked = self.players.show(ui, &mut rows, &mut self.cover_cache);
-                        if let Some(id) = self.players.previewed() {
-                            self.selected_player = Some(id.to_string());
+                        if let Some(id) = self.players.take_preview() {
+                            self.selected_player = Some(id);
                         }
                         if asked {
                             self.show_allowed(actions);
