@@ -47,7 +47,7 @@ fn group_key(bus_name: &str, identity: &str) -> SmolStr {
     }
 }
 
-fn resolve_player(
+pub(crate) fn resolve_player(
     config: &Config,
     identity: &str,
     bus_name: &str,
@@ -196,10 +196,13 @@ fn to_listed(
         url.as_deref(),
         title.as_deref(),
     );
-    let web_player_match = resolution
-        .web_player_key
-        .as_ref()
-        .and_then(|_| config.matched_web_player_for_url(url.as_deref()));
+    let web_player_match = resolution.web_player_key.as_ref().map(|key| {
+        let wp = config
+            .effective_web_player_configs()
+            .remove(key)
+            .unwrap_or_default();
+        (key.clone(), wp)
+    });
 
     ListedPlayer {
         id,

@@ -576,6 +576,7 @@ fn decide_no_cover_push(
 
 #[derive(Debug, Clone)]
 pub struct PublishedActivity {
+    pub player_id: String,
     pub player_name: String,
     pub activity_type: String,
     pub details: String,
@@ -587,6 +588,7 @@ pub struct PublishedActivity {
     pub position_at: Option<Instant>,
     pub duration_ms: Option<u64>,
     pub playback_state: String,
+    pub discord_status: Option<DiscordActivityStatus>,
 }
 
 pub struct Presence {
@@ -610,6 +612,7 @@ pub struct Presence {
     last_reconnect_attempt: Mutex<Instant>,
     update_generation: u64,
     artwork_ready: Arc<Notify>,
+    discord_status_changed: Arc<Notify>,
     /// In-flight artwork lookup state for this player.
     artwork: ArtworkTracker,
     /// Art source the current lookup used. `None` until a lookup starts for
@@ -669,6 +672,7 @@ impl Presence {
         cover_manager: Arc<CoverManager>,
         config: Arc<ConfigManager>,
         artwork_ready: Arc<Notify>,
+        discord_status_changed: Arc<Notify>,
     ) -> Self {
         let player_bus_name = canonical_player_bus_name(player.bus_name());
         let player_config = config.get_player_config(player.identity(), &player_bus_name);
@@ -697,6 +701,7 @@ impl Presence {
             last_reconnect_attempt: Mutex::new(Instant::now()),
             update_generation: 0,
             artwork_ready,
+            discord_status_changed,
             artwork: ArtworkTracker::new(),
             artwork_art_source: None,
             health,
@@ -733,7 +738,9 @@ impl Presence {
     }
 
     pub fn published_activity(&self) -> Option<PublishedActivity> {
-        self.last_published.clone()
+        let mut activity = self.last_published.clone()?;
+        activity.discord_status = self.discord_activity_status();
+        Some(activity)
     }
 
     pub fn current_render_context(&self) -> Option<crate::template::RenderContext> {
@@ -776,7 +783,8 @@ impl Presence {
     }
 
     fn initialize_discord_client_with_app_id(&mut self, app_id: &str) -> Result<(), DiscordError> {
-        let client = DiscordClient::new(app_id);
+        let mut client = DiscordClient::new(app_id);
+        client.set_status_notify(self.discord_status_changed.clone());
         self.discord_client = Some(Arc::new(Mutex::new(client)));
         self.needs_initial_connection.store(true, Ordering::Relaxed);
         *self.last_effective_app_id.lock() = Some(app_id.to_string());
@@ -797,7 +805,6 @@ impl Presence {
 
     /// Returns Discord's latest response to `SET_ACTIVITY` for this player's
     /// active IPC connection, if connected.
-    #[allow(dead_code)]
     pub fn discord_activity_status(&self) -> Option<DiscordActivityStatus> {
         self.discord_client
             .as_ref()
@@ -1411,10 +1418,22 @@ impl Presence {
             }
         }
 
+        let player_id = crate::players::source_id_for_live(
+            &self.config.snapshot(),
+            self.player.identity(),
+            &player_bus_name,
+            track_url_ref,
+            media_metadata.title.as_deref(),
+        );
+
         let snapshot_matches = self
             .last_rendered_snapshot
             .as_ref()
-            .is_some_and(|cached| *cached == update_snapshot);
+            .is_some_and(|cached| *cached == update_snapshot)
+            && self
+                .last_render_context
+                .as_ref()
+                .is_some_and(|ctx| ctx.player_id == player_id);
 
         debug!("Resolved MediaMetadata: {:?}", media_metadata);
 
@@ -1431,6 +1450,7 @@ impl Presence {
                 // Cache was populated by a previous push for this snapshot/volume
                 // (first tick on this track). Fall through to render below.
                 self.render_and_cache_texts(
+                    &player_id,
                     playback_status,
                     &media_metadata,
                     &player_config,
@@ -1440,6 +1460,7 @@ impl Presence {
             }
         } else {
             self.render_and_cache_texts(
+                &player_id,
                 playback_status,
                 &media_metadata,
                 &player_config,
@@ -1648,6 +1669,7 @@ impl Presence {
         }
         let details = activity_texts.details.clone();
         let published = PublishedActivity {
+            player_id,
             player_name: configured_activity_name(&player_config)
                 .unwrap_or(self.player.identity())
                 .to_string(),
@@ -1661,6 +1683,7 @@ impl Presence {
             position_at: published_pos_ms.map(|_| Instant::now()),
             duration_ms: published_dur_ms,
             playback_state: format!("{playback_status:?}").to_lowercase(),
+            discord_status: None,
         };
         tokio::task::spawn_blocking(move || {
             if cover_for_push.is_none() || player_config.show_icon {
@@ -1762,6 +1785,7 @@ impl Presence {
     /// Centralised so the fast-path fallthrough and full-path don't diverge.
     fn render_and_cache_texts(
         &mut self,
+        player_id: &str,
         playback_status: PlaybackStatus,
         metadata: &MediaMetadata,
         player_config: &PlayerConfig,
@@ -1773,12 +1797,14 @@ impl Presence {
             self.player.identity()
         );
         let texts = self.template_manager.render_activity_texts(
+            player_id,
             &self.player,
             playback_status,
             metadata.clone(),
             player_config.name.as_deref(),
         )?;
         self.last_render_context = Some(crate::template::RenderContext::new(
+            player_id.to_string(),
             &self.player,
             playback_status,
             metadata.clone(),
