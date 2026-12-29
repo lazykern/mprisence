@@ -128,6 +128,9 @@ impl View {
         };
         let forms = &self.forms;
         self.card.settle_drafts(forms);
+        if self.snapshot.config.unreadable() {
+            return;
+        }
         self.card.drafts.retain(|target, draft| {
             let path = target.0.path();
             let held = settings.current(&path);

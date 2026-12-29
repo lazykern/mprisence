@@ -53,6 +53,14 @@ impl CardEditor {
             });
     }
 
+    /// The file can be written again. Drafts stay, but leaving a field no
+    /// longer saves them.
+    pub(in crate::app) fn mended(&mut self) {
+        for draft in self.drafts.values_mut() {
+            draft.typed = false;
+        }
+    }
+
     /// Whether the file changed this text since the draft began.
     pub(super) fn conflicted(&self, whole: &str, target: &Target) -> bool {
         // Until the write answers, what the file holds is this page's own doing.
@@ -66,7 +74,7 @@ impl CardEditor {
     }
 
     /// Drops the drafts whose write reached the file.
-    pub(super) fn settle_drafts(&mut self, forms: &Forms) {
+    pub(in crate::app) fn settle_drafts(&mut self, forms: &Forms) {
         let drafts = &mut self.drafts;
         self.sent.retain(|(ticket, target, text)| {
             if forms.waiting(*ticket) {
@@ -137,6 +145,10 @@ fn name_of(snap: &AppSnapshot, (line, player): &Target) -> String {
 impl Editor<'_> {
     /// Says which drafts of this line the file has moved under.
     pub(super) fn conflicts(&mut self, ui: &mut Ui, line: Line) {
+        // An unreadable file shows the defaults, which are no one's change.
+        if self.rows.snapshot.config.unreadable() {
+            return;
+        }
         let p = self.rows.p;
         let whole = self.whole(line);
         let moved: Vec<Target> = self
@@ -184,7 +196,10 @@ impl View {
         self.card
             .drafts
             .iter()
-            .filter(|(target, _)| {
+            .filter(|(target, draft)| {
+                if self.snapshot.config.unreadable() {
+                    return draft.text != draft.base;
+                }
                 self.configured(target.0)
                     .is_some_and(|whole| self.card.dirty(&whole, target))
             })

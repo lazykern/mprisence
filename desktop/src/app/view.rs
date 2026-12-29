@@ -169,8 +169,10 @@ impl View {
 
         crate::icons::set_players(ui.ctx(), &self.snapshot.icons);
         self.forms.observe_mode(&self.snapshot);
+        // Answered writes settle before a mended file clears their errors.
+        self.card.settle_drafts(&self.forms);
         if self.forms.observe_file(&self.snapshot) {
-            self.card.restored();
+            self.card.mended();
             self.card.picture = None;
             self.players.close_editors();
         }

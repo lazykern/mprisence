@@ -1228,6 +1228,27 @@ impl Page {
         self.settle();
     }
 
+    /// The file is unreadable for a while, then `from` comes back as `to`.
+    fn break_and_mend(&mut self, from: &str, to: &str) {
+        let good = self.file();
+        std::fs::write(&*self.config, "[template").unwrap();
+        let view = self.harness.state_mut();
+        view.snapshot.settings = Some(read_file(&self.config).unwrap());
+        view.snapshot.config.broken = Some(BrokenConfig {
+            message: "config.toml has a mistake".into(),
+            line: Some(1),
+            editable: false,
+        });
+        self.settle();
+        assert!(self
+            .harness
+            .query_by_label_contains("changed in config.toml")
+            .is_none());
+        std::fs::write(&*self.config, good).unwrap();
+        self.harness.state_mut().snapshot.config.broken = None;
+        self.edit_by_hand(from, to);
+    }
+
     fn code_shows(&mut self) -> String {
         let label = "First line code";
         self.field(label)
@@ -1550,6 +1571,55 @@ fn undo_keeps_what_was_typed_after_the_choice() {
         .harness
         .query_by_label_contains("changed in config.toml")
         .is_none());
+}
+
+#[test]
+fn a_draft_outlives_a_broken_file_whose_line_did_not_change() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Code");
+    page.type_into("First line code", "mine");
+    page.break_and_mend("artist_display", "album");
+    assert_eq!(page.code_shows(), "mine");
+    assert!(page
+        .harness
+        .query_by_label_contains("changed in config.toml")
+        .is_none());
+    assert_eq!(page.template("details"), "{{{title}}}");
+    page.button("Save");
+    assert_eq!(page.template("details"), "mine");
+}
+
+#[test]
+fn a_draft_outlives_a_broken_file_whose_line_changed() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Code");
+    page.type_into("First line code", "mine");
+    page.break_and_mend("{{{title}}}", "theirs");
+    assert_eq!(page.code_shows(), "mine");
+    page.harness
+        .get_by_label("The first line changed in config.toml.");
+    assert_eq!(page.template("details"), "theirs");
+    page.button("Keep mine");
+    assert_eq!(page.template("details"), "mine");
+}
+
+#[test]
+fn leaving_a_piece_after_a_broken_file_writes_nothing() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Pieces");
+    page.button("Add text");
+    let before = page.file();
+    page.field("Text").focus();
+    page.settle();
+    page.field("Text").type_text(" mine");
+    page.settle();
+    page.break_and_mend("artist_display", "album");
+    let mended = before.replace("artist_display", "album");
+    page.field("Text").focus();
+    page.settle();
+    page.harness.key_press(Key::Tab);
+    page.settle();
+    assert_eq!(page.file(), mended);
 }
 
 #[test]
