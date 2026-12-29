@@ -1,10 +1,12 @@
 //! Text typed and not saved: what it was typed over, and what happens to it.
 
+use serde_json::Value;
+
 use egui::{Context, Id, RichText, Ui, ViewportCommand};
 
 use super::lines::{self, Line};
 use super::text::{compose, cut_off, stored};
-use super::{CardEditor, Editor, Target};
+use super::{CardEditor, Editor, Part, Target};
 use crate::app::forms::Forms;
 use crate::app::view::View;
 use crate::controls;
@@ -17,6 +19,16 @@ pub(in crate::app) struct Draft {
     pub text: String,
     /// What the file held for this target when the typing began.
     pub base: String,
+    /// Typed into a piece, so leaving its field may save it.
+    pub typed: bool,
+}
+
+/// A draft a write replaced, and what the write left in its place.
+#[derive(Debug, Clone)]
+pub(super) struct GivenUp {
+    pub target: Target,
+    pub draft: Draft,
+    pub left: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -34,11 +46,19 @@ impl CardEditor {
         self.drafts
             .entry(target.clone())
             .and_modify(|d| d.text.clone_from(&text))
-            .or_insert(Draft { text, base: held });
+            .or_insert(Draft {
+                text,
+                base: held,
+                typed: false,
+            });
     }
 
     /// Whether the file changed this text since the draft began.
     pub(super) fn conflicted(&self, whole: &str, target: &Target) -> bool {
+        // Until the write answers, what the file holds is this page's own doing.
+        if self.sent.iter().any(|(_, t, _)| t == target) {
+            return false;
+        }
         let held = stored(whole, target);
         self.drafts
             .get(target)
@@ -52,9 +72,15 @@ impl CardEditor {
             if forms.waiting(*ticket) {
                 return true;
             }
-            let failed = forms.errors.contains_key(&target.0.path());
-            if !failed && drafts.get(target).is_some_and(|d| d.text == *text) {
-                drafts.remove(target);
+            if !forms.errors.contains_key(&target.0.path()) {
+                match drafts.get_mut(target) {
+                    Some(d) if d.text == *text => {
+                        drafts.remove(target);
+                    }
+                    // Typed since the write, so it now stands over what was sent.
+                    Some(d) => d.base.clone_from(text),
+                    None => {}
+                }
             }
             false
         });
@@ -62,8 +88,22 @@ impl CardEditor {
 
     /// The write `ticket` was undone, so what it replaced comes back.
     pub(in crate::app) fn undone(&mut self, ticket: u64) {
-        if let Some((_, drafts)) = self.given_up.take_if(|(t, _)| *t == ticket) {
-            self.drafts.extend(drafts);
+        let Some((_, given_up)) = self.given_up.take_if(|(t, _)| *t == ticket) else {
+            return;
+        };
+        for GivenUp {
+            target,
+            draft,
+            left,
+        } in given_up
+        {
+            match self.drafts.get_mut(&target) {
+                // Newer typing stays, over what the Undo puts back.
+                Some(now) if left.as_ref() != Some(&now.text) => now.base = draft.base,
+                _ => {
+                    self.drafts.insert(target, draft);
+                }
+            }
         }
     }
 }
@@ -156,6 +196,33 @@ impl View {
             .collect()
     }
 
+    /// The names of the other fields that hold typed text. Never their text,
+    /// which may be a key.
+    fn unsaved_fields(&self) -> Vec<&'static str> {
+        let Some(settings) = self.snapshot.settings.as_ref() else {
+            return Vec::new();
+        };
+        let mut names: Vec<_> = self
+            .forms
+            .drafts
+            .iter()
+            .filter(|(path, text)| match self.forms.value(settings, path) {
+                Value::String(held) => held != **text,
+                Value::Number(held) => held.to_string() != **text,
+                _ => !text.is_empty(),
+            })
+            .filter_map(|(path, _)| crate::catalog::lookup(path).map(|s| s.label))
+            .collect();
+        let link = self.card.picture.as_ref().is_some_and(|picture| {
+            let typed = picture.text.trim();
+            !typed.is_empty() && self.forms.value(settings, &picture.path) != typed
+        });
+        if link {
+            names.push(Part::Icon.title());
+        }
+        names
+    }
+
     /// Every line as it would be written, unless one of the drafts cannot be.
     fn all_drafts(&self, unsaved: &[Unsaved]) -> Option<Vec<(Line, String)>> {
         if !self.snapshot.config.writable || self.snapshot.config.unreadable() {
@@ -193,10 +260,9 @@ impl View {
         let asked = ctx.input(|i| i.viewport().close_requested());
         match self.card.closing {
             Closing::Leaving => {}
+            // A second close goes through, so a write that hangs cannot hold the window.
+            Closing::Saving(_) if asked => self.card.closing = Closing::Leaving,
             Closing::Saving(ticket) => {
-                if asked {
-                    ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                }
                 if !self.forms.waiting(ticket) {
                     let failed = Line::ALL
                         .iter()
@@ -211,7 +277,8 @@ impl View {
             }
             Closing::No | Closing::Asking => {
                 let unsaved = self.unsaved();
-                if unsaved.is_empty() {
+                let fields = self.unsaved_fields();
+                if unsaved.is_empty() && fields.is_empty() {
                     self.card.closing = Closing::No;
                     return;
                 }
@@ -222,7 +289,7 @@ impl View {
                     self.card.closing = Closing::Asking;
                 }
                 if matches!(self.card.closing, Closing::Asking) {
-                    self.ask_to_close(ctx, p, &unsaved, actions);
+                    self.ask_to_close(ctx, p, &unsaved, &fields, actions);
                 }
             }
         }
@@ -233,16 +300,19 @@ impl View {
         ctx: &Context,
         p: &Palette,
         unsaved: &[Unsaved],
+        fields: &[&str],
         actions: &mut Vec<UiAction>,
     ) {
-        let changes = self.all_drafts(unsaved);
+        // Each field checks what it takes with its own Save button.
+        let changes = self.all_drafts(unsaved).filter(|_| fields.is_empty());
         let (mut save, mut discard, mut cancel) = (false, false, false);
         let modal = egui::Modal::new(Id::unique("unsaved_text")).show(ctx, |ui| {
             ui.set_max_width(320.0);
             ui.spacing_mut().item_spacing = egui::Vec2::new(SPACE_8, SPACE_4);
             theme::heading(ui, "Not saved", p);
-            for item in unsaved {
-                ui.add(egui::Label::new(&item.name).wrap());
+            let lines = unsaved.iter().map(|item| item.name.as_str());
+            for name in lines.chain(fields.iter().copied()) {
+                ui.add(egui::Label::new(name).wrap());
             }
             ui.add_space(SPACE_8);
             ui.horizontal_wrapped(|ui| {

@@ -4,8 +4,7 @@ use egui::{Id, Key, Modifiers, RichText, Role, Ui, Vec2, WidgetInfo};
 
 use super::lines;
 use super::pieces::{self, At, Op, Piece, When};
-use super::text::probe;
-use super::text::stored;
+use super::text::{probe, stored};
 use super::{Editor, Picker, Step, Target};
 use crate::bidi::reorder_for_display;
 use crate::controls::{self, Field};
@@ -168,6 +167,9 @@ impl Editor<'_> {
         if typed || self.card.problem(&text).is_some() || self.card.conflicted(&whole, target) {
             let held = stored(&whole, target);
             self.card.set_draft(target, text, held);
+            if let Some(draft) = self.card.drafts.get_mut(target).filter(|_| typed) {
+                draft.typed = true;
+            }
         } else {
             self.save(target, &text);
         }
@@ -317,7 +319,9 @@ impl Editor<'_> {
     fn leave_typing(&mut self, ui: &Ui, target: &Target) {
         let left = std::mem::take(&mut self.card.left_field);
         ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
-        if !left || self.rows.readonly() {
+        // Only text typed into a piece is saved by leaving its field.
+        let typed = self.card.drafts.get(target).is_some_and(|d| d.typed);
+        if !left || !typed || self.rows.readonly() {
             return;
         }
         let whole = self.whole(target.0);

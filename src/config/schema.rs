@@ -563,6 +563,11 @@ impl Config {
         if !self.web_player_enabled {
             return None;
         }
+        self.web_player_entry_for_url(url)
+    }
+
+    /// The `[web_player.*]` entry for a URL, whether or not websites are detected.
+    pub fn web_player_entry_for_url(&self, url: Option<&str>) -> Option<(String, WebPlayerConfig)> {
         let raw_url = url?;
         if raw_url.is_empty() {
             return None;

@@ -13,7 +13,7 @@ use crate::cover::is_web_url;
 use crate::model::{
     activity_verb, format_duration, ActivityInfo, DiscordAnswer, PlayerRow, RowStatus, UiAction,
 };
-use crate::store::Change;
+use crate::store::{key, Change};
 use crate::theme::{self, Palette, SPACE_12, SPACE_4, SPACE_8};
 
 const CARD_MAX: f32 = 440.0;
@@ -27,6 +27,14 @@ pub(super) const PART_PAD: f32 = 7.0;
 const PART_GAP: f32 = 3.0;
 const HEADER_GAP: f32 = 9.0;
 pub(super) const CARD_GAP: f32 = 10.0;
+
+fn settings_label(id: &str) -> &'static str {
+    if id.starts_with("web:") {
+        "Website settings"
+    } else {
+        "Player settings"
+    }
+}
 
 impl View {
     pub(super) fn draw_stage(&mut self, ui: &mut Ui, wide: bool, now: Instant, p: &Palette) {
@@ -92,11 +100,19 @@ impl View {
                 .allocate_exact_size(Vec2::new(card_width, HEADING_ROW), Sense::hover())
                 .0;
         }
-        if let Some(id) = shown {
-            slot.max.x = self.draw_settings_button(ui, slot, id, p) - SPACE_8;
-        }
+        // The picker is drawn first so the keyboard reaches it first, as it reads.
+        let button = shown.map(|id| (settings_label(&id), id));
         if picker {
-            self.draw_preview_picker(ui, slot, &activities, selected, p);
+            let mut room = slot;
+            if let Some((label, _)) = &button {
+                let font = theme::font_regular(14.0);
+                let text = ui.painter().layout_no_wrap(label.to_string(), font, p.ink);
+                room.max.x -= text.size().x + 22.0 + SPACE_8;
+            }
+            self.draw_preview_picker(ui, room, &activities, selected, p);
+        }
+        if let Some((_, id)) = button {
+            self.draw_settings_button(ui, slot, id, p);
         }
         ui.add_space(SPACE_8);
 
@@ -139,13 +155,9 @@ impl View {
         }
     }
 
-    /// The way to the shown player's own page. Returns where the button starts.
-    fn draw_settings_button(&mut self, ui: &mut Ui, slot: Rect, id: String, p: &Palette) -> f32 {
-        let label = if id.starts_with("web:") {
-            "Website settings"
-        } else {
-            "Player settings"
-        };
+    /// The way to the shown player's own page.
+    fn draw_settings_button(&mut self, ui: &mut Ui, slot: Rect, id: String, p: &Palette) {
+        let label = settings_label(&id);
         let mut side = ui.new_child(
             UiBuilder::new()
                 .max_rect(slot)
@@ -156,7 +168,6 @@ impl View {
         if response.clicked() {
             self.asked = Some(Asked::Settings(id));
         }
-        response.rect.left()
     }
 
     fn draw_preview_picker(
@@ -443,7 +454,7 @@ impl View {
         }
     }
 
-    /// The button at the end of a row with online music off. Returns its left edge.
+    /// The button at the end of a row that a setting keeps off Discord. Returns its left edge.
     fn draw_turn_on(
         &mut self,
         ui: &mut Ui,
@@ -452,7 +463,8 @@ impl View {
         p: &Palette,
         actions: &mut Vec<UiAction>,
     ) -> f32 {
-        let path = streaming_path(&player.id);
+        let websites = self.snapshot.row_status(player) == RowStatus::WebDisabled;
+        let path = block_path(websites, &player.id);
         let ready = match &path {
             Some(path) => self.snapshot.settings.is_some() && !self.forms.is_sending(path),
             None => !self.snapshot.busy_players.contains(&player.id),
@@ -464,14 +476,22 @@ impl View {
                 .layout(Layout::right_to_left(Align::Center)),
         );
         let button = theme::action_button(&mut slot, "Turn on", false, false, enabled, p);
-        let name = format!("Turn on online music for {}", player.name);
+        let name = if websites {
+            "Turn website detection on".to_string()
+        } else {
+            format!("Turn on online music for {}", player.name)
+        };
         controls::named(&slot, &button, &name);
         self.mark(format!("row_turn_on:{}", player.id), button.rect);
         if button.clicked() {
             match (path, self.snapshot.settings.as_ref()) {
                 (Some(path), Some(settings)) => {
                     let change = vec![Change::set(&path, true)];
-                    let text = "Online music turned on";
+                    let text = if websites {
+                        "Setting changed"
+                    } else {
+                        "Online music turned on"
+                    };
                     actions.push(self.forms.submit(settings, change, text, true));
                 }
                 _ => actions.push(UiAction::TogglePlayer {
@@ -538,12 +558,12 @@ impl View {
             RowStatus::OnDiscord => "On Discord",
             RowStatus::Refused(_) => "Discord refused it",
             RowStatus::NotAllowed => "Not on your allowed list",
-            RowStatus::WebDisabled => "Website detection is off",
-            RowStatus::StreamingOff => "",
+            RowStatus::WebDisabled | RowStatus::StreamingOff => "",
             RowStatus::NotShown(short, _) => short,
         };
         let mut text_right = row.right();
-        if status == RowStatus::StreamingOff {
+        let has_button = matches!(status, RowStatus::StreamingOff | RowStatus::WebDisabled);
+        if has_button {
             text_right = self.draw_turn_on(ui, row, player, p, actions) - SPACE_12;
         }
         if !status_text.is_empty() {
@@ -580,15 +600,18 @@ impl View {
 
         let name_font = theme::font_regular(14.0);
         let title_font = theme::font_regular(13.0);
-        let failed = streaming_path(&player.id)
+        let failed = has_button
+            .then(|| block_path(status == RowStatus::WebDisabled, &player.id))
+            .flatten()
             .and_then(|path| self.forms.errors.get(&path))
             .cloned();
         let title = match status {
             RowStatus::StreamingOff => Some(failed.as_deref().unwrap_or(STREAMING_OFF)),
+            RowStatus::WebDisabled => Some(failed.as_deref().unwrap_or(WEBSITES_OFF)),
             _ => player.title.as_deref().filter(|t| !t.trim().is_empty()),
         };
         let subtitle_color = match status {
-            RowStatus::StreamingOff if failed.is_some() => p.bad,
+            _ if failed.is_some() => p.bad,
             RowStatus::StreamingOff => p.ink,
             _ => p.dim,
         };
@@ -650,6 +673,15 @@ impl View {
 }
 
 const STREAMING_OFF: &str = "Online music is off for this player";
+const WEBSITES_OFF: &str = "Website detection is off";
+
+fn block_path(websites: bool, id: &str) -> Option<Vec<String>> {
+    if websites {
+        Some(key("web_player_enabled"))
+    } else {
+        streaming_path(id)
+    }
+}
 
 /// The setting that lets a configured player stream. A player without an entry
 /// of its own has none yet.

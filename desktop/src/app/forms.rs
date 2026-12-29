@@ -1,6 +1,7 @@
 //! What the person has typed or asked for and the file does not hold yet.
 
 use std::collections::BTreeMap;
+use std::os::unix::fs::MetadataExt;
 
 use serde_json::Value;
 
@@ -9,6 +10,14 @@ use crate::model::{AppSnapshot, UiAction};
 use crate::store::{key, Change, Settings};
 
 pub type Path = Vec<String>;
+
+/// Differs once the file's content or permissions have been touched.
+type Stamp = Option<(i64, i64, u64)>;
+
+fn stamp(file: &str) -> Stamp {
+    let meta = std::fs::metadata(file).ok()?;
+    Some((meta.ctime(), meta.ctime_nsec(), meta.len()))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Undo {
@@ -51,6 +60,8 @@ struct Pending {
     saved: Saved,
     undoing: bool,
     done: bool,
+    /// The file as it was when the write was asked for.
+    stamp: Stamp,
 }
 
 #[derive(Debug, Default)]
@@ -76,9 +87,74 @@ pub struct Forms {
     undo_needs_service: bool,
     /// `event_driven` as first seen for the running service.
     mode_at_start: Option<bool>,
+    /// Drafts typed and not sent yet, with the value they were typed over. Only
+    /// these may be saved by leaving a field.
+    typed: BTreeMap<Path, Value>,
+    /// Drafts whose write was refused, with the value and file they met.
+    refused: BTreeMap<Path, (Option<Value>, Stamp)>,
+    file: String,
+    was_readonly: bool,
+    was_running: Option<bool>,
 }
 
 impl Forms {
+    /// The person typed a draft that leaving the field may save.
+    pub fn typed(&mut self, settings: &Settings, path: &[String]) {
+        let over = self.value(settings, path);
+        self.typed.insert(path.to_vec(), over);
+    }
+
+    pub fn may_save(&self, path: &[String]) -> bool {
+        self.typed.contains_key(path)
+    }
+
+    /// Forgets typed text that the file has moved on from. Returns true when the
+    /// file can be written again, so nothing typed before belongs to it.
+    pub fn observe_file(&mut self, snapshot: &AppSnapshot) -> bool {
+        self.file.clone_from(&snapshot.config.path);
+        if snapshot.config.readonly() {
+            self.was_readonly = true;
+            return false;
+        }
+        let running = snapshot.is_running();
+        let service_changed = self.was_running.replace(running) == Some(!running);
+        if std::mem::take(&mut self.was_readonly) {
+            let app = |path: &Path| path.first().is_some_and(|p| p == "app");
+            self.drafts.retain(|path, _| app(path));
+            self.errors.retain(|path, _| app(path));
+            self.typed.clear();
+            self.refused.clear();
+            return true;
+        }
+        let Some(settings) = snapshot.settings.as_ref() else {
+            return false;
+        };
+        let mut stale = Vec::new();
+        for (path, over) in &self.typed {
+            if self.value(settings, path) != *over {
+                stale.push(path.clone());
+            }
+        }
+        // A file mended before it was ever read as broken only shows on disk.
+        let file = (!self.refused.is_empty()).then(|| stamp(&self.file));
+        for (path, (held, met)) in &mut self.refused {
+            let now = settings.current(path);
+            if service_changed
+                || file != Some(*met)
+                || held.get_or_insert_with(|| now.clone()) != &now
+            {
+                stale.push(path.clone());
+            }
+        }
+        for path in stale {
+            self.typed.remove(&path);
+            self.refused.remove(&path);
+            self.drafts.remove(&path);
+            self.errors.remove(&path);
+        }
+        false
+    }
+
     pub fn open(&mut self, path: &[String]) {
         self.open_editor = Some(path.to_vec());
         self.focus = Some(path.to_vec());
@@ -129,6 +205,8 @@ impl Forms {
         let drafts = changes
             .iter()
             .filter_map(|c| {
+                self.typed.remove(&c.path);
+                self.refused.remove(&c.path);
                 self.errors.remove(&c.path);
                 Some((c.path.clone(), self.drafts.get(&c.path)?.clone()))
             })
@@ -140,6 +218,7 @@ impl Forms {
             saved,
             undoing,
             done: false,
+            stamp: stamp(&self.file),
         });
         self.next_ticket
     }
@@ -168,6 +247,15 @@ impl Forms {
                     };
                 }
                 self.saved = Some(saved);
+                // The app's own write is no sign that the file was mended.
+                let own = stamp(&self.file);
+                for (_, met) in self.refused.values_mut() {
+                    *met = own;
+                }
+                for other in &mut self.pending {
+                    other.stamp = own;
+                }
+                let pending = &self.pending[at];
                 let finished = self.open_editor.as_ref().is_some_and(|open| {
                     pending.changes.iter().any(|c| c.path == *open)
                         && !self.drafts.contains_key(open)
@@ -187,6 +275,8 @@ impl Forms {
                     return;
                 }
                 for change in pending.changes {
+                    self.refused
+                        .insert(change.path.clone(), (None, pending.stamp));
                     self.errors.insert(change.path, reason.clone());
                 }
             }

@@ -127,7 +127,7 @@ impl TrayModel {
 
     fn player_properties(&self, row: &PlayerRow) -> PropMap {
         let mut props = PropMap::new();
-        let is_new = !row.shown && row.id.starts_with("new-");
+        let is_new = !row.shown && row.id.starts_with("new-") && !row.is_locked();
         let name = menu_text(&row.name);
         let label = if is_new { format!("{name}  new") } else { name };
         insert_str(&mut props, "label", label);
@@ -833,6 +833,18 @@ mod tests {
         let props = model.item_properties(id);
         assert_eq!(props["enabled"].0.as_i64(), Some(1));
         assert_eq!(props["toggle-state"].0.as_i64(), Some(1));
+    }
+
+    #[test]
+    fn a_website_with_detection_off_is_not_marked_new() {
+        let mut row = player("new-web:radio.test", "radio.test");
+        row.shown = false;
+        row.blocked_option = Some("web_player_enabled".into());
+        let model = model(vec![row]);
+        let id = model.menu_ids["new-web:radio.test"];
+        assert_eq!(label(&model, id).as_deref(), Some("radio.test"));
+        let props = model.item_properties(id);
+        assert_eq!(props["enabled"].0.as_i64(), Some(0));
     }
 
     #[test]

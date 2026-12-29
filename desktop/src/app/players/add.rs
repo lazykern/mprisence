@@ -4,7 +4,7 @@ use egui::{Id, Sense, Ui, Vec2};
 
 use super::fields::labelled;
 use super::patterns::{self, host_of};
-use super::sources::{sources, Source};
+use super::sources::{sources, Block, Source};
 use super::{widgets, Action, PlayersPage, Sub};
 use crate::app::rows::Rows;
 use crate::controls::{self, Field};
@@ -170,7 +170,7 @@ pub fn show(ui: &mut Ui, page: &mut PlayersPage, rows: &mut Rows) {
     let all = sources(rows.snapshot);
     let fresh: Vec<&Source> = all
         .iter()
-        .filter(|s| s.running && s.key().is_none())
+        .filter(|s| s.running && s.key().is_none() && s.blocked != Some(Block::WebsitesOff))
         .collect();
     if !fresh.is_empty() {
         open_now(ui, rows, &fresh);

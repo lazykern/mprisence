@@ -5,7 +5,7 @@ use egui::{
     Id, RichText, Role, Sense, TextEdit, Ui, Vec2, WidgetInfo,
 };
 
-use super::drafts::{self, Draft};
+use super::drafts::{self, Draft, GivenUp};
 use super::lines::{self, Line, Split};
 use super::template::{self, Mistake};
 use super::{Editor, Panel, Step, Target};
@@ -194,9 +194,9 @@ impl super::CardEditor {
     }
 }
 
-/// A last backslash would swallow a tag put after the text, or be lost to it.
+/// A last backslash or `{` would run into a tag put after the text.
 fn ends_in_escape(text: &str) -> bool {
-    text.ends_with('\\')
+    text.ends_with(['\\', '{'])
 }
 
 /// Whether the line around `text` would stop it from being read.
@@ -264,6 +264,7 @@ impl Editor<'_> {
         let draft = Draft {
             text: text.to_string(),
             base: held,
+            typed: false,
         };
         self.card.drafts.insert(target.clone(), draft);
         let said = format!("{} changed", target.0.label());
@@ -274,7 +275,12 @@ impl Editor<'_> {
             .sent
             .push((ticket, target.clone(), text.to_string()));
         if let Some(lost) = lost {
-            self.card.given_up = Some((ticket, vec![(target.clone(), lost)]));
+            let given_up = GivenUp {
+                target: target.clone(),
+                draft: lost,
+                left: Some(text.to_string()),
+            };
+            self.card.given_up = Some((ticket, vec![given_up]));
         }
     }
 
@@ -500,7 +506,12 @@ impl Editor<'_> {
                         let said = format!("{} changed", target.0.label());
                         let ticket = self.write(vec![(target.0, split.join())], said);
                         if let (Some(ticket), Some(lost)) = (ticket, lost) {
-                            self.card.given_up = Some((ticket, vec![(target.clone(), lost)]));
+                            let given_up = GivenUp {
+                                target: target.clone(),
+                                draft: lost,
+                                left: None,
+                            };
+                            self.card.given_up = Some((ticket, vec![given_up]));
                         }
                     }
                 }
@@ -610,8 +621,13 @@ impl Editor<'_> {
                 let next = line.with_video(&stored(&whole, &target), !on);
                 let conflicted = self.card.conflicted(&whole, &target);
                 if let Some(draft) = self.card.drafts.get_mut(&target) {
-                    lost.push((target.clone(), draft.clone()));
+                    let before = draft.clone();
                     draft.text = line.with_video(&draft.text, !on);
+                    lost.push(GivenUp {
+                        target: target.clone(),
+                        draft: before,
+                        left: Some(draft.text.clone()),
+                    });
                     if !conflicted {
                         draft.base.clone_from(&next);
                     }
@@ -767,7 +783,7 @@ impl Editor<'_> {
             let said = format!("{at}{}. Fix it before saving.", problem.message);
             (said, p.bad, problem.fix)
         } else if cut_off(&self.whole(target.0), target, text) {
-            let said = "This text cannot end with a backslash. Fix it before saving.";
+            let said = "This text cannot end with a backslash or {. Fix it before saving.";
             (said.to_string(), p.bad, None)
         } else {
             let Ok(nodes) = template::parse(text) else {

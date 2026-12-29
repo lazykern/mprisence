@@ -17,7 +17,7 @@ mod shown;
 pub mod template;
 mod text;
 
-use self::drafts::{Closing, Draft};
+use self::drafts::{Closing, Draft, GivenUp};
 use self::lines::Line;
 use self::pieces::{At, Piece};
 use super::players::backend::PictureCheck;
@@ -196,7 +196,7 @@ pub struct CardEditor {
     /// Writes that carry a draft, until the file answers.
     sent: Vec<(u64, Target, String)>,
     /// What an Undo of that write gives back.
-    given_up: Option<(u64, Vec<(Target, Draft)>)>,
+    given_up: Option<(u64, Vec<GivenUp>)>,
     closing: Closing,
     /// The pieces of one text, kept so an emptied piece does not vanish.
     pieces: Option<(Target, String, Vec<Piece>)>,
@@ -269,6 +269,8 @@ impl CardEditor {
     /// The defaults replaced the file, so nothing typed belongs to it.
     pub fn restored(&mut self) {
         self.drafts.clear();
+        self.sent.clear();
+        self.given_up = None;
         self.leave_line();
     }
 

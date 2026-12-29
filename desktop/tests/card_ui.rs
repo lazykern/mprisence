@@ -372,7 +372,7 @@ fn a_line_that_cannot_be_split_is_never_written() {
 
 #[test]
 fn the_video_switch_leaves_a_line_with_a_mistake_alone() {
-    for text in ["{{#if title}}", "{{uper title}}", "x \\"] {
+    for text in ["{{#if title}}", "{{uper title}}", "x \\", "x {"] {
         let file = FILE.replace("{{{artist_display}}}", &text.replace('\\', "\\\\"));
         let mut page = Page::new(&file, Part::First);
         for _ in 0..3 {
@@ -383,17 +383,19 @@ fn the_video_switch_leaves_a_line_with_a_mistake_alone() {
 }
 
 #[test]
-fn a_players_own_line_cannot_end_with_a_backslash() {
-    let mut page = Page::new(FILE, Part::Second);
-    page.button("Only VLC");
-    page.button("Write a separate line");
-    let before = page.file();
-    page.button("Code");
-    page.type_into("Second line code", "x \\");
-    page.harness
-        .get_by_label_contains("cannot end with a backslash");
-    page.button("Save");
-    assert_eq!(page.file(), before);
+fn a_players_own_line_cannot_end_in_a_way_that_runs_into_the_split() {
+    for typed in ["x \\", "x {"] {
+        let mut page = Page::new(FILE, Part::Second);
+        page.button("Only VLC");
+        page.button("Write a separate line");
+        let before = page.file();
+        page.button("Code");
+        page.type_into("Second line code", typed);
+        page.harness
+            .get_by_label_contains("cannot end with a backslash or {");
+        page.button("Save");
+        assert_eq!(page.file(), before, "{typed}");
+    }
 }
 
 #[test]
@@ -1487,4 +1489,80 @@ fn the_website_settings_button_opens_that_website() {
     harness.run();
     assert!(harness.state().tab == Tab::Players);
     assert_eq!(harness.state().players.previewed(), Some(WEBSITE));
+}
+
+#[test]
+fn text_typed_in_a_piece_does_not_overwrite_a_change_on_disk() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Pieces");
+    page.button("Add text");
+    page.type_into("Text", " live");
+    let changed = page.file().replace("{{{title}}}text", "{{{title}}}disk");
+    std::fs::write(&*page.config, &changed).unwrap();
+    page.harness.state_mut().snapshot.settings = Some(read_file(&page.config).unwrap());
+    page.settle();
+    page.harness.key_press(Key::Tab);
+    page.settle();
+    assert_eq!(page.file(), changed);
+}
+
+#[test]
+fn typing_after_save_before_the_write_answers_is_not_a_change_on_disk() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Code");
+    page.type_into("First line code", "mine");
+    page.harness
+        .get_by_role_and_label(Role::Button, "Save")
+        .click();
+    page.harness.run();
+    page.field("First line code").focus();
+    page.harness.run();
+    page.field("First line code").type_text(" more");
+    page.harness.run();
+    assert!(page.code_shows().contains("more"), "{}", page.code_shows());
+    assert!(page
+        .harness
+        .query_by_label_contains("changed in config.toml")
+        .is_none());
+    page.settle();
+    assert!(page
+        .harness
+        .query_by_label_contains("changed in config.toml")
+        .is_none());
+    assert_eq!(page.template("details"), "mine");
+    page.button("Save");
+    assert!(page.template("details").contains("more"));
+}
+
+#[test]
+fn undo_keeps_what_was_typed_after_the_choice() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Code");
+    page.type_into("First line code", "first");
+    page.button("Ready-made");
+    page.click(Role::RadioButton, "Album: Sample Album");
+    page.button("Code");
+    page.type_into("First line code", "second");
+    page.button("Undo");
+    assert_eq!(page.template("details"), "{{{title}}}");
+    assert_eq!(page.code_shows(), "second");
+    assert!(page
+        .harness
+        .query_by_label_contains("changed in config.toml")
+        .is_none());
+}
+
+#[test]
+fn closing_names_a_typed_field_and_never_its_text() {
+    let mut page = Page::new(FILE, Part::Name);
+    page.field("Name").focus();
+    page.settle();
+    page.field("Name").type_text("SECRETTEXT");
+    page.settle();
+    let sent = page.ask_to_close();
+    assert!(sent.contains(&egui::ViewportCommand::CancelClose));
+    page.harness
+        .get_by_role_and_label(Role::Button, "Discard and close");
+    assert!(page.harness.query_by_label("Save and close").is_none());
+    assert!(page.harness.query_all_by_label("Name").count() > 1);
 }

@@ -671,6 +671,32 @@ fn a_ticked_player_with_online_music_off_says_so_and_can_turn_it_on() {
 }
 
 #[test]
+fn a_website_with_detection_off_says_so_and_can_turn_it_on() {
+    let mut snap = streaming_off("new-web:radio.test", false);
+    snap.players[0].name = "radio.test".into();
+    snap.players[0].kind = "website".into();
+    snap.players[0].blocked_option = Some("web_player_enabled".into());
+    let (mut harness, actions) = acting(snap);
+    harness.get_by_label("Website detection is off");
+    let check = harness.get_by_role_and_label(Role::CheckBox, "Show radio.test on Discord");
+    assert!(check.accesskit_node().is_disabled());
+
+    harness
+        .get_by_role_and_label(Role::Button, "Turn website detection on")
+        .click();
+    harness.run();
+    let sent: Vec<_> = actions
+        .borrow()
+        .iter()
+        .filter_map(|a| match a {
+            UiAction::Write { changes, .. } => Some(changes.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent, [vec![Change::set(&key("web_player_enabled"), true)]]);
+}
+
+#[test]
 fn a_player_without_an_entry_is_turned_on_by_the_service() {
     let (mut harness, actions) = acting(streaming_off("new-player:bus:spotify", true));
     harness
@@ -770,4 +796,25 @@ fn a_row_without_a_known_reason_stays_quiet() {
         .state()
         .layout
         .contains_key("row_status:player:strawberry"));
+}
+
+#[test]
+fn the_preview_picker_comes_before_the_settings_button() {
+    let mut snap = playing_snapshot();
+    let state = snap.state.as_mut().unwrap();
+    let mut second = state.activities[0].clone();
+    second.player_id = "player:other".into();
+    second.player_name = "Other".into();
+    state.activities.push(second);
+    let mut harness = build_harness(snap, 700.0, 640.0);
+    harness.run();
+    let picker = harness.get_by_role(Role::ComboBox);
+    let at = picker.rect();
+    picker.focus();
+    harness.run();
+    harness.key_press(egui::Key::Tab);
+    harness.run();
+    let button = harness.get_by_role_and_label(Role::Button, "Website settings");
+    assert!(button.is_focused());
+    assert!(button.rect().left() > at.right());
 }

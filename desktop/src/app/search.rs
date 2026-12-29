@@ -32,6 +32,8 @@ pub struct Search {
     /// The player or website whose settings were asked for.
     pub leads: Option<String>,
     all: bool,
+    /// Down was pressed in the box.
+    pub enter_results: bool,
 }
 
 impl Search {

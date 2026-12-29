@@ -9,7 +9,9 @@ use egui::{Key, Modifiers};
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::Harness;
 use mprisence_desktop::app::{Tab, View};
-use mprisence_desktop::model::{AppSnapshot, ServiceConnection, ServiceState, UiAction};
+use mprisence_desktop::model::{
+    AppSnapshot, BrokenConfig, ServiceConnection, ServiceState, UiAction,
+};
 use mprisence_desktop::store::{key, read_file, Change, Settings};
 use serde_json::json;
 
@@ -562,4 +564,265 @@ fn a_player_result_is_its_name_over_what_it_is() {
     let word = harness.get_by_label("Player").rect();
     assert!(word.top() >= name.bottom() - 1.0);
     assert!((word.left() - name.left()).abs() < 1.0);
+}
+
+const EVERY: &str = "Also check every";
+
+fn retype(harness: &mut Harness<'static, View>, label: &str, text: &str) {
+    harness
+        .get_by_role_and_label(Role::TextInput, label)
+        .focus();
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    harness
+        .get_by_role_and_label(Role::TextInput, label)
+        .type_text(text);
+    harness.run();
+}
+
+fn shows(harness: &Harness<'static, View>, label: &str) -> String {
+    let field = harness.get_by_role_and_label(Role::TextInput, label);
+    field.accesskit_node().value().unwrap_or_default()
+}
+
+fn file_breaks(harness: &mut Harness<'static, View>) {
+    harness.state_mut().snapshot.config.broken = Some(BrokenConfig {
+        message: "config.toml has a syntax error on line 3".into(),
+        line: Some(3),
+        editable: false,
+    });
+    harness.run();
+}
+
+fn file_is_mended(harness: &mut Harness<'static, View>) {
+    harness.state_mut().snapshot.config.broken = None;
+    harness.state_mut().snapshot.config.writable = true;
+    harness.run();
+}
+
+/// Goes to another page and back, which is when a typed number is saved.
+fn leave_and_return(harness: &mut Harness<'static, View>) {
+    for tab in ["Status", "Settings"] {
+        harness.get_by_role_and_label(Role::Tab, tab).click();
+        harness.run();
+    }
+}
+
+fn refuse(harness: &mut Harness<'static, View>, actions: &Actions, reason: &str) {
+    let ticket = writes(actions).last().unwrap().0;
+    let forms = &mut harness.state_mut().forms;
+    forms.written(ticket, Err(reason.into()));
+    harness.run();
+}
+
+#[test]
+fn a_value_refused_by_a_broken_file_is_never_written_later() {
+    let (mut harness, actions) = page(snapshot(""), Tab::Settings);
+    let before = shows(&harness, EVERY);
+    retype(&mut harness, EVERY, "13");
+    harness.key_press(Key::Enter);
+    harness.run();
+    refuse(&mut harness, &actions, "config.toml has a syntax error");
+    harness.get_by_label("config.toml has a syntax error");
+    file_breaks(&mut harness);
+    file_is_mended(&mut harness);
+    assert_eq!(shows(&harness, EVERY), before);
+    assert!(harness
+        .query_by_label("config.toml has a syntax error")
+        .is_none());
+    leave_and_return(&mut harness);
+    assert_eq!(writes(&actions).len(), 1);
+}
+
+#[test]
+fn a_refusal_stays_only_while_the_file_on_disk_is_untouched() {
+    let file = std::env::temp_dir().join(format!("mprisence-mended-{}.toml", std::process::id()));
+    std::fs::write(&file, "interval = 2000\n").unwrap();
+    let mut snap = snapshot("");
+    snap.config.path = file.display().to_string();
+    let (mut harness, actions) = page(snap, Tab::Settings);
+    let before = shows(&harness, EVERY);
+    retype(&mut harness, EVERY, "13");
+    harness.key_press(Key::Enter);
+    harness.run();
+    refuse(&mut harness, &actions, "That value is not allowed");
+    leave_and_return(&mut harness);
+    assert_eq!(shows(&harness, EVERY), "13");
+    harness.get_by_label("That value is not allowed");
+
+    std::fs::write(&file, "interval = 2000\n# mended\n").unwrap();
+    harness.run();
+    assert_eq!(shows(&harness, EVERY), before);
+    assert!(harness
+        .query_by_label("That value is not allowed")
+        .is_none());
+    leave_and_return(&mut harness);
+    assert_eq!(writes(&actions).len(), 1);
+    std::fs::remove_file(file).unwrap();
+}
+
+#[test]
+fn a_value_typed_before_the_file_broke_is_dropped_when_it_is_mended() {
+    let (mut harness, actions) = page(snapshot(""), Tab::Settings);
+    let before = shows(&harness, EVERY);
+    retype(&mut harness, EVERY, "13");
+    file_breaks(&mut harness);
+    leave_and_return(&mut harness);
+    file_is_mended(&mut harness);
+    assert_eq!(shows(&harness, EVERY), before);
+    leave_and_return(&mut harness);
+    assert!(writes(&actions).is_empty());
+}
+
+#[test]
+fn a_refused_value_is_tried_again_only_when_asked() {
+    let (mut harness, actions) = page(snapshot(""), Tab::Settings);
+    retype(&mut harness, EVERY, "13");
+    leave_and_return(&mut harness);
+    refuse(&mut harness, &actions, "Permission denied");
+    assert_eq!(shows(&harness, EVERY), "13");
+    harness
+        .get_by_role_and_label(Role::TextInput, EVERY)
+        .focus();
+    harness.run();
+    leave_and_return(&mut harness);
+    assert_eq!(writes(&actions).len(), 1);
+    harness
+        .get_by_role_and_label(Role::TextInput, EVERY)
+        .focus();
+    harness.run();
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert_eq!(writes(&actions).len(), 2);
+}
+
+#[test]
+fn a_read_only_spell_and_a_stopped_service_clear_what_was_refused() {
+    let (mut harness, actions) = page(snapshot(""), Tab::Settings);
+    let before = shows(&harness, EVERY);
+    retype(&mut harness, EVERY, "13");
+    leave_and_return(&mut harness);
+    refuse(&mut harness, &actions, "Permission denied");
+    harness.state_mut().snapshot.config.writable = false;
+    harness.run();
+    file_is_mended(&mut harness);
+    assert_eq!(shows(&harness, EVERY), before);
+
+    retype(&mut harness, EVERY, "14");
+    leave_and_return(&mut harness);
+    refuse(&mut harness, &actions, "mprisence did not answer");
+    harness.state_mut().snapshot.connection = ServiceConnection::Stopped;
+    harness.run();
+    assert_eq!(shows(&harness, EVERY), before);
+    assert!(harness.query_by_label("mprisence did not answer").is_none());
+    assert_eq!(writes(&actions).len(), 2);
+}
+
+#[test]
+fn a_typed_value_outlives_the_service_and_is_saved_on_leaving() {
+    let (mut harness, actions) = page(snapshot(""), Tab::Settings);
+    retype(&mut harness, EVERY, "13");
+    harness.state_mut().snapshot.connection = ServiceConnection::Stopped;
+    harness.run();
+    harness.state_mut().snapshot.connection = ServiceConnection::Running;
+    harness.run();
+    harness.state_mut().snapshot.settings = Some(settings_from("interval = 1500\n"));
+    harness.run();
+    assert_eq!(shows(&harness, EVERY), "13");
+    leave_and_return(&mut harness);
+    assert_eq!(writes(&actions).len(), 1);
+}
+
+#[test]
+fn a_change_on_disk_wins_over_a_value_still_being_typed() {
+    let (mut harness, actions) = page(snapshot(""), Tab::Settings);
+    retype(&mut harness, EVERY, "13");
+    harness.state_mut().snapshot.settings = Some(settings_from("fallback_poll_interval = 7000\n"));
+    harness.run();
+    assert_eq!(shows(&harness, EVERY), "7");
+    leave_and_return(&mut harness);
+    assert!(writes(&actions).is_empty());
+}
+
+const BOX: &str = "Find a player or setting";
+
+fn press(harness: &mut Harness<'static, View>, key: Key) {
+    harness.key_press(key);
+    harness.run();
+}
+
+fn box_has_the_keyboard(harness: &Harness<'static, View>) -> bool {
+    harness
+        .get_by_role_and_label(Role::TextInput, BOX)
+        .is_focused()
+}
+
+/// Tabs from the first item of the header into the box.
+fn tab_to_the_box(harness: &mut Harness<'static, View>) {
+    harness.get_by_role_and_label(Role::Tab, "Status").focus();
+    harness.run();
+    for _ in 0..6 {
+        if box_has_the_keyboard(harness) {
+            return;
+        }
+        press(harness, Key::Tab);
+    }
+    panic!("the box was not reached");
+}
+
+#[test]
+fn tabbing_through_the_header_reaches_the_page() {
+    for (tab, role, first) in [
+        (Tab::Settings, Role::CheckBox, "Start mprisence at login"),
+        (Tab::Players, Role::Button, "Show all players"),
+    ] {
+        let (mut harness, _) = page(snapshot(""), tab);
+        tab_to_the_box(&mut harness);
+        assert!(!harness.state().search.open);
+        press(&mut harness, Key::Tab);
+        assert!(!harness.state().search.open);
+        let reached = harness.get_by_role_and_label(role, first);
+        assert!(reached.is_focused(), "{first}");
+    }
+}
+
+#[test]
+fn search_opens_on_typing_and_escape_gives_the_box_back() {
+    let (mut harness, _) = page(snapshot(""), Tab::Settings);
+    tab_to_the_box(&mut harness);
+    harness
+        .get_by_role_and_label(Role::TextInput, BOX)
+        .type_text("tray");
+    harness.run();
+    assert!(harness.state().search.open);
+    assert!(box_has_the_keyboard(&harness));
+    press(&mut harness, Key::ArrowDown);
+    let result = harness.get_by_role_and_label(Role::CheckBox, "Show a tray icon");
+    assert!(result.is_focused());
+    press(&mut harness, Key::Escape);
+    assert!(!harness.state().search.open);
+    assert!(box_has_the_keyboard(&harness));
+    press(&mut harness, Key::Tab);
+    assert!(harness
+        .get_by_role_and_label(Role::CheckBox, "Start mprisence at login")
+        .is_focused());
+}
+
+#[test]
+fn a_click_down_or_the_shortcut_opens_the_search() {
+    let (mut harness, _) = page(snapshot(""), Tab::Status);
+    harness.get_by_role_and_label(Role::TextInput, BOX).click();
+    harness.run();
+    assert!(harness.state().search.open);
+    press(&mut harness, Key::Escape);
+    assert!(!harness.state().search.open && box_has_the_keyboard(&harness));
+
+    press(&mut harness, Key::ArrowDown);
+    assert!(harness.state().search.open);
+    assert!(!box_has_the_keyboard(&harness));
+    press(&mut harness, Key::Escape);
+
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::F);
+    harness.run();
+    assert!(harness.state().search.open && box_has_the_keyboard(&harness));
 }
