@@ -190,12 +190,12 @@ fn fetch_running(conn: &Connection, state: ServiceState) -> Fetched {
         ),
     };
     Fetched {
+        retry_in: problem.is_some().then_some(RECHECK),
         connection: ServiceConnection::Running,
         state: Some(state),
         players,
         icons: call_get_icons(conn).ok(),
         problem,
-        retry_in: None,
     }
 }
 
