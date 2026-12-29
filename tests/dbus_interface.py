@@ -220,10 +220,9 @@ def serve_discord(listener, events):
                             args = msg.get("args", {})
                             if "activity" in args:
                                 events.put(args["activity"])
-                            c.sendall(
-                                struct.pack("<II", 1, len(b'{"evt":null}'))
-                                + b'{"evt":null}'
-                            )
+                            reply = {"cmd": msg.get("cmd"), "evt": None, "nonce": msg.get("nonce")}
+                            body = json.dumps(reply).encode()
+                            c.sendall(struct.pack("<II", 1, len(body)) + body)
                 except OSError:
                     pass
 
@@ -447,9 +446,20 @@ def main():
                 assert st["activities"] == []
 
                 # 2. PreviewText with sample context when nothing plays
-                prev = call_json(p, "PreviewText", dbus.Array(["{{{title}}}", "{{#bad}}"], signature="s"))
+                prev = call_json(p, "PreviewText", dbus.Array(["{{{title}}}", "{{#bad}}", "{{{album}}}"], signature="s"))
+                assert prev["source"] == "example" and prev["is_live"] is False, prev
                 assert prev["lines"][0]["text"] == "Sample Track" and prev["lines"][0]["error"] is None
                 assert prev["lines"][1]["text"] is None and prev["lines"][1]["error"]
+                assert prev["lines"][1]["line"] == 1 and prev["lines"][1]["column"] is not None, prev["lines"][1]
+                assert prev["lines"][2]["text"] == "Sample Album" and prev["lines"][2]["error"] is None
+
+                # PreviewTextForPlayer distinguishes YouTube Music app and website
+                ytm_tpl = '{{#if (eq player_id "player:youtube_music")}}app{{else if (eq player_id "web:youtube_music")}}web{{else}}other{{/if}}'
+                prev_app = call_json(p, "PreviewTextForPlayer", "player:youtube_music", dbus.Array([ytm_tpl], signature="s"))
+                prev_web = call_json(p, "PreviewTextForPlayer", "web:youtube_music", dbus.Array([ytm_tpl], signature="s"))
+                assert prev_app["source"] == "example" and prev_app["player_id"] == "player:youtube_music"
+                assert prev_app["lines"][0]["text"] == "app", prev_app
+                assert prev_web["lines"][0]["text"] == "web", prev_web
 
                 # 3. Connect Discord + start player -> Changed("state") and live fields
                 sock = socket.socket(socket.AF_UNIX)
@@ -466,15 +476,41 @@ def main():
                 )
                 assert st["discord_connected"] is True
                 act = st["activities"][0]
+                assert act["player_id"] == "player:vlc", act
                 assert act["player_name"] == "VLC Media Player"
                 assert act["details"] == "DBus Test Song"
                 assert act["state"] == "DBus Artist"
                 assert act["duration_ms"] == 200000
                 assert act["playback_state"] == "playing"
+                # Wait briefly for Discord's async reply; note GetState emits when
+                # state changes on a daemon tick or player event.
+                def _accepted_or_waiting():
+                    cur = call_json(p, "GetState")
+                    acts = cur.get("activities") or []
+                    if acts and acts[0].get("discord_status") in ("waiting", "accepted"):
+                        return cur
+                    return None
 
-                # PreviewText now uses the live track
-                prev_live = call_json(p, "PreviewText", dbus.Array(["{{{title}}} - {{{player}}}"], signature="s"))
-                assert prev_live["lines"][0]["text"] == "DBus Test Song - VLC Media Player", prev_live
+                st = wait_for(
+                    _accepted_or_waiting,
+                    "discord_status populated in GetState",
+                    timeout=6.0,
+                )
+                act = st["activities"][0]
+                assert act["discord_status"] in ("waiting", "accepted"), act
+                assert act["discord_error"] is None, act
+
+                # PreviewText now uses the live track and exposes player_id
+                prev_live = call_json(p, "PreviewText", dbus.Array(["{{{title}}} - {{{player}}} ({{{player_id}}})"], signature="s"))
+                assert prev_live["source"] == "live" and prev_live["is_live"] is True, prev_live
+                assert prev_live["player_id"] == "player:vlc", prev_live
+                assert prev_live["lines"][0]["text"] == "DBus Test Song - VLC Media Player (player:vlc)", prev_live
+
+                prev_live_p = call_json(p, "PreviewTextForPlayer", "player:vlc", dbus.Array(["{{{player_id}}}: {{{title}}}"], signature="s"))
+                assert prev_live_p["is_live"] is True and prev_live_p["lines"][0]["text"] == "player:vlc: DBus Test Song", prev_live_p
+                prev_miss_p = call_json(p, "PreviewTextForPlayer", "player:mpv", dbus.Array(["{{{player_id}}}: {{{title}}}"], signature="s"))
+                assert prev_miss_p["is_live"] is False and prev_miss_p["source"] == "example", prev_miss_p
+                assert prev_miss_p["lines"][0]["text"] == "player:mpv: Sample Track", prev_miss_p
 
                 # Drain signals, verify NO per-second Changed("state") for position,
                 # and verify daemon CPU stays flat while idle.
@@ -533,15 +569,40 @@ def main():
                 by_id = {it["id"]: it for it in gp["players"]}
                 assert by_id["player:vlc"]["running"] is True
                 assert by_id["player:vlc"]["built_in"] is True
+                assert by_id["player:vlc"]["no_details"] is False
                 assert by_id["player:strawberry"]["running"] is False
                 assert by_id["player:strawberry"]["built_in"] is True
                 assert by_id["web:youtube_music"]["built_in"] is True
 
-                # Slow player must not block GetState during GetPlayers, SetPlayerShown, or AddPlayer
+                # TestPattern uses service matching code and validates patterns
+                tp_plain = call_json(p, "TestPattern", "player", "vlc")
+                assert tp_plain["valid"] is True and tp_plain["mode"] == "plain"
+                assert any(m["id"] == "player:vlc" for m in tp_plain["matches"]), tp_plain
+                tp_wild = call_json(p, "TestPattern", "player", "bus:vl*")
+                assert tp_wild["valid"] is True and tp_wild["mode"] == "wildcard"
+                assert any(m["id"] == "player:vlc" for m in tp_wild["matches"]), tp_wild
+                tp_re = call_json(p, "TestPattern", "player", "identity:re:^vlc")
+                assert tp_re["valid"] is True and tp_re["mode"] == "regex"
+                assert any(m["id"] == "player:vlc" for m in tp_re["matches"]), tp_re
+                tp_bad = call_json(p, "TestPattern", "player", "re:[unclosed")
+                assert tp_bad["valid"] is False and tp_bad["error"] and tp_bad["matches"] == [], tp_bad
+                expect_dbus_err(p, "TestPattern", "bogus", "vlc")
+
+                # CheckImageUrl enforces length, scheme, and blocks local/private addresses
+                chk_len = call_json(p, "CheckImageUrl", "https://example.com/" + "a" * 300)
+                assert chk_len["ok"] is False and "300" in chk_len["error"], chk_len
+                chk_ftp = call_json(p, "CheckImageUrl", "ftp://example.com/a.png")
+                assert chk_ftp["ok"] is False and "http" in chk_ftp["error"].lower(), chk_ftp
+                chk_local = call_json(p, "CheckImageUrl", "http://127.0.0.1/a.png")
+                assert chk_local["ok"] is False and "private or local" in chk_local["error"].lower(), chk_local
+                print("PASS: TestPattern and CheckImageUrl validation")
+
+                # Slow player must not block GetState during GetPlayers, TestPattern, SetPlayerShown, or AddPlayer
                 slow_player = FakePlayer("slowapp", "Slow App", delay=1.2, mainloop=glib_ml)
                 glib_conns.append(slow_player.conn)
                 for label, fn in (
                     ("GetPlayers", lambda b: iface_proxy(b).GetPlayers(timeout=15)),
+                    ("TestPattern", lambda b: iface_proxy(b).TestPattern("player", "vlc", timeout=15)),
                     ("SetPlayerShown", lambda b: iface_proxy(b).SetPlayerShown("player:vlc", True, timeout=15)),
                     ("AddPlayer", lambda b: iface_proxy(b).AddPlayer("Tmp", "player", "tmpapp", timeout=15)),
                 ):
@@ -697,6 +758,21 @@ def main():
                 assert 'icon = "my_icon-1"' in txt_added and 'app_id = "1234567890"' in txt_added
                 gp2 = {it["id"]: it for it in call_json(p, "GetPlayers")["players"]}
                 assert gp2["player:custom_app"]["built_in"] is False
+                assert gp2["player:custom_app"]["seen_since_start"] is False
+
+                # Running player with empty metadata reports no_details=True and flips seen_since_start=True
+                empty_player = FakePlayer("customapp", "Custom App", mainloop=glib_ml)
+                glib_conns.append(empty_player.conn)
+                empty_player.props["Metadata"] = dbus.Dictionary({}, signature="sv")
+                empty_player.props["PlaybackStatus"] = "Stopped"
+                gp_seen = {it["id"]: it for it in call_json(p, "GetPlayers")["players"]}
+                assert gp_seen["player:custom_app"]["running"] is True, gp_seen["player:custom_app"]
+                assert gp_seen["player:custom_app"]["no_details"] is True, gp_seen["player:custom_app"]
+                assert gp_seen["player:custom_app"]["seen_since_start"] is True, gp_seen["player:custom_app"]
+                empty_player.close()
+                gp_after_close = {it["id"]: it for it in call_json(p, "GetPlayers")["players"]}
+                assert gp_after_close["player:custom_app"]["running"] is False
+                assert gp_after_close["player:custom_app"]["seen_since_start"] is True
 
                 shown_res = call_json(p, "SetPlayerShown", "player:custom_app", False)
                 assert shown_res["key"] == "custom_app" and shown_res["id"] == "player:custom_app"

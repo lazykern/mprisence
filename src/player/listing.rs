@@ -47,7 +47,7 @@ fn group_key(bus_name: &str, identity: &str) -> SmolStr {
     }
 }
 
-fn resolve_player(
+pub(crate) fn resolve_player(
     config: &Config,
     identity: &str,
     bus_name: &str,

@@ -86,11 +86,12 @@ impl Mprisence {
                 .values()
                 .filter_map(Presence::published_activity)
                 .collect();
-            let preview_ctx = self
+            let preview_contexts: Vec<_> = self
                 .media_players
                 .values()
-                .find_map(Presence::current_render_context);
-            dbus.update_state(discord_connected, published, preview_ctx);
+                .filter_map(Presence::current_render_context)
+                .collect();
+            dbus.update_state(discord_connected, published, preview_contexts);
         }
     }
 
@@ -196,6 +197,21 @@ impl Mprisence {
             warn!("Skipping MPRIS player after discovery failure: {}", warning);
         }
         if let Some(dbus) = &self.dbus {
+            let seen_ids: Vec<String> = selected
+                .shown
+                .values()
+                .flatten()
+                .chain(selected.hidden.iter())
+                .chain(selected.suppressed.iter())
+                .map(|p| {
+                    let bus = player::canonical_player_bus_name(p.bus_name());
+                    let md = p.get_metadata().ok();
+                    let url = md.as_ref().and_then(|m| m.url());
+                    let title = md.as_ref().and_then(|m| m.title());
+                    crate::players::source_id_for_live(&cfg, p.identity(), &bus, url, title)
+                })
+                .collect();
+            dbus.record_seen_players(seen_ids);
             let mut sig_parts: Vec<String> = selected
                 .shown
                 .values()

@@ -101,6 +101,7 @@ fn test_template_manager_with_config() {
     };
 
     let render_context = RenderContext {
+        player_id: "player:test".to_string(),
         player: "test_player".to_string(),
         player_bus_name: "org.mpris.MediaPlayer2.test".to_string(),
         status: Some("Playing".to_string()),
@@ -129,6 +130,7 @@ fn test_template_manager_with_config() {
     assert_eq!(small_text, "Playing on test_player");
 
     let render_context_stopped = RenderContext {
+        player_id: "player:test".to_string(),
         player: "test_player".to_string(),
         player_bus_name: "org.mpris.MediaPlayer2.test".to_string(),
         status: None,
