@@ -17,6 +17,7 @@ use crate::{
         },
         settings::{validate_app_id, validate_icon, validate_name},
     },
+    metadata::MetadataSource,
     player::{
         is_mprisence_web_bridge_bus, is_proxy_bus_name,
         listing::{discover_players, ListedPlayer},
@@ -293,7 +294,13 @@ pub fn list_players(cfg: &Config, entries: &[ListedPlayer]) -> Vec<PlayerItem> {
             (None, None)
         };
         let shown = !undetected && !entry.config.ignore && entry.allowed;
-        let title = entry.title.clone().filter(|t| !t.trim().is_empty());
+        let tagged_title = entry.title.clone().filter(|t| !t.trim().is_empty());
+        let title = tagged_title.or_else(|| {
+            entry
+                .url
+                .as_deref()
+                .and_then(MetadataSource::local_file_name)
+        });
         let state = match entry.status {
             Some(PlaybackStatus::Playing) => Some("playing"),
             Some(PlaybackStatus::Paused) => Some("paused"),
@@ -301,7 +308,7 @@ pub fn list_players(cfg: &Config, entries: &[ListedPlayer]) -> Vec<PlayerItem> {
             None => None,
         };
 
-        let no_details = !entry_has_details(entry);
+        let no_details = title.is_none() && !entry_has_details(entry);
 
         let (id, kind, name) = match entry.route {
             _ if undetected => {
