@@ -58,6 +58,14 @@ impl TrayModel {
         self.players.iter().filter(|p| p.running).collect()
     }
 
+    /// What stands in the menu where the open players would be.
+    fn empty_label(&self) -> &'static str {
+        match self.connection {
+            ServiceConnection::OlderRunning => "Older version running",
+            _ => "No players open",
+        }
+    }
+
     fn discord_closed(&self) -> bool {
         self.state.as_ref().is_some_and(|s| !s.discord_connected)
     }
@@ -177,11 +185,7 @@ impl TrayModel {
         let open = self.open_players();
         if open.is_empty() {
             let mut props = PropMap::new();
-            let label = match self.connection {
-                ServiceConnection::OlderRunning => "Older version running",
-                _ => "No players open",
-            };
-            insert_str(&mut props, "label", label);
+            insert_str(&mut props, "label", self.empty_label());
             insert_bool(&mut props, "enabled", false);
             children.push(wrap_node(ITEM_NO_PLAYERS, props));
         } else {
@@ -236,7 +240,7 @@ impl TrayModel {
                 insert_str(&mut out, "type", "separator");
             }
             ITEM_NO_PLAYERS => {
-                insert_str(&mut out, "label", "No players open");
+                insert_str(&mut out, "label", self.empty_label());
                 insert_bool(&mut out, "enabled", false);
             }
             ITEM_OPEN => {
