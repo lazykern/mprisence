@@ -158,12 +158,15 @@ pub static SETTINGS: &[Setting] = &[
         PlayersAndWebsites,
         "whitelist only",
     ),
-    s(
-        "cover.file_names",
-        "Names of cover files",
-        Kind::Names,
-        CoverFiles,
-        "artwork local image folder jpg",
+    help(
+        s(
+            "cover.file_names",
+            "Names of cover files",
+            Kind::Names,
+            CoverFiles,
+            "artwork local image folder jpg",
+        ),
+        "Without the ending, such as .jpg.",
     ),
     s(
         "cover.local_search_depth",

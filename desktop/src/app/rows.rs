@@ -489,7 +489,7 @@ impl Rows<'_> {
         let is_set = settings.entry(path).and_then(|e| e.is_set) == Some(true);
         let enabled = self.enabled(setting, path);
         let p = self.p;
-        let open = self.forms.open_secret.as_deref() == Some(path);
+        let open = self.forms.open_editor.as_deref() == Some(path);
         if is_set && self.forms.ask == Some(Ask::RemoveSecret(path.to_vec())) {
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!("Remove the {}?", setting.label));
@@ -514,6 +514,9 @@ impl Rows<'_> {
                     lines: 1,
                 }
                 .show(ui, &mut text);
+                if self.forms.take_focus(path) {
+                    edited.response.request_focus();
+                }
                 if edited.changed {
                     self.forms.drafts.insert(path.to_vec(), text.clone());
                 }
@@ -531,7 +534,7 @@ impl Rows<'_> {
                 if controls::button(ui, "Cancel", &format!("Cancel {name}"), true, &p)
                     || edited.escaped
                 {
-                    self.forms.open_secret = None;
+                    self.forms.open_editor = None;
                     self.forms.drafts.remove(path);
                     self.forms.errors.remove(path);
                 }
@@ -541,13 +544,13 @@ impl Rows<'_> {
                 if is_set {
                     ui.label(RichText::new("Saved").color(p.dim));
                     if controls::button(ui, "Replace", &format!("Replace {name}"), enabled, &p) {
-                        self.forms.open_secret = Some(path.to_vec());
+                        self.forms.open(path);
                     }
                     if controls::button(ui, "Remove", &format!("Remove {name}"), enabled, &p) {
                         self.forms.ask = Some(Ask::RemoveSecret(path.to_vec()));
                     }
                 } else if controls::button(ui, "Add", &format!("Add {name}"), enabled, &p) {
-                    self.forms.open_secret = Some(path.to_vec());
+                    self.forms.open(path);
                 }
             });
         }
@@ -575,9 +578,30 @@ impl Rows<'_> {
         let enabled = self.enabled(setting, path);
         let allowed = setting.key == "allowed_players";
         let p = self.p;
+        if allowed && items.is_empty() && self.forms.open_editor.as_deref() != Some(path) {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("All players and websites");
+                let label = "Allow only some";
+                if controls::button(ui, label, label, enabled, &p) {
+                    self.forms.open(path);
+                }
+                self.reset_button(ui, setting, path, name);
+            });
+            return;
+        }
         let mut next = None;
         let chips = |ui: &mut Ui| {
             for (i, item) in items.iter().enumerate() {
+                // A wrapped layout does not move a whole frame to the next line by itself.
+                let text =
+                    ui.painter()
+                        .layout_no_wrap(item.clone(), theme::font_regular(14.0), p.ink);
+                let width = text.size().x + 24.0 + SPACE_4 + 12.0;
+                if ui.cursor().left() > ui.max_rect().left()
+                    && width > ui.available_size_before_wrap().x
+                {
+                    ui.end_row();
+                }
                 egui::Frame::new()
                     .fill(p.fill)
                     .corner_radius(egui::CornerRadius::same(4))
@@ -606,12 +630,15 @@ impl Rows<'_> {
                 id: Id::unique(("list", path)),
                 name,
                 hint: add_hint,
-                width: ui.available_width().min(260.0),
+                width: (ui.available_width() - 60.0).min(260.0),
                 enabled,
                 password: false,
                 lines: 1,
             }
             .show(ui, &mut text);
+            if self.forms.take_focus(path) {
+                edited.response.request_focus();
+            }
             if edited.changed {
                 self.forms.drafts.insert(path.to_vec(), text.clone());
             }
@@ -739,8 +766,8 @@ impl Rows<'_> {
                     ui.label("Settings file");
                 },
             );
-            ui.vertical(|ui| {
-                ui.add(egui::Label::new(RichText::new(path).monospace().color(p.dim)).wrap());
+            ui.horizontal_wrapped(|ui| {
+                ui.add(egui::Label::new(RichText::new(path).color(p.dim)).wrap());
                 if controls::button(ui, "Open", "Open the settings file", true, &p) {
                     self.actions.push(UiAction::OpenConfigFile);
                 }

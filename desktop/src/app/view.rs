@@ -152,7 +152,15 @@ impl View {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 if !status {
-                    self.draw_page(ui, edge, &palette, &mut actions);
+                    let area = ui.available_rect_before_wrap();
+                    if wide && self.has_stage() {
+                        let right = self.draw_stage_column(ui, area, edge, now, &palette);
+                        ui.scope_builder(UiBuilder::new().max_rect(right), |ui| {
+                            self.draw_page(ui, edge, &palette, &mut actions);
+                        });
+                    } else {
+                        self.draw_page(ui, edge, &palette, &mut actions);
+                    }
                     return;
                 }
                 if let Some(idle) = idle {
@@ -161,31 +169,9 @@ impl View {
                 }
                 let area = ui.available_rect_before_wrap();
                 let margin = Margin::symmetric(edge as i8, SPACE_12 as i8);
-                // With Discord closed the service publishes nothing, so there is no card to show.
-                let stage = self.snapshot.discord_connected()
-                    || self
-                        .snapshot
-                        .state
-                        .as_ref()
-                        .is_some_and(|s| !s.activities.is_empty());
+                let stage = self.has_stage();
                 if wide && stage {
-                    let (left, right) = area.split_left_right_at_x(area.left() + STAGE_WIDE);
-                    ui.painter().rect_filled(
-                        Rect::from_min_size(right.min, Vec2::new(1.0, right.height())),
-                        CornerRadius::ZERO,
-                        palette.line,
-                    );
-                    let right = Rect::from_min_max(right.min + Vec2::new(1.0, 0.0), right.max);
-                    ui.scope_builder(UiBuilder::new().max_rect(left), |ui| {
-                        ScrollArea::vertical()
-                            .id_salt("stage_scroll")
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                Frame::new().inner_margin(margin).show(ui, |ui| {
-                                    self.draw_stage(ui, true, now, &palette);
-                                });
-                            });
-                    });
+                    let right = self.draw_stage_column(ui, area, edge, now, &palette);
                     ui.scope_builder(UiBuilder::new().max_rect(right), |ui| {
                         ScrollArea::vertical()
                             .id_salt("open_now_scroll_wide")
@@ -221,6 +207,45 @@ impl View {
             });
 
         actions
+    }
+
+    /// With Discord closed the service publishes nothing, so there is no card to show.
+    fn has_stage(&self) -> bool {
+        self.snapshot.discord_connected()
+            || self
+                .snapshot
+                .state
+                .as_ref()
+                .is_some_and(|s| !s.activities.is_empty())
+    }
+
+    /// The preview on the left of a wide window. Returns what is left of it.
+    fn draw_stage_column(
+        &mut self,
+        ui: &mut Ui,
+        area: Rect,
+        edge: f32,
+        now: Instant,
+        p: &Palette,
+    ) -> Rect {
+        let margin = Margin::symmetric(edge as i8, SPACE_12 as i8);
+        let (left, right) = area.split_left_right_at_x(area.left() + STAGE_WIDE);
+        ui.painter().rect_filled(
+            Rect::from_min_size(right.min, Vec2::new(1.0, right.height())),
+            CornerRadius::ZERO,
+            p.line,
+        );
+        ui.scope_builder(UiBuilder::new().max_rect(left), |ui| {
+            ScrollArea::vertical()
+                .id_salt("stage_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    Frame::new().inner_margin(margin).show(ui, |ui| {
+                        self.draw_stage(ui, true, now, p);
+                    });
+                });
+        });
+        Rect::from_min_max(right.min + Vec2::new(1.0, 0.0), right.max)
     }
 
     fn draw_header(&mut self, ui: &mut Ui, p: &Palette, actions: &mut Vec<UiAction>) {
@@ -316,7 +341,7 @@ impl View {
         self.tab = tab;
         self.search.close();
         self.forms.ask = None;
-        self.forms.open_secret = None;
+        self.forms.open_editor = None;
         if tab == Tab::Settings {
             actions.push(UiAction::ReadStartup);
         }

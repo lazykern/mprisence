@@ -397,7 +397,7 @@ fn subheading(ui: &mut Ui, rows: &Rows, title: &str) {
 /// Returns true when a result asks for the Settings page.
 pub fn show(ui: &mut Ui, rows: &mut Rows, search: &mut Search) -> bool {
     let mut open_page = false;
-    ui.set_max_width(WIDTH);
+    ui.set_max_width(ui.available_width().min(WIDTH));
     ui.spacing_mut().item_spacing = Vec2::new(SPACE_8, SPACE_4);
     let all = sources(rows.snapshot.settings.as_ref(), &rows.snapshot.players);
     if search.text.trim().is_empty() {

@@ -45,7 +45,7 @@ fn row(ui: &mut Ui, rows: &mut Rows, dotted: &str) {
 /// Returns words to search for when a button leads to a page not built yet.
 pub fn show(ui: &mut Ui, rows: &mut Rows) -> Option<&'static str> {
     let mut search = None;
-    ui.set_max_width(WIDTH);
+    ui.set_max_width(ui.available_width().min(WIDTH));
     ui.spacing_mut().item_spacing = egui::Vec2::new(SPACE_8, SPACE_4);
     let p = rows.p;
 

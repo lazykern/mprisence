@@ -46,7 +46,10 @@ pub struct Forms {
     pending: Vec<Pending>,
     pub saved: Option<Saved>,
     pub ask: Option<Ask>,
-    pub open_secret: Option<Path>,
+    /// The hidden value or empty list whose input is showing.
+    pub open_editor: Option<Path>,
+    /// The input that takes the keyboard when it first shows.
+    pub focus: Option<Path>,
     pub provider_order: Vec<String>,
     next_ticket: u64,
     /// `event_driven` as first seen for the running service.
@@ -54,6 +57,15 @@ pub struct Forms {
 }
 
 impl Forms {
+    pub fn open(&mut self, path: &[String]) {
+        self.open_editor = Some(path.to_vec());
+        self.focus = Some(path.to_vec());
+    }
+
+    pub fn take_focus(&mut self, path: &[String]) -> bool {
+        self.focus.take_if(|p| p == path).is_some()
+    }
+
     pub fn submit(
         &mut self,
         settings: &Settings,

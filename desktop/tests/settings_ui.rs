@@ -122,7 +122,7 @@ fn the_page_has_every_setting_it_is_the_home_of() {
         "Set up the browser extension",
         "Cover sources",
         "Every player",
-        "Add to Allowed players",
+        "Allow only some",
         "Add to Names of cover files",
     ] {
         harness.get_by_role_and_label(Role::Button, name);
@@ -370,4 +370,45 @@ fn a_change_to_how_it_updates_offers_a_restart() {
         .click();
     harness.run();
     assert!(actions.borrow().contains(&UiAction::RestartService));
+}
+
+#[test]
+fn an_empty_allow_list_is_said_in_words_and_asks_before_it_empties_again() {
+    let (mut harness, actions) = page(snapshot(""), Tab::Settings);
+    harness.get_by_label("All players and websites");
+    harness
+        .get_by_role_and_label(Role::Button, "Allow only some")
+        .click();
+    harness.run();
+    harness
+        .get_by_role_and_label(Role::TextInput, "Allowed players")
+        .type_text("vlc");
+    harness.run();
+    harness
+        .get_by_role_and_label(Role::Button, "Add to Allowed players")
+        .click();
+    harness.run();
+    let sent = writes(&actions);
+    assert_eq!(
+        sent[0].1,
+        vec![Change::set(&key("allowed_players"), json!(["vlc"]))]
+    );
+
+    harness.state_mut().forms.written(sent[0].0, Ok(()));
+    harness.state_mut().snapshot.settings = Some(settings_from("allowed_players = [\"vlc\"]\n"));
+    harness.state_mut().forms.refreshed();
+    harness.run();
+    harness
+        .get_by_role_and_label(Role::Button, "Remove vlc from Allowed players")
+        .click();
+    harness.run();
+    assert_eq!(writes(&actions).len(), 1);
+    harness
+        .get_by_role_and_label(Role::Button, "Allow all players")
+        .click();
+    harness.run();
+    assert_eq!(
+        writes(&actions)[1].1,
+        vec![Change::reset(&key("allowed_players"))]
+    );
 }
