@@ -146,8 +146,8 @@ mprisence autostart enable
 ```
 
 This reuses a packaged systemd user service when available. For source and
-`cargo install` builds, it creates a user service that points to the current
-binary. When no systemd user manager is available in a graphical session, it
+`cargo install` builds, it creates a user service that points to
+`mprisenced`. When no systemd user manager is available in a graphical session, it
 uses the freedesktop XDG Autostart specification instead. Standalone window
 managers may require a compatible XDG autostart runner.
 
@@ -179,7 +179,7 @@ mprisence status --json
 
 When a systemd user unit is installed, `start` and `stop` use
 `systemctl --user`. Otherwise they manage the process using its session bus
-name. If autostart is enabled, `mprisence stop` warns that mprisence will
+name, and also find a 1.11.1 or older mprisence, which has none. If autostart is enabled, `mprisence stop` warns that mprisence will
 start again at the next login.
 
 Inspect, show, hide, or add players and websites:
