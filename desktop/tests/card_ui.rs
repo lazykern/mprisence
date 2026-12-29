@@ -705,3 +705,93 @@ fn a_mistake_is_said_without_a_card_too() {
     harness.get_by_role_and_label(Role::MultilineTextInput, "Second line code");
     std::fs::remove_file(config).unwrap();
 }
+
+const LONG_NAME: &str = "เครื่องเล่นเพลง ของฉัน 夜に駆ける 🎧✨ with a very long name that never ends anywhere at all";
+
+fn long_names() -> AppSnapshot {
+    let mut snap = playing();
+    let state = snap.state.as_mut().unwrap();
+    for act in &mut state.activities {
+        act.player_name = LONG_NAME.into();
+        act.details = LONG_NAME.repeat(2);
+    }
+    for row in &mut snap.players {
+        row.name = LONG_NAME.into();
+    }
+    snap
+}
+
+/// Every control of the open panel stays inside the window.
+fn assert_inside(harness: &Harness<'static, View>, width: f32, what: &str) {
+    let roles = [
+        Role::Button,
+        Role::CheckBox,
+        Role::RadioButton,
+        Role::ComboBox,
+        Role::TextInput,
+        Role::MultilineTextInput,
+    ];
+    let left = harness.state().layout["card_back"].left();
+    for role in roles {
+        for node in harness.query_all_by_role(role) {
+            let rect = node.rect();
+            let name = node.accesskit_node().label();
+            assert!(rect.right() <= width + 0.5, "{what} {width} {name:?} {rect:?}");
+            if rect.top() > harness.state().layout["card_back"].bottom() && width <= 700.0 {
+                assert!(rect.left() >= left - 8.5, "{what} {width} {name:?} {rect:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn every_panel_fits_each_width_with_long_names() {
+    let file = "[template]\ndetails = \"{{#if (eq player_id \\\"player:vlc\\\")}}{{{title}}}{{else}}{{{album}}}{{/if}}\"\n";
+    let (config, settings) = settings_from(file);
+    for width in [480.0, 700.0, 1000.0] {
+        for wanted in Part::ALL {
+            let mut snap = long_names();
+            snap.settings = Some(settings.clone());
+            let (mut harness, actions) = harness(snap, width);
+            harness
+                .state_mut()
+                .card
+                .open(wanted, "player:vlc", LONG_NAME);
+            answer(&mut harness, &actions);
+            assert_inside(&harness, width, wanted.title());
+            if matches!(wanted, Part::First | Part::Second | Part::Third) {
+                if wanted != Part::First {
+                    for step in ["Pieces", "Code"] {
+                        harness.get_by_role_and_label(Role::Button, step).click();
+                        answer(&mut harness, &actions);
+                        assert_inside(&harness, width, step);
+                    }
+                }
+            }
+        }
+    }
+    std::fs::remove_file(config).unwrap();
+}
+
+#[test]
+fn a_ready_made_choice_and_a_piece_work_from_the_keyboard() {
+    let mut page = Page::new(FILE, Part::First);
+    page.harness
+        .get_by_role_and_label(Role::RadioButton, "Album: Sample Album")
+        .focus();
+    page.settle();
+    page.harness.key_press(Key::Space);
+    page.settle();
+    assert_eq!(page.template("details"), "{{{album}}}");
+    for (role, name, key) in [
+        (Role::Button, "Pieces", Key::Enter),
+        (Role::Button, "Value: Album", Key::Space),
+        (Role::Button, "Remove this piece", Key::Enter),
+    ] {
+        page.harness.get_by_role_and_label(role, name).focus();
+        page.settle();
+        page.harness.key_press(key);
+        page.settle();
+    }
+    assert_eq!(page.template("details"), "");
+}
