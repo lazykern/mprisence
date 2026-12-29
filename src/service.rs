@@ -80,12 +80,30 @@ pub fn exec_daemon() -> Result<(), String> {
     Err(format!("Could not start {}: {err}", daemon.display()))
 }
 
-pub async fn claim_bus_name() -> Option<Arc<SyncConnection>> {
+/// Whether this process may be the service.
+pub enum Claim {
+    Owner(Arc<SyncConnection>),
+    /// Another service has the name and is not on its way out.
+    Taken,
+    /// There is no bus to claim the name on.
+    NoBus,
+}
+
+impl Claim {
+    pub fn owner(self) -> Option<Arc<SyncConnection>> {
+        match self {
+            Self::Owner(conn) => Some(conn),
+            Self::Taken | Self::NoBus => None,
+        }
+    }
+}
+
+pub async fn claim_bus_name() -> Claim {
     let mut channel = match Channel::get_private(BusType::Session) {
         Ok(ch) => ch,
         Err(err) => {
             warn!("Failed to connect to session bus to claim {BUS_NAME}: {err}");
-            return None;
+            return Claim::NoBus;
         }
     };
     channel.set_watch_enabled(true);
@@ -106,19 +124,22 @@ pub async fn claim_bus_name() -> Option<Arc<SyncConnection>> {
             warn!("Lost session bus connection: {err}");
         }
     });
-    match conn.request_name(BUS_NAME, false, false, true).await {
-        Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => Some(conn),
-        Ok(_) => {
-            warn!("D-Bus name {BUS_NAME} is already taken by another instance");
-            res_handle.abort();
-            None
+    let deadline = Instant::now() + SETTLE_TIME;
+    let claim = loop {
+        match conn.request_name(BUS_NAME, false, false, true).await {
+            Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => {
+                return Claim::Owner(conn)
+            }
+            Ok(_) if Instant::now() >= deadline => break Claim::Taken,
+            Ok(_) => tokio::time::sleep(POLL_STEP).await,
+            Err(err) => {
+                warn!("Failed to claim D-Bus name {BUS_NAME}: {err}");
+                break Claim::NoBus;
+            }
         }
-        Err(err) => {
-            warn!("Failed to claim D-Bus name {BUS_NAME}: {err}");
-            res_handle.abort();
-            None
-        }
-    }
+    };
+    res_handle.abort();
+    claim
 }
 
 pub fn daemon_pid() -> Option<u32> {
@@ -291,6 +312,17 @@ pub(crate) fn stop_old_daemons() -> Result<bool, String> {
         thread::sleep(POLL_STEP);
     }
     Ok(!signalled.is_empty())
+}
+
+/// Two services would show two cards. A 1.11.1 does not know about the bus name, so it is
+/// the new one that has to act.
+pub(crate) async fn replace_old_daemons() {
+    match tokio::task::spawn_blocking(stop_old_daemons).await {
+        Ok(Ok(true)) => log::info!("Stopped an older mprisence that was still running"),
+        Ok(Ok(false)) => {}
+        Ok(Err(err)) => warn!("{err}"),
+        Err(err) => warn!("Could not look for an older mprisence: {err}"),
+    }
 }
 
 pub fn is_running() -> bool {

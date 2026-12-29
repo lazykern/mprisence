@@ -47,6 +47,7 @@ impl Service {
             let served = self
                 .runtime
                 .block_on(service::claim_bus_name())
+                .owner()
                 .expect("the service name on the private bus");
             let manager = Arc::new(ConfigManager::new_with_config(Config::default()));
             let _entered = self.runtime.enter();

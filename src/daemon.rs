@@ -25,9 +25,17 @@ pub async fn run_service() -> Result<(), error::Error> {
     player::stall::enable();
     config::initialize()?;
     let cfg_manager = config::get_config();
-    let dbus = service::claim_bus_name()
-        .await
-        .map(|conn| dbus_api::start_server(conn, cfg_manager.clone()));
+    let dbus = match service::claim_bus_name().await {
+        service::Claim::Owner(conn) => {
+            service::replace_old_daemons().await;
+            Some(dbus_api::start_server(conn, cfg_manager.clone()))
+        }
+        service::Claim::Taken => {
+            warn!("mprisence is already running, so this one stops");
+            return Ok(());
+        }
+        service::Claim::NoBus => None,
+    };
     let mut mprisence = Mprisence::new(dbus)?;
     mprisence.run().await?;
     Ok(())

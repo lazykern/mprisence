@@ -265,6 +265,7 @@ fn every_option_is_written_with_the_service_stopped_and_running() {
     std::fs::write(&config, "").unwrap();
     let served = runtime
         .block_on(service::claim_bus_name())
+        .owner()
         .expect("the service name on the private bus");
     let manager = Arc::new(ConfigManager::new_with_config(Config::default()));
     let _handle = runtime.block_on(async { dbus_api::start_server(served, manager) });
