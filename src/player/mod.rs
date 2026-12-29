@@ -228,29 +228,47 @@ pub fn is_browser_source(raw_bus_name: &str, identity: &str) -> bool {
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BridgedSource {
+    pub browser: String,
+    pub url: String,
+    pub title: Option<String>,
+}
+
 /// Pure: should this native browser bus be suppressed because it exposes the
-/// same URL as a live bridge player? `plasma` matches any browser because KDE's
-/// proxy cannot be attributed to a specific browser.
+/// same tab as a live bridge player? Matches by URL when the native player
+/// provides one, and falls back to trimmed non-empty title when it does not.
+/// `plasma` matches any browser because KDE's proxy cannot be attributed to a
+/// specific browser.
 pub fn should_suppress_native(
     canonical_bus_name: &str,
     native_url: Option<&str>,
-    bridged_sources: &[(String, String)],
+    native_title: Option<&str>,
+    bridged_sources: &[BridgedSource],
 ) -> bool {
-    let Some(native_url) = native_url.filter(|u| !u.is_empty()) else {
+    let Some(browser) = native_browser_of(canonical_bus_name) else {
         return false;
     };
+    let browser_matches = |bridged_browser: &str| browser == "plasma" || bridged_browser == browser;
 
-    match native_browser_of(canonical_bus_name) {
-        Some("plasma") => bridged_sources
+    if let Some(native_url) = native_url.filter(|u| !u.is_empty()) {
+        return bridged_sources
             .iter()
-            .any(|(_, bridged_url)| same_url_or_origin(native_url, bridged_url)),
-        Some(browser) => bridged_sources
-            .iter()
-            .any(|(bridged_browser, bridged_url)| {
-                bridged_browser == browser && same_url_or_origin(native_url, bridged_url)
-            }),
-        None => false,
+            .any(|src| browser_matches(&src.browser) && same_url_or_origin(native_url, &src.url));
     }
+
+    let Some(native_title) = native_title.map(str::trim).filter(|t| !t.is_empty()) else {
+        return false;
+    };
+    bridged_sources.iter().any(|src| {
+        browser_matches(&src.browser)
+            && src
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                == Some(native_title)
+    })
 }
 
 fn same_url_or_origin(a: &str, b: &str) -> bool {
@@ -1107,27 +1125,31 @@ mod bridge_tests {
         assert_eq!(native_browser_of("chromed"), None);
         assert_eq!(native_browser_of("spotify"), None);
 
-        let bridged_sources = [(
-            "firefox".to_string(),
-            "https://www.youtube.com/watch?v=abc".to_string(),
-        )];
+        let bridged_sources = [BridgedSource {
+            browser: "firefox".to_string(),
+            url: "https://www.youtube.com/watch?v=abc".to_string(),
+            title: Some("Sample Video".to_string()),
+        }];
 
         // firefox native bus suppressed only when it exposes a bridged URL
         assert!(should_suppress_native(
             "firefox.instance_1_5376",
             Some("https://www.youtube.com/watch?v=abc"),
+            None,
             &bridged_sources
         ));
         // firefox native bus kept when it exposes a different browser tab
         assert!(!should_suppress_native(
             "firefox.instance_1_5376",
             Some("https://soundcloud.com/discover"),
+            Some("Sample Video"),
             &bridged_sources
         ));
         // chromium native bus kept because chromium is not bridged
         assert!(!should_suppress_native(
             "chromium.instance_2",
             Some("https://www.youtube.com/watch?v=abc"),
+            None,
             &bridged_sources
         ));
 
@@ -1136,36 +1158,80 @@ mod bridge_tests {
         assert!(should_suppress_native(
             "plasma-browser-integration",
             Some("https://www.youtube.com/watch?v=abc"),
+            None,
             &bridged_sources
         ));
         assert!(!should_suppress_native(
             "plasma-browser-integration",
             Some("https://soundcloud.com/discover"),
+            None,
             &bridged_sources
         ));
         assert!(!should_suppress_native(
             "plasma-browser-integration",
             Some("https://x"),
+            None,
             &[]
         ));
 
-        let bridged_ytm = [(
-            "firefox".to_string(),
-            "https://music.youtube.com/watch?v=AifN-LMXZrM".to_string(),
-        )];
+        // Native browser without URL is suppressed when same browser bridge has same title
+        let bridged_chromium = [BridgedSource {
+            browser: "chromium".to_string(),
+            url: "https://custom.radio.test/live".to_string(),
+            title: Some("Custom Radio Show".to_string()),
+        }];
+        assert!(should_suppress_native(
+            "chromium.instance_9",
+            None,
+            Some("Custom Radio Show"),
+            &bridged_chromium
+        ));
+        assert!(!should_suppress_native(
+            "chromium.instance_9",
+            None,
+            Some("Different Track"),
+            &bridged_chromium
+        ));
+        assert!(!should_suppress_native(
+            "firefox.instance_9",
+            None,
+            Some("Custom Radio Show"),
+            &bridged_chromium
+        ));
+        assert!(!should_suppress_native(
+            "chromium.instance_9",
+            None,
+            Some("   "),
+            &bridged_chromium
+        ));
+        assert!(!should_suppress_native(
+            "chromium.instance_9",
+            None,
+            None,
+            &bridged_chromium
+        ));
+
+        let bridged_ytm = [BridgedSource {
+            browser: "firefox".to_string(),
+            url: "https://music.youtube.com/watch?v=AifN-LMXZrM".to_string(),
+            title: None,
+        }];
         assert!(should_suppress_native(
             "firefox.instance_1_26375",
             Some("https://music.youtube.com/watch?v=AifN-LMXZrM&list=RDAMVMjNQXAC9IVRw"),
+            None,
             &bridged_ytm
         ));
         assert!(should_suppress_native(
             "firefox.instance_1_26375",
             Some("https://www.youtube.com/watch?v=AifN-LMXZrM&list=foo"),
+            None,
             &bridged_ytm
         ));
         assert!(!should_suppress_native(
             "firefox.instance_1_26375",
             Some("https://music.youtube.com/watch?v=OtherVideoId"),
+            None,
             &bridged_ytm
         ));
     }

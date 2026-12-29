@@ -34,19 +34,14 @@
   <div class="row">
     <input type="checkbox" id="generic" />
     <div>
-      <label for="generic">Generic MPRIS for unsupported sites</label>
+      <label for="generic">Other websites</label>
       <div class="desc">
-        Publish a media player for any site using the page's
-        own Media Session data.
+        Let mprisence read playback info from websites that are not built in, using each page's own media session or audio element.
       </div>
       <div class="warn">
-        <strong>You might see duplicate players if your browser have MPRIS
-        integration enabled (one from mprisence, one from the browser).</strong> 
+        If the browser's built-in media player is enabled, you may still see a duplicate when a tab lacks matching title and address info.
         <div class="desc" style="margin-top:0.5rem">
-          To disable browser's MPRIS integraion:<br />Firefox: set <code>media.hardwaremediakeys.enabled = false</code> in
-          <code>about:config</code>.<br />
-          Chromium: launch with
-          <code>--disable-features=HardwareMediaKeyHandling,MediaSessionService</code>.
+          To turn it off: Firefox <code>media.hardwaremediakeys.enabled = false</code> in <code>about:config</code>; Chromium <code>--disable-features=HardwareMediaKeyHandling,MediaSessionService</code>.
         </div>
       </div>
       <div class="status" id="status"></div>

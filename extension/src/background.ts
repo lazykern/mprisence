@@ -230,8 +230,71 @@ function supportedMatches(): string[] {
   return chrome.runtime.getManifest().content_scripts?.[0]?.matches ?? [];
 }
 
-async function syncGenericRegistration(): Promise<void> {
-  if (!chrome.scripting?.registerContentScripts) return; // unsupported browser
+function matchPatternToRegex(pattern: string): RegExp {
+  const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+  return new RegExp(`^${escaped}$`);
+}
+
+function isSupportedTabUrl(url: string | undefined): boolean {
+  if (!url) return true;
+  if (!url.startsWith("http://") && !url.startsWith("https://")) return true;
+  return supportedMatches().some((p) => matchPatternToRegex(p).test(url));
+}
+
+async function injectIntoOpenTabs(): Promise<boolean> {
+  if (!chrome.scripting?.executeScript || !chrome.tabs?.query) return false;
+  const hasPerm = await chrome.permissions
+    .contains({ origins: ["<all_urls>"] })
+    .catch(() => false);
+  if (!hasPerm) return false;
+
+  try {
+    const tabs = await chrome.tabs.query({ url: ["http://*/*", "https://*/*"] });
+    let attempted = 0;
+    let succeeded = 0;
+    for (const tab of tabs) {
+      if (tab.id === undefined || isSupportedTabUrl(tab.url)) continue;
+      attempted += 1;
+      let tabOk = true;
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          files: ["content.js"],
+        });
+      } catch {
+        tabOk = false;
+      }
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          files: ["page-world.js"],
+          world: "MAIN",
+        });
+      } catch {
+        tabOk = false;
+      }
+      if (tabOk) succeeded += 1;
+    }
+    return attempted === 0 || succeeded > 0;
+  } catch (e: any) {
+    console.warn("[mprisence] open-tab injection failed:", e?.message ?? e);
+    return false;
+  }
+}
+
+let genericSyncChain: Promise<boolean> = Promise.resolve(false);
+
+function syncGenericRegistration(): Promise<boolean> {
+  const run = genericSyncChain.then(
+    () => syncGenericRegistrationOnce(),
+    () => syncGenericRegistrationOnce()
+  );
+  genericSyncChain = run;
+  return run;
+}
+
+async function syncGenericRegistrationOnce(): Promise<boolean> {
+  if (!chrome.scripting?.registerContentScripts) return false; // unsupported browser
   const enabled =
     (await chrome.storage.local.get("genericEnabled")).genericEnabled === true;
   const hasPerm = await chrome.permissions
@@ -270,8 +333,13 @@ async function syncGenericRegistration(): Promise<void> {
       });
       console.log("[mprisence] generic fallback unregistered");
     }
+    if (shouldRun) {
+      return await injectIntoOpenTabs();
+    }
+    return false;
   } catch (e: any) {
     console.warn("[mprisence] generic registration sync failed:", e?.message ?? e);
+    return false;
   }
 }
 
@@ -347,8 +415,13 @@ async function init(): Promise<void> {
   });
 
   chrome.runtime.onMessage.addListener(
-    (msg: ExtMessage, sender: chrome.runtime.MessageSender) => {
+    (msg: any, sender: chrome.runtime.MessageSender, sendResponse: (res?: any) => void) => {
+      if (msg?.type === "inject-generic") {
+        syncGenericRegistration().then((injected) => sendResponse({ injected }));
+        return true;
+      }
       onContentMessage(msg, sender);
+      return false;
     }
   );
 

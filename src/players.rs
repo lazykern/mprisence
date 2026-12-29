@@ -859,6 +859,24 @@ pub fn add_source(
             result.key
         ));
     }
+    if let Some(raw_website) = website {
+        let host = parse_website_host(raw_website)?;
+        let path = config_path();
+        let cfg = load_config_fresh(&path)?;
+        let live = discover_players(&cfg).map(|(l, _)| l).unwrap_or_default();
+        let site_seen = live.iter().any(|e| {
+            e.url
+                .as_deref()
+                .and_then(|u| parse_website_host(u).ok())
+                .is_some_and(|h| h == host)
+        });
+        if !site_seen {
+            return Ok(format!(
+                "{}\nMost websites also need the browser extension with \"Other websites\" turned on.",
+                result.message
+            ));
+        }
+    }
     Ok(result.message)
 }
 
