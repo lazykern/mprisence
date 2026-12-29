@@ -161,11 +161,104 @@ def expect_dbus_err(proxy, method, *args):
     raise AssertionError(f"expected D-Bus error for {method}{args!r}")
 
 
+def read_cpu_ticks(pid):
+    parts = Path(f"/proc/{pid}/stat").read_text().split()
+    return int(parts[13]) + int(parts[14])
+
+
+def test_killed_bus(daemon_bin):
+    """Run daemon on its own dbus-launch bus, SIGKILL the bus, verify CPU stays flat or it exits."""
+    bus_pid = None
+    daemon = None
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        for sub in ("cfg/mprisence", "rt", "cache"):
+            (root / sub).mkdir(parents=True, mode=0o700)
+        (root / "cfg/mprisence/config.toml").write_text("[cover.provider]\nprovider = []\n")
+        launched = subprocess.run(
+            ["dbus-launch", "--sh-syntax"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        bus_env = {}
+        for line in launched.stdout.splitlines():
+            line = line.strip()
+            if "=" in line and not line.startswith("export "):
+                k, v = line.split("=", 1)
+                bus_env[k] = v.rstrip(";").strip("'\"")
+        bus_pid = int(bus_env["DBUS_SESSION_BUS_PID"])
+        bus_addr = bus_env["DBUS_SESSION_BUS_ADDRESS"]
+        env = dict(
+            os.environ,
+            DBUS_SESSION_BUS_ADDRESS=bus_addr,
+            DBUS_SESSION_BUS_PID=str(bus_pid),
+            XDG_CONFIG_HOME=str(root / "cfg"),
+            XDG_RUNTIME_DIR=str(root / "rt"),
+            XDG_CACHE_HOME=str(root / "cache"),
+            RUST_LOG="mprisence=warn",
+        )
+        err_path = root / "lostbus.log"
+        err_file = open(err_path, "w+")
+        try:
+            daemon = subprocess.Popen(
+                [str(daemon_bin)],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=err_file,
+                text=True,
+            )
+            conn = dbus.bus.BusConnection(bus_addr)
+            conn.set_exit_on_disconnect(False)
+            try:
+                wait_for(lambda: conn.name_has_owner(BUS_NAME), "private bus owner", timeout=6.0)
+            finally:
+                conn.close()
+
+            os.kill(bus_pid, signal.SIGKILL)
+            bus_pid = None
+            time.sleep(0.5)
+            if daemon.poll() is None:
+                c0 = read_cpu_ticks(daemon.pid)
+                time.sleep(2.0)
+                if daemon.poll() is None:
+                    c1 = read_cpu_ticks(daemon.pid)
+                    delta = c1 - c0
+                    assert delta <= 5, f"daemon burned CPU after bus died: {delta} ticks in 2s"
+        finally:
+            if daemon is not None and daemon.poll() is None:
+                daemon.send_signal(signal.SIGTERM)
+                try:
+                    daemon.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    daemon.kill()
+                    daemon.wait(timeout=5)
+            if bus_pid is not None:
+                try:
+                    os.kill(bus_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            err_file.flush()
+            err_file.close()
+        log = err_path.read_text()
+        assert "Lost session bus connection" in log, f"missing disconnect warning in log:\n{log}"
+    print("PASS: killed private bus leaves CPU flat (or exits) with single warning")
+
+
 def main():
     cli_bin = Path(sys.argv[1]).resolve()
     daemon_bin = Path(sys.argv[2]).resolve()
     loop = GLib.MainLoop()
     threading.Thread(target=loop.run, daemon=True).start()
+
+    lostbus_err = []
+    def run_lostbus():
+        try:
+            test_killed_bus(daemon_bin)
+        except BaseException as exc:
+            lostbus_err.append(exc)
+    lostbus_thread = threading.Thread(target=run_lostbus, daemon=True)
+    lostbus_thread.start()
 
     try:
         with tempfile.TemporaryDirectory() as d:
@@ -251,33 +344,22 @@ def main():
                 assert prev_live["lines"][0]["text"] == "DBus Test Song - VLC Media Player", prev_live
 
                 # Drain signals, verify NO per-second Changed("state") for position,
-                # and verify voluntary_ctxt_switches on mprisence-dbus stays flat while idle.
+                # and verify daemon CPU stays flat while idle.
                 pos1 = act["position_ms"]
                 time.sleep(0.25)
                 while not changed.empty():
                     changed.get_nowait()
-                dbus_tid = None
-                for tdir in Path(f"/proc/{proc.pid}/task").iterdir():
-                    if (tdir / "comm").read_text().strip() == "mprisence-dbus":
-                        dbus_tid = tdir.name
-                        break
-                assert dbus_tid is not None, "mprisence-dbus thread not found"
-                def read_vcs(tid):
-                    for ln in Path(f"/proc/{tid}/status").read_text().splitlines():
-                        if ln.startswith("voluntary_ctxt_switches:"):
-                            return int(ln.split()[1])
-                    raise AssertionError("voluntary_ctxt_switches missing")
-                vcs_before = read_vcs(dbus_tid)
-                time.sleep(3.0)
-                vcs_after = read_vcs(dbus_tid)
-                assert vcs_after == vcs_before, f"mprisence-dbus woke while idle: {vcs_before} -> {vcs_after}"
+                cpu_before = read_cpu_ticks(proc.pid)
+                time.sleep(2.0)
+                cpu_after = read_cpu_ticks(proc.pid)
+                assert cpu_after - cpu_before <= 5, f"daemon burned CPU while idle: {cpu_before} -> {cpu_after}"
                 state_sigs = []
                 while not changed.empty():
                     state_sigs.append(changed.get_nowait())
                 assert "state" not in state_sigs, f"unexpected per-second state signals: {state_sigs}"
                 pos2 = call_json(p, "GetState")["activities"][0]["position_ms"]
                 assert pos2 > pos1, (pos1, pos2)
-                print("PASS: GetState, live position without signal spam, idle thread flat, PreviewText")
+                print("PASS: GetState, live position without signal spam, idle CPU flat, PreviewText")
 
                 # 3b. Changed("state") on track change and Changed("settings") on hand edit
                 # with NO method calls while waiting.
@@ -528,7 +610,7 @@ def main():
                 cfg_path.chmod(0o644)
                 print("PASS: broken config error reporting and read-only config")
 
-                # 10. Caller that never reads replies + Discord disconnect
+                # 10. Caller that never reads replies + large messages + bursts + Discord disconnect
                 raw_conn = dbus.bus.BusConnection(os.environ["DBUS_SESSION_BUS_ADDRESS"])
                 for _ in range(5):
                     m = dbus.lowlevel.MethodCallMessage(BUS_NAME, OBJ_PATH, IFACE, "GetState")
@@ -537,6 +619,45 @@ def main():
                 # Another client still gets replies immediately
                 assert call_json(p, "GetState")["discord_connected"] is True
                 raw_conn.close()
+
+                for size in (5_000, 100_000, 400_000):
+                    t0 = time.monotonic()
+                    res = json.loads(str(p.PreviewText(dbus.Array(["x" * size], signature="s"), timeout=2)))
+                    dt = time.monotonic() - t0
+                    assert dt < 2.0, f"PreviewText({size}) took {dt:.2f}s"
+                    assert res["format"] == 1 and len(res["lines"][0]["text"]) == size
+                print("PASS: PreviewText large messages (5 KB, 100 KB, 400 KB)")
+
+                for rnd in range(2):
+                    lock = threading.Lock()
+                    done = [0, 0]
+                    def on_ok(*_a):
+                        with lock:
+                            done[0] += 1
+                    def on_err(*_a):
+                        with lock:
+                            done[1] += 1
+                    t0 = time.monotonic()
+                    for i in range(145):
+                        p.GetState(reply_handler=on_ok, error_handler=on_err, timeout=10)
+                        p.PreviewText(
+                            dbus.Array(["y" * 300], signature="s"),
+                            reply_handler=on_ok,
+                            error_handler=on_err,
+                            timeout=10,
+                        )
+                    for _ in range(10):
+                        p.GetPlayers(reply_handler=on_ok, error_handler=on_err, timeout=10)
+                    while True:
+                        with lock:
+                            total = done[0] + done[1]
+                        if total >= 300 or time.monotonic() - t0 >= 10.0:
+                            break
+                        time.sleep(0.02)
+                    dt = time.monotonic() - t0
+                    assert done == [300, 0], f"burst {rnd} failed after {dt:.2f}s: ok/err={done}"
+                    assert call_json(p, "GetState")["discord_connected"] is True
+                print("PASS: 2x 300-call mixed bursts + follow-up GetState")
 
                 sock.close()
                 sock = None
@@ -598,7 +719,10 @@ def main():
                 dp.wait(timeout=5)
             print("PASS: interval=0 and fallback_poll_interval=0 do not panic")
     finally:
+        lostbus_thread.join(timeout=15)
         loop.quit()
+    if lostbus_err:
+        raise lostbus_err[0]
 
 
 def s_ok(st):

@@ -390,19 +390,19 @@ fn validate_setting_value(path: &[String], value: &Value) -> Result<(), String> 
                 let p = item
                     .as_str()
                     .ok_or_else(|| format!("{joined} must contain only text patterns."))?;
-                validate_pattern(p)?;
+                validate_pattern(p).map_err(|e| format!("{joined}: {e}"))?;
             }
         }
         ["player" | "web_player", key, field] => {
             if *segs[0] == *"player" {
-                validate_pattern(key)?;
+                validate_pattern(key).map_err(|e| format!("{joined}: {e}"))?;
             }
             match *field {
                 "match_pattern" => {
                     let p = value
                         .as_str()
                         .ok_or_else(|| format!("{joined} must be a text pattern."))?;
-                    validate_pattern(p)?;
+                    validate_pattern(p).map_err(|e| format!("{joined}: {e}"))?;
                 }
                 "match_patterns" => {
                     let arr = value
@@ -412,7 +412,7 @@ fn validate_setting_value(path: &[String], value: &Value) -> Result<(), String> 
                         let p = item
                             .as_str()
                             .ok_or_else(|| format!("{joined} must contain only text patterns."))?;
-                        validate_pattern(p)?;
+                        validate_pattern(p).map_err(|e| format!("{joined}: {e}"))?;
                     }
                 }
                 _ => {}

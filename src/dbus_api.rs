@@ -1,29 +1,20 @@
 use std::{
-    cell::RefCell,
-    collections::HashMap,
     fs,
-    os::unix::io::{AsRawFd, RawFd},
     path::Path,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        mpsc, Arc,
-    },
+    sync::{mpsc, Arc},
     thread,
-    time::Duration,
 };
 
 use dbus::{
-    blocking::SyncConnection,
-    channel::Sender,
+    channel::{MatchingReceiver, Sender},
+    nonblock::SyncConnection,
     strings::{Interface, Member, Path as DbusPath},
     Message,
 };
 use dbus_crossroads::{Crossroads, MethodErr};
-use log::warn;
 use parking_lot::Mutex;
 use serde::Serialize;
-use tokio::io::{unix::AsyncFd, Interest};
-use tokio::sync::mpsc as tmpsc;
+use tokio::sync::oneshot;
 
 use crate::{
     config::{
@@ -77,26 +68,14 @@ struct SharedState {
     preview_context: Option<RenderContext>,
 }
 
-enum WakeMsg {
-    Signal(&'static str),
-    Reply(u64, Result<String, String>),
-}
-
 enum WriteOp {
     SetPlayerShown(String, bool),
     AddPlayer(String, String, String),
 }
 
-struct WatchFd(RawFd);
-impl AsRawFd for WatchFd {
-    fn as_raw_fd(&self) -> RawFd {
-        self.0
-    }
-}
-
 #[derive(Clone)]
 pub struct DbusHandle {
-    wake_tx: tmpsc::UnboundedSender<WakeMsg>,
+    conn: Arc<SyncConnection>,
     shared: Arc<Mutex<SharedState>>,
 }
 
@@ -182,7 +161,13 @@ fn msg_json(message: &str) -> Result<String, String> {
 
 impl DbusHandle {
     pub fn emit_changed(&self, what: &'static str) {
-        let _ = self.wake_tx.send(WakeMsg::Signal(what));
+        let sig = Message::signal(
+            &DbusPath::from(OBJECT_PATH),
+            &Interface::from(INTERFACE_NAME),
+            &Member::from("Changed"),
+        )
+        .append1(what);
+        let _ = self.conn.send(sig);
     }
 
     pub fn update_state(
@@ -245,21 +230,7 @@ impl DbusHandle {
     }
 }
 
-thread_local! {
-    static PENDING: RefCell<HashMap<u64, Message>> = RefCell::new(HashMap::new());
-}
-
-fn stash_request(next_id: &AtomicU64, ctx: dbus_crossroads::Context) -> Option<u64> {
-    let mut msg = ctx.message().duplicate().ok()?;
-    if let Some(serial) = ctx.message().get_serial() {
-        msg.set_serial(serial);
-    }
-    let req_id = next_id.fetch_add(1, Ordering::Relaxed);
-    PENDING.with(|m| m.borrow_mut().insert(req_id, msg));
-    Some(req_id)
-}
-
-pub fn start_server(conn: SyncConnection) -> DbusHandle {
+pub fn start_server(conn: Arc<SyncConnection>) -> DbusHandle {
     let path = config_path();
     let mut initial = SharedState {
         config_path: path.display().to_string(),
@@ -274,18 +245,16 @@ pub fn start_server(conn: SyncConnection) -> DbusHandle {
         serde_json::to_string(&build_state_output(&initial, false)).unwrap_or_default();
 
     let shared = Arc::new(Mutex::new(initial));
-    let (wake_tx, mut wake_rx) = tmpsc::unbounded_channel::<WakeMsg>();
     let handle = DbusHandle {
-        wake_tx: wake_tx.clone(),
+        conn: conn.clone(),
         shared: shared.clone(),
     };
 
-    let (players_tx, players_rx) = mpsc::channel::<u64>();
-    let players_wake = wake_tx.clone();
+    let (players_tx, players_rx) = mpsc::channel::<oneshot::Sender<Result<String, String>>>();
     let _ = thread::Builder::new()
         .name("mprisence-dbus-players".to_string())
         .spawn(move || {
-            while let Ok(req_id) = players_rx.recv() {
+            while let Ok(reply) = players_rx.recv() {
                 let res = (|| -> Result<String, String> {
                     let p = config_path();
                     let cfg = load_config_fresh(&p)?;
@@ -296,16 +265,16 @@ pub fn start_server(conn: SyncConnection) -> DbusHandle {
                     };
                     serde_json::to_string(&out).map_err(|e| e.to_string())
                 })();
-                let _ = players_wake.send(WakeMsg::Reply(req_id, res));
+                let _ = reply.send(res);
             }
         });
 
-    let (writes_tx, writes_rx) = mpsc::channel::<(u64, WriteOp)>();
-    let writes_wake = wake_tx;
+    let (writes_tx, writes_rx) =
+        mpsc::channel::<(WriteOp, oneshot::Sender<Result<String, String>>)>();
     let _ = thread::Builder::new()
         .name("mprisence-dbus-writes".to_string())
         .spawn(move || {
-            while let Ok((req_id, op)) = writes_rx.recv() {
+            while let Ok((op, reply)) = writes_rx.recv() {
                 let res = match op {
                     WriteOp::SetPlayerShown(id, shown) => {
                         players::set_player_enabled(&id, shown).and_then(|m| msg_json(&m))
@@ -317,209 +286,158 @@ pub fn start_server(conn: SyncConnection) -> DbusHandle {
                     }
                     .and_then(|m| msg_json(&m)),
                 };
-                let _ = writes_wake.send(WakeMsg::Reply(req_id, res));
+                let _ = reply.send(res);
             }
         });
 
-    let server_shared = shared;
-    let _ = thread::Builder::new()
-        .name("mprisence-dbus".to_string())
-        .spawn(move || {
-            let next_id = Arc::new(AtomicU64::new(1));
+    let mut cr = Crossroads::new();
+    cr.set_async_support(Some((
+        conn.clone(),
+        Box::new(|x| {
+            tokio::spawn(x);
+        }),
+    )));
 
-            let mut cr = Crossroads::new();
-            let iface = cr.register(INTERFACE_NAME, |b| {
-                b.signal::<(String,), _>("Changed", ("what",));
+    let iface = cr.register(INTERFACE_NAME, |b| {
+        b.signal::<(String,), _>("Changed", ("what",));
 
-                let st = server_shared.clone();
-                b.method("GetState", (), ("json",), move |_, _, (): ()| {
-                    let guard = st.lock();
-                    let json = serde_json::to_string(&build_state_output(&guard, true))
-                        .map_err(|e| json_err(e.to_string()))?;
-                    Ok((json,))
-                });
-
-                let next_p = next_id.clone();
-                let ptx = players_tx;
-                b.method_with_cr_custom::<(), (String,), _, _>(
-                    "GetPlayers",
-                    (),
-                    ("json",),
-                    move |ctx, _, (): ()| {
-                        if let Some(id) = stash_request(&next_p, ctx) {
-                            let _ = ptx.send(id);
-                        }
-                        None
-                    },
-                );
-
-                b.method("GetSettings", (), ("json",), |_, _, (): ()| {
-                    let out = settings::get_settings(&config_path()).map_err(json_err)?;
-                    let json = serde_json::to_string(&out).map_err(|e| json_err(e.to_string()))?;
-                    Ok((json,))
-                });
-
-                b.method(
-                    "SetSetting",
-                    ("path", "value"),
-                    ("json",),
-                    |_, _, (path, value): (Vec<String>, String)| {
-                        settings::set_setting(&config_path(), &path, &value).map_err(json_err)?;
-                        Ok((ok_json(),))
-                    },
-                );
-
-                b.method(
-                    "ResetSetting",
-                    ("path",),
-                    ("json",),
-                    |_, _, (path,): (Vec<String>,)| {
-                        settings::reset_setting(&config_path(), &path).map_err(json_err)?;
-                        Ok((ok_json(),))
-                    },
-                );
-
-                let next_s = next_id.clone();
-                let wtx_s = writes_tx.clone();
-                b.method_with_cr_custom::<(String, bool), (String,), _, _>(
-                    "SetPlayerShown",
-                    ("id", "shown"),
-                    ("json",),
-                    move |ctx, _, (id, shown): (String, bool)| {
-                        if let Some(req_id) = stash_request(&next_s, ctx) {
-                            let _ = wtx_s.send((req_id, WriteOp::SetPlayerShown(id, shown)));
-                        }
-                        None
-                    },
-                );
-
-                let next_a = next_id.clone();
-                let wtx_a = writes_tx;
-                b.method_with_cr_custom::<(String, String, String), (String,), _, _>(
-                    "AddPlayer",
-                    ("name", "kind", "target"),
-                    ("json",),
-                    move |ctx, _, (name, kind, target): (String, String, String)| {
-                        if let Some(req_id) = stash_request(&next_a, ctx) {
-                            let _ = wtx_a.send((req_id, WriteOp::AddPlayer(name, kind, target)));
-                        }
-                        None
-                    },
-                );
-
-                b.method(
-                    "RemoveEntry",
-                    ("kind", "key"),
-                    ("json",),
-                    |_, _, (kind, key): (String, String)| {
-                        players::remove_entry(&kind, &key).map_err(json_err)?;
-                        Ok((ok_json(),))
-                    },
-                );
-
-                let st_prev = server_shared.clone();
-                b.method(
-                    "PreviewText",
-                    ("lines",),
-                    ("json",),
-                    move |_, _, (lines,): (Vec<String>,)| {
-                        let ctx = st_prev
-                            .lock()
-                            .preview_context
-                            .clone()
-                            .unwrap_or_else(template::sample_context);
-                        #[derive(Serialize)]
-                        struct Out {
-                            format: u8,
-                            lines: Vec<template::PreviewLine>,
-                        }
-                        let out = Out {
-                            format: 1,
-                            lines: template::render_preview_lines(&lines, &ctx),
-                        };
-                        let json =
-                            serde_json::to_string(&out).map_err(|e| json_err(e.to_string()))?;
-                        Ok((json,))
-                    },
-                );
-            });
-
-            cr.insert(OBJECT_PATH, &[iface], ());
-            let rt = match tokio::runtime::Builder::new_current_thread()
-                .enable_io()
-                .build()
-            {
-                Ok(rt) => rt,
-                Err(err) => {
-                    warn!("Failed to start D-Bus interface runtime: {err}");
-                    return;
-                }
-            };
-            let fd = conn.channel().watch().fd;
-            rt.block_on(async move {
-                let Ok(async_fd) = AsyncFd::with_interest(WatchFd(fd), Interest::READABLE) else {
-                    warn!("Failed to watch D-Bus socket descriptor");
-                    return;
-                };
-                let _ = conn.channel().read_write(Some(Duration::ZERO));
-                while let Some(msg) = conn.channel().pop_message() {
-                    let _ = cr.handle_message(msg, &conn);
-                }
-                conn.channel().flush();
-                loop {
-                    let interest = if conn.channel().watch().write {
-                        Interest::READABLE | Interest::WRITABLE
-                    } else {
-                        Interest::READABLE
-                    };
-                    tokio::select! {
-                        ready = async_fd.ready(interest) => {
-                            let Ok(mut guard) = ready else {
-                                break;
-                            };
-                            guard.clear_ready();
-                            let _ = conn.channel().read_write(Some(Duration::ZERO));
-                            while let Some(msg) = conn.channel().pop_message() {
-                                let _ = cr.handle_message(msg, &conn);
-                            }
-                            conn.channel().flush();
-                        }
-                        msg = wake_rx.recv() => {
-                            let Some(ev) = msg else { break; };
-                            match ev {
-                                WakeMsg::Signal(what) => {
-                                    let sig = Message::signal(
-                                        &DbusPath::from(OBJECT_PATH),
-                                        &Interface::from(INTERFACE_NAME),
-                                        &Member::from("Changed"),
-                                    )
-                                    .append1(what);
-                                    let _ = conn.send(sig);
-                                }
-                                WakeMsg::Reply(req_id, res) => {
-                                    let reply_to = PENDING.with(|m| m.borrow_mut().remove(&req_id));
-                                    if let Some(reply_to) = reply_to {
-                                        let out = match res {
-                                            Ok(json) => reply_to.method_return().append1(json),
-                                            Err(err) => {
-                                                let cmsg = std::ffi::CString::new(err.replace('\0', ""))
-                                                    .unwrap_or_default();
-                                                reply_to.error(
-                                                    &"org.freedesktop.DBus.Error.Failed".into(),
-                                                    &cmsg,
-                                                )
-                                            }
-                                        };
-                                        let _ = conn.send(out);
-                                    }
-                                }
-                            }
-                            conn.channel().flush();
-                        }
-                    }
-                }
-            });
+        let st = shared.clone();
+        b.method("GetState", (), ("json",), move |_, _, (): ()| {
+            let guard = st.lock();
+            let json = serde_json::to_string(&build_state_output(&guard, true))
+                .map_err(|e| json_err(e.to_string()))?;
+            Ok((json,))
         });
+
+        let ptx = players_tx;
+        b.method_with_cr_async("GetPlayers", (), ("json",), move |mut ctx, _, (): ()| {
+            let (tx, rx) = oneshot::channel();
+            let send_res = ptx.send(tx);
+            async move {
+                if send_res.is_err() {
+                    return ctx.reply(Err(json_err("Player worker stopped.".to_string())));
+                }
+                let res = rx
+                    .await
+                    .map_err(|_| json_err("Player worker stopped.".to_string()))
+                    .and_then(|r| r.map(|j| (j,)).map_err(json_err));
+                ctx.reply(res)
+            }
+        });
+
+        b.method("GetSettings", (), ("json",), |_, _, (): ()| {
+            let out = settings::get_settings(&config_path()).map_err(json_err)?;
+            let json = serde_json::to_string(&out).map_err(|e| json_err(e.to_string()))?;
+            Ok((json,))
+        });
+
+        b.method(
+            "SetSetting",
+            ("path", "value"),
+            ("json",),
+            |_, _, (path, value): (Vec<String>, String)| {
+                settings::set_setting(&config_path(), &path, &value).map_err(json_err)?;
+                Ok((ok_json(),))
+            },
+        );
+
+        b.method(
+            "ResetSetting",
+            ("path",),
+            ("json",),
+            |_, _, (path,): (Vec<String>,)| {
+                settings::reset_setting(&config_path(), &path).map_err(json_err)?;
+                Ok((ok_json(),))
+            },
+        );
+
+        let wtx_s = writes_tx.clone();
+        b.method_with_cr_async(
+            "SetPlayerShown",
+            ("id", "shown"),
+            ("json",),
+            move |mut ctx, _, (id, shown): (String, bool)| {
+                let (tx, rx) = oneshot::channel();
+                let send_res = wtx_s.send((WriteOp::SetPlayerShown(id, shown), tx));
+                async move {
+                    if send_res.is_err() {
+                        return ctx.reply(Err(json_err("Write worker stopped.".to_string())));
+                    }
+                    let res = rx
+                        .await
+                        .map_err(|_| json_err("Write worker stopped.".to_string()))
+                        .and_then(|r| r.map(|j| (j,)).map_err(json_err));
+                    ctx.reply(res)
+                }
+            },
+        );
+
+        let wtx_a = writes_tx;
+        b.method_with_cr_async(
+            "AddPlayer",
+            ("name", "kind", "target"),
+            ("json",),
+            move |mut ctx, _, (name, kind, target): (String, String, String)| {
+                let (tx, rx) = oneshot::channel();
+                let send_res = wtx_a.send((WriteOp::AddPlayer(name, kind, target), tx));
+                async move {
+                    if send_res.is_err() {
+                        return ctx.reply(Err(json_err("Write worker stopped.".to_string())));
+                    }
+                    let res = rx
+                        .await
+                        .map_err(|_| json_err("Write worker stopped.".to_string()))
+                        .and_then(|r| r.map(|j| (j,)).map_err(json_err));
+                    ctx.reply(res)
+                }
+            },
+        );
+
+        b.method(
+            "RemoveEntry",
+            ("kind", "key"),
+            ("json",),
+            |_, _, (kind, key): (String, String)| {
+                players::remove_entry(&kind, &key).map_err(json_err)?;
+                Ok((ok_json(),))
+            },
+        );
+
+        let st_prev = shared.clone();
+        b.method(
+            "PreviewText",
+            ("lines",),
+            ("json",),
+            move |_, _, (lines,): (Vec<String>,)| {
+                let ctx = st_prev
+                    .lock()
+                    .preview_context
+                    .clone()
+                    .unwrap_or_else(template::sample_context);
+                #[derive(Serialize)]
+                struct Out {
+                    format: u8,
+                    lines: Vec<template::PreviewLine>,
+                }
+                let out = Out {
+                    format: 1,
+                    lines: template::render_preview_lines(&lines, &ctx),
+                };
+                let json = serde_json::to_string(&out).map_err(|e| json_err(e.to_string()))?;
+                Ok((json,))
+            },
+        );
+    });
+
+    cr.insert(OBJECT_PATH, &[iface], ());
+    let cr = Mutex::new(cr);
+    conn.start_receive(
+        dbus::message::MatchRule::new_method_call(),
+        Box::new(move |msg, conn| {
+            let _ = cr.lock().handle_message(msg, conn);
+            true
+        }),
+    );
 
     handle
 }

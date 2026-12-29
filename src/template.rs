@@ -92,8 +92,15 @@ pub fn validate_template(source: &str) -> Result<(), String> {
     let mut hb = Handlebars::new();
     hb.register_escape_fn(no_escape);
     register_template_helpers(&mut hb);
-    hb.register_template_string("preview", source)
-        .map_err(|e| e.to_string())
+    hb.register_template_string("preview", source).map_err(|e| {
+        let pos = match e.pos() {
+            Some((l, c)) => format!("line {l}, column {c}"),
+            None => "syntax error".to_string(),
+        };
+        let reason = e.reason().to_string();
+        let first = reason.lines().next().unwrap_or("invalid syntax").trim();
+        format!("{pos}: {first}")
+    })
 }
 
 pub fn render_preview_lines(lines: &[String], context: &RenderContext) -> Vec<PreviewLine> {

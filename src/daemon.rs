@@ -23,7 +23,7 @@ use tokio::sync::{mpsc, Notify};
 pub async fn run_service() -> Result<(), error::Error> {
     info!("Starting mprisence");
     config::initialize()?;
-    let dbus = service::claim_bus_name().map(dbus_api::start_server);
+    let dbus = service::claim_bus_name().await.map(dbus_api::start_server);
     let mut mprisence = Mprisence::new(dbus)?;
     mprisence.run().await?;
     Ok(())
