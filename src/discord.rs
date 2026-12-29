@@ -1,6 +1,8 @@
 #[cfg(unix)]
-use discord_rich_presence::{error::Error as IpcError, DiscordIpc};
-use log::{debug, trace};
+use discord_rich_presence::{activity::Activity, error::Error as IpcError, DiscordIpc};
+use log::{debug, trace, warn};
+#[cfg(unix)]
+use serde_json::{json, Value};
 #[cfg(unix)]
 use std::io::{Read, Write};
 #[cfg(unix)]
@@ -11,7 +13,254 @@ use std::path::{Path, PathBuf};
 
 use std::env;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
+use std::sync::{Arc, Mutex};
+#[cfg(unix)]
+use std::thread::{self, JoinHandle};
+#[cfg(unix)]
+use std::time::Duration;
 use std::time::SystemTime;
+
+#[cfg(unix)]
+const MAX_IPC_FRAME_LEN: usize = 64 * 1024;
+#[cfg(unix)]
+const REPLY_READ_TIMEOUT: Duration = Duration::from_millis(250);
+#[cfg(unix)]
+const MAX_REFUSAL_REASON_UTF16: usize = 200;
+
+/// Latest Discord response to `SET_ACTIVITY` on a player's IPC connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiscordActivityStatus {
+    Waiting,
+    Accepted,
+    Refused(String),
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct ReplyState {
+    latest_nonce: Option<String>,
+    status: DiscordActivityStatus,
+    last_logged_refusal: Option<String>,
+    next_seq: u64,
+}
+
+#[cfg(unix)]
+impl Default for ReplyState {
+    fn default() -> Self {
+        Self {
+            latest_nonce: None,
+            status: DiscordActivityStatus::Waiting,
+            last_logged_refusal: None,
+            next_seq: 1,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl ReplyState {
+    fn begin_activity(&mut self) -> String {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        let nonce = format!("mprisence-{}-{seq}", std::process::id());
+        self.latest_nonce = Some(nonce.clone());
+        self.status = DiscordActivityStatus::Waiting;
+        nonce
+    }
+
+    fn clear_pending(&mut self) {
+        self.latest_nonce = None;
+        self.status = DiscordActivityStatus::Waiting;
+    }
+
+    fn reset(&mut self) {
+        self.latest_nonce = None;
+        self.status = DiscordActivityStatus::Waiting;
+        self.last_logged_refusal = None;
+    }
+
+    fn record_reply(&mut self, nonce: Option<String>, result: Result<(), String>) {
+        match result {
+            Ok(()) => {
+                if nonce.is_some() && nonce.as_deref() == self.latest_nonce.as_deref() {
+                    self.status = DiscordActivityStatus::Accepted;
+                    self.last_logged_refusal = None;
+                }
+            }
+            Err(reason) => {
+                let matches = match nonce.as_deref() {
+                    Some(n) => self.latest_nonce.as_deref() == Some(n),
+                    None => self.latest_nonce.is_some(),
+                };
+                if !matches {
+                    return;
+                }
+                self.status = DiscordActivityStatus::Refused(reason.clone());
+                if self.last_logged_refusal.as_deref() != Some(reason.as_str()) {
+                    warn!("Discord refused activity update: {}", reason);
+                    self.last_logged_refusal = Some(reason);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn clean_single_line(raw: &str, max_utf16: usize) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return "unknown error".to_string();
+    }
+    if collapsed.encode_utf16().count() <= max_utf16 {
+        return collapsed;
+    }
+    let budget = max_utf16.saturating_sub(1);
+    let mut used = 0;
+    let mut end = 0;
+    for (idx, ch) in collapsed.char_indices() {
+        let width = ch.len_utf16();
+        if used + width > budget {
+            break;
+        }
+        used += width;
+        end = idx + ch.len_utf8();
+    }
+    format!("{}…", &collapsed[..end])
+}
+
+#[cfg(unix)]
+fn clean_refusal_reason(payload: &Value) -> String {
+    let data = payload.get("data");
+    let code = data.and_then(|d| d.get("code")).and_then(|c| match c {
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        _ => None,
+    });
+    let message = data
+        .and_then(|d| d.get("message"))
+        .and_then(Value::as_str)
+        .or_else(|| payload.get("message").and_then(Value::as_str))
+        .unwrap_or("");
+    let raw = match (code, message.trim().is_empty()) {
+        (Some(code), false) => format!("code {code}: {message}"),
+        (Some(code), true) => format!("code {code}"),
+        (None, false) => message.to_string(),
+        (None, true) => "unknown error".to_string(),
+    };
+    clean_single_line(&raw, MAX_REFUSAL_REASON_UTF16)
+}
+
+#[cfg(unix)]
+fn parse_activity_reply(payload: &Value) -> Option<(Option<String>, Result<(), String>)> {
+    let cmd = payload.get("cmd").and_then(Value::as_str);
+    if cmd.is_some_and(|c| c != "SET_ACTIVITY") {
+        return None;
+    }
+    let nonce = payload
+        .get("nonce")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if payload.get("evt").and_then(Value::as_str) == Some("ERROR") {
+        return Some((nonce, Err(clean_refusal_reason(payload))));
+    }
+    if cmd == Some("SET_ACTIVITY") && nonce.is_some() {
+        return Some((nonce, Ok(())));
+    }
+    None
+}
+
+#[cfg(unix)]
+fn read_exact_stoppable(
+    stream: &mut UnixStream,
+    buf: &mut [u8],
+    stop: &AtomicBool,
+) -> std::io::Result<bool> {
+    let mut offset = 0;
+    while offset < buf.len() {
+        if stop.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        match stream.read(&mut buf[offset..]) {
+            Ok(0) => return Ok(false),
+            Ok(n) => offset += n,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(unix)]
+fn spawn_reply_reader(
+    mut stream: UnixStream,
+    stop: Arc<AtomicBool>,
+    reply_state: Arc<Mutex<ReplyState>>,
+) -> Option<JoinHandle<()>> {
+    if let Err(err) = stream.set_read_timeout(Some(REPLY_READ_TIMEOUT)) {
+        debug!("Failed to set read timeout on Discord IPC socket: {}", err);
+        return None;
+    }
+    Some(thread::spawn(move || {
+        let mut header = [0u8; 8];
+        while !stop.load(Ordering::Acquire) {
+            match read_exact_stoppable(&mut stream, &mut header, &stop) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(err) => {
+                    debug!("Discord IPC reply reader stopped: {}", err);
+                    break;
+                }
+            }
+            let opcode = u32::from_le_bytes(header[0..4].try_into().unwrap());
+            let length = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+            if length > MAX_IPC_FRAME_LEN {
+                warn!(
+                    "Stopping Discord IPC reply reader: oversized frame ({} bytes)",
+                    length
+                );
+                break;
+            }
+            let mut body = vec![0u8; length];
+            match read_exact_stoppable(&mut stream, &mut body, &stop) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(err) => {
+                    debug!(
+                        "Discord IPC reply reader stopped while reading body: {}",
+                        err
+                    );
+                    break;
+                }
+            }
+            if opcode == 2 {
+                debug!("Discord IPC sent close frame");
+                break;
+            }
+            if opcode != 1 {
+                continue;
+            }
+            match serde_json::from_slice::<Value>(&body) {
+                Ok(payload) => {
+                    if let Some((nonce, result)) = parse_activity_reply(&payload) {
+                        if let Ok(mut state) = reply_state.lock() {
+                            state.record_reply(nonce, result);
+                        }
+                    }
+                }
+                Err(err) => debug!("Ignoring malformed Discord IPC reply: {}", err),
+            }
+        }
+    }))
+}
 
 static DISCORD_CONNECTION_ERROR_LOGGED: AtomicBool = AtomicBool::new(false);
 
@@ -105,6 +354,9 @@ pub struct DiscordClient {
     socket: Option<UnixStream>,
     connected_socket: Option<IpcSocket>,
     search_dirs: Option<Vec<PathBuf>>,
+    reply_state: Arc<Mutex<ReplyState>>,
+    reader_stop: Option<Arc<AtomicBool>>,
+    reader_handle: Option<JoinHandle<()>>,
 }
 
 #[cfg(unix)]
@@ -115,6 +367,9 @@ impl DiscordClient {
             socket: None,
             connected_socket: None,
             search_dirs: None,
+            reply_state: Arc::new(Mutex::new(ReplyState::default())),
+            reader_stop: None,
+            reader_handle: None,
         }
     }
 
@@ -125,11 +380,69 @@ impl DiscordClient {
             socket: None,
             connected_socket: None,
             search_dirs: Some(search_dirs),
+            reply_state: Arc::new(Mutex::new(ReplyState::default())),
+            reader_stop: None,
+            reader_handle: None,
         }
     }
 
     pub fn connected_socket(&self) -> Option<&IpcSocket> {
         self.connected_socket.as_ref()
+    }
+
+    pub fn activity_status(&self) -> DiscordActivityStatus {
+        self.reply_state
+            .lock()
+            .map(|state| state.status.clone())
+            .unwrap_or(DiscordActivityStatus::Waiting)
+    }
+
+    pub fn set_activity_tracked(&mut self, activity: Activity) -> Result<(), IpcError> {
+        let nonce = self
+            .reply_state
+            .lock()
+            .map(|mut state| state.begin_activity())
+            .unwrap_or_else(|_| format!("mprisence-{}", std::process::id()));
+        let payload = json!({
+            "cmd": "SET_ACTIVITY",
+            "args": {
+                "pid": std::process::id(),
+                "activity": activity,
+            },
+            "nonce": nonce,
+        });
+        self.send(payload, 1)
+    }
+
+    pub fn clear_activity_tracked(&mut self) -> Result<(), IpcError> {
+        if let Ok(mut state) = self.reply_state.lock() {
+            state.clear_pending();
+        }
+        self.clear_activity()
+    }
+
+    fn stop_reader(&mut self) {
+        if let Some(stop) = self.reader_stop.take() {
+            stop.store(true, Ordering::Release);
+        }
+        if let Some(handle) = self.reader_handle.take() {
+            drop(handle);
+        }
+    }
+
+    fn start_reader(&mut self) {
+        self.stop_reader();
+        let Some(socket) = self.socket.as_ref() else {
+            return;
+        };
+        let Ok(read_stream) = socket.try_clone() else {
+            debug!("Failed to clone Discord IPC socket for reply reader");
+            return;
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = spawn_reply_reader(read_stream, stop.clone(), self.reply_state.clone());
+        self.reader_stop = Some(stop);
+        self.reader_handle = handle;
     }
 
     fn candidate_dirs(&self) -> Vec<PathBuf> {
@@ -139,8 +452,12 @@ impl DiscordClient {
     }
 
     fn connect_first(&mut self, do_handshake: bool) -> Result<(), IpcError> {
+        self.stop_reader();
         self.socket = None;
         self.connected_socket = None;
+        if let Ok(mut state) = self.reply_state.lock() {
+            state.reset();
+        }
 
         let candidates = candidate_sockets(&self.candidate_dirs());
         if candidates.is_empty() {
@@ -162,10 +479,14 @@ impl DiscordClient {
                     self.socket = Some(socket);
                     self.connected_socket = Some((pipe, modified));
                     if !do_handshake {
+                        self.start_reader();
                         return Ok(());
                     }
                     match self.send_handshake() {
-                        Ok(()) => return Ok(()),
+                        Ok(()) => {
+                            self.start_reader();
+                            return Ok(());
+                        }
                         Err(err) if is_io_error(&err) => {
                             debug!("connect_ipc: {}", err);
                             self.socket = None;
@@ -183,6 +504,16 @@ impl DiscordClient {
         }
 
         Err(IpcError::IPCConnectionFailed)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for DiscordClient {
+    fn drop(&mut self) {
+        self.stop_reader();
+        if let Some(socket) = self.socket.as_ref() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
     }
 }
 
@@ -216,6 +547,10 @@ impl DiscordIpc for DiscordClient {
     }
 
     fn close(&mut self) -> Result<(), IpcError> {
+        self.stop_reader();
+        if let Ok(mut state) = self.reply_state.lock() {
+            state.reset();
+        }
         if self.socket.is_some() {
             let _ = self.send(serde_json::json!({}), 2);
         }
@@ -230,7 +565,53 @@ impl DiscordIpc for DiscordClient {
 }
 
 #[cfg(not(unix))]
-pub use discord_rich_presence::DiscordIpcClient as DiscordClient;
+#[derive(Debug)]
+pub struct DiscordClient(discord_rich_presence::DiscordIpcClient);
+
+#[cfg(not(unix))]
+impl DiscordClient {
+    pub fn new<T: AsRef<str>>(client_id: T) -> Self {
+        Self(discord_rich_presence::DiscordIpcClient::new(client_id))
+    }
+
+    pub fn activity_status(&self) -> DiscordActivityStatus {
+        DiscordActivityStatus::Waiting
+    }
+
+    pub fn set_activity_tracked(
+        &mut self,
+        activity: discord_rich_presence::activity::Activity,
+    ) -> Result<(), discord_rich_presence::error::Error> {
+        discord_rich_presence::DiscordIpc::set_activity(&mut self.0, activity)
+    }
+
+    pub fn clear_activity_tracked(&mut self) -> Result<(), discord_rich_presence::error::Error> {
+        discord_rich_presence::DiscordIpc::clear_activity(&mut self.0)
+    }
+}
+
+#[cfg(not(unix))]
+impl discord_rich_presence::DiscordIpc for DiscordClient {
+    fn get_client_id(&self) -> &str {
+        self.0.get_client_id()
+    }
+
+    fn connect_ipc(&mut self) -> Result<(), discord_rich_presence::error::Error> {
+        self.0.connect_ipc()
+    }
+
+    fn write(&mut self, data: &[u8]) -> Result<(), discord_rich_presence::error::Error> {
+        self.0.write(data)
+    }
+
+    fn read(&mut self, buffer: &mut [u8]) -> Result<(), discord_rich_presence::error::Error> {
+        self.0.read(buffer)
+    }
+
+    fn close(&mut self) -> Result<(), discord_rich_presence::error::Error> {
+        self.0.close()
+    }
+}
 
 // Searches in the order `discord-rich-presence` does, and only stats the files
 // because a probe connection can make the server clear the presence.
@@ -721,5 +1102,188 @@ mod unix_client_tests {
             _ => None,
         });
         assert_eq!(snap_dirs, vec![xdg, tmpdir]);
+    }
+
+    #[test]
+    fn reply_state_tracks_waiting_accepted_refused_and_ignores_stale() {
+        let mut state = ReplyState::default();
+        assert_eq!(state.status, DiscordActivityStatus::Waiting);
+
+        let n1 = state.begin_activity();
+        assert_eq!(state.status, DiscordActivityStatus::Waiting);
+
+        // Stale nonce is ignored.
+        state.record_reply(Some("other-nonce".to_string()), Err("stale error".into()));
+        assert_eq!(state.status, DiscordActivityStatus::Waiting);
+
+        // Accepted reply updates state and clears refusal dedup.
+        state.record_reply(Some(n1), Ok(()));
+        assert_eq!(state.status, DiscordActivityStatus::Accepted);
+
+        // Refusal updates state to Refused(clean reason).
+        let n2 = state.begin_activity();
+        state.record_reply(Some(n2), Err("code 4000: Invalid Payload".into()));
+        assert_eq!(
+            state.status,
+            DiscordActivityStatus::Refused("code 4000: Invalid Payload".into())
+        );
+
+        // Missing nonce with newer active request is still recorded.
+        let n3 = state.begin_activity();
+        state.record_reply(None, Err("protocol error".into()));
+        assert_eq!(
+            state.status,
+            DiscordActivityStatus::Refused("protocol error".into())
+        );
+        // Late accepted reply for n3 flips back to Accepted.
+        state.record_reply(Some(n3), Ok(()));
+        assert_eq!(state.status, DiscordActivityStatus::Accepted);
+    }
+
+    #[test]
+    fn parses_and_cleans_discord_activity_replies() {
+        let ok_reply = serde_json::json!({
+            "cmd": "SET_ACTIVITY",
+            "evt": null,
+            "data": {},
+            "nonce": "n1"
+        });
+        assert_eq!(
+            parse_activity_reply(&ok_reply),
+            Some(("n1".to_string().into(), Ok(())))
+        );
+
+        let err_reply = serde_json::json!({
+            "cmd": "SET_ACTIVITY",
+            "evt": "ERROR",
+            "data": { "code": 4000, "message": "Invalid\n\t  Payload" },
+            "nonce": "n2"
+        });
+        assert_eq!(
+            parse_activity_reply(&err_reply),
+            Some((
+                Some("n2".to_string()),
+                Err("code 4000: Invalid Payload".to_string())
+            ))
+        );
+
+        // Unrelated command is ignored.
+        let ready = serde_json::json!({
+            "cmd": "DISPATCH",
+            "evt": "READY",
+            "data": {}
+        });
+        assert_eq!(parse_activity_reply(&ready), None);
+
+        // Oversized refusal reason is truncated on one line with ellipsis.
+        let long_msg = "err ".repeat(80);
+        let cleaned = clean_single_line(&long_msg, MAX_REFUSAL_REASON_UTF16);
+        assert!(cleaned.encode_utf16().count() <= MAX_REFUSAL_REASON_UTF16);
+        assert!(cleaned.ends_with('…'));
+        assert!(!cleaned.contains('\n'));
+    }
+
+    #[test]
+    fn tracks_real_socket_replies_without_blocking_and_handles_silence() {
+        let dir = TempDir::new("reply-tracking");
+        let path = dir.path().join("discord-ipc-0");
+        let listener = UnixListener::bind(&path).unwrap();
+        let mode = Arc::new(std::sync::atomic::AtomicU8::new(0)); // 0=accept, 1=refuse, 2=silent
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_mode = mode.clone();
+        let server_stop = stop.clone();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let read_frame = |s: &mut UnixStream| -> Option<(u32, Value)> {
+                let mut header = [0u8; 8];
+                s.read_exact(&mut header).ok()?;
+                let op = u32::from_le_bytes(header[0..4].try_into().unwrap());
+                let len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+                let mut body = vec![0u8; len];
+                s.read_exact(&mut body).ok()?;
+                Some((op, serde_json::from_slice(&body).ok()?))
+            };
+            let send_frame = |s: &mut UnixStream, v: Value| {
+                let bytes = serde_json::to_vec(&v).unwrap();
+                let mut frame = Vec::with_capacity(8 + bytes.len());
+                frame.extend_from_slice(&1u32.to_le_bytes());
+                frame.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                frame.extend_from_slice(&bytes);
+                let _ = s.write_all(&frame);
+            };
+            let _ = read_frame(&mut stream); // handshake
+            send_frame(
+                &mut stream,
+                json!({"cmd": "DISPATCH", "evt": "READY", "data": {}}),
+            );
+
+            while !server_stop.load(Ordering::Relaxed) {
+                let Some((op, msg)) = read_frame(&mut stream) else {
+                    break;
+                };
+                if op == 2 {
+                    break;
+                }
+                let nonce = msg.get("nonce").cloned().unwrap_or(Value::Null);
+                match server_mode.load(Ordering::Relaxed) {
+                    0 => send_frame(
+                        &mut stream,
+                        json!({"cmd": "SET_ACTIVITY", "evt": null, "data": {}, "nonce": nonce}),
+                    ),
+                    1 => send_frame(
+                        &mut stream,
+                        json!({"cmd": "SET_ACTIVITY", "evt": "ERROR", "data": {"code": 4000, "message": "Bad\nActivity"}, "nonce": nonce}),
+                    ),
+                    _ => {} // silent
+                }
+            }
+        });
+
+        let wait_status = |client: &DiscordClient, expected: DiscordActivityStatus| {
+            let start = std::time::Instant::now();
+            while start.elapsed() < Duration::from_secs(2) {
+                if client.activity_status() == expected {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(client.activity_status(), expected);
+        };
+
+        let mut client =
+            DiscordClient::with_search_dirs("test-app", vec![dir.path().to_path_buf()]);
+        client.connect().unwrap();
+
+        client
+            .set_activity_tracked(Activity::default().details("Song 1"))
+            .unwrap();
+        wait_status(&client, DiscordActivityStatus::Accepted);
+
+        mode.store(1, Ordering::Relaxed);
+        client
+            .set_activity_tracked(Activity::default().details("Song 2"))
+            .unwrap();
+        wait_status(
+            &client,
+            DiscordActivityStatus::Refused("code 4000: Bad Activity".to_string()),
+        );
+
+        // Silent Discord: sending stays immediate and state stays Waiting with O(1) memory.
+        mode.store(2, Ordering::Relaxed);
+        let started = std::time::Instant::now();
+        for i in 0..50 {
+            client
+                .set_activity_tracked(Activity::default().details("Silent"))
+                .unwrap();
+            let _ = i;
+        }
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(client.activity_status(), DiscordActivityStatus::Waiting);
+        assert!(client.reply_state.lock().unwrap().latest_nonce.is_some());
+
+        stop.store(true, Ordering::Release);
+        client.close().unwrap();
+        let _ = server.join();
     }
 }
