@@ -434,6 +434,7 @@ impl Editor<'_> {
             let next = [Step::ReadyMade, Step::Pieces, Step::Code][i];
             self.card.steps.insert(target.clone(), next);
             self.card.leave_line();
+            self.card.focus_code = next == Step::Code;
             return;
         }
         let dirty = self.card.dirty(&whole, target);
@@ -659,6 +660,9 @@ impl Editor<'_> {
                 .layouter(&mut layouter),
         );
         controls::named(ui, &response, &name);
+        if std::mem::take(&mut self.card.focus_code) {
+            response.request_focus();
+        }
         if response.changed() {
             self.card.drafts.insert(target.clone(), text.clone());
         }

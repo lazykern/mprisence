@@ -126,6 +126,7 @@ pub enum Picker {
 pub struct CardEditor {
     pub open: Option<Panel>,
     focus_back: bool,
+    focus_code: bool,
     /// Which line is being edited when picked. Until then it is the one in use.
     every: Option<bool>,
     steps: BTreeMap<Target, Step>,
@@ -411,7 +412,9 @@ impl View {
         self.hot(ui, Part::Friends, row, p, clicked);
 
         ui.add_space(SPACE_4);
-        controls::hint(ui, "Click any part to change it.", p);
+        if self.card.open.is_none() {
+            controls::hint(ui, "Click any part to change it.", p);
+        }
         let missing = [
             (Part::First, act.details.is_empty()),
             (Part::Second, act.state.is_empty()),

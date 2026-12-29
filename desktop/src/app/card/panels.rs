@@ -1,7 +1,7 @@
 //! The panels that are not text lines: name, cover, player icon, time and the
 //! friends list.
 
-use egui::{Id, RichText, Ui, Vec2};
+use egui::{Id, RichText, Sense, Ui, Vec2};
 
 use super::lines::Line;
 use super::{preview, Action, Editor, Panel};
@@ -108,6 +108,8 @@ pub(super) fn section_of(player_id: &str) -> Option<(&'static str, &str)> {
     }
 }
 
+const LABEL_COLUMN: f32 = 210.0;
+
 impl Editor<'_> {
     fn path(section: &str, name: &str, field: &str) -> Vec<String> {
         vec![section.to_string(), name.to_string(), field.to_string()]
@@ -194,13 +196,13 @@ impl Editor<'_> {
         self.heading(ui, &format!("Only {}", panel.player_name));
         if let Some((section, name)) = self.own_section(ui, panel) {
             self.row(ui, &Self::path(section, name, "show_icon"));
-            self.picture(ui, Self::path(section, name, "icon"), covers);
+            self.picture(ui, Self::path(section, name, "icon"), panel, covers);
         }
         self.heading(ui, "Text when someone points at the icon");
         self.line_panel(ui, Line::Icon, panel);
     }
 
-    fn picture(&mut self, ui: &mut Ui, path: Vec<String>, covers: &mut CoverCache) {
+    fn picture(&mut self, ui: &mut Ui, path: Vec<String>, panel: &Panel, covers: &mut CoverCache) {
         let p = self.rows.p;
         let Some(entry) = self.settings().and_then(|s| s.entry(&path)) else {
             return;
@@ -218,14 +220,32 @@ impl Editor<'_> {
             String::new()
         };
         ui.add_space(SPACE_4);
-        ui.label(RichText::new("Player icon").color(p.ink));
-        if self.card.picture.as_ref().is_some_and(|e| e.path == path) {
+        let editing = self.card.picture.as_ref().is_some_and(|e| e.path == path);
+        if !editing && value.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = SPACE_8;
+                let height = ui.spacing().interact_size.y;
+                ui.allocate_ui_with_layout(
+                    Vec2::new(LABEL_COLUMN, height),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_min_width(LABEL_COLUMN);
+                        ui.label(RichText::new("Player icon").color(p.ink));
+                    },
+                );
+                let (icon, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
+                theme::draw_player_icon(ui, icon, &panel.player_id, &panel.player_name);
+                let label = "Add a picture link";
+                if self.button(ui, label, label, writable) {
+                    self.edit_picture(path.clone(), String::new());
+                }
+            });
+        } else {
+            ui.label(RichText::new("Player icon").color(p.ink));
+        }
+        if editing {
             self.picture_form(ui, &value);
         } else if value.is_empty() {
-            let label = "Add a picture link";
-            if self.button(ui, label, label, writable) {
-                self.edit_picture(path.clone(), String::new());
-            }
         } else {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = SPACE_8;

@@ -175,7 +175,9 @@ fn row(
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     response.widget_info(|| WidgetInfo::selected(Role::Button, true, chosen, label));
     controls::named(ui, &response, &format!("{label}: {said}"));
-    if chosen || response.hovered() {
+    if chosen {
+        ui.painter().rect_filled(rect, 4.0, p.sel);
+    } else if response.hovered() {
         ui.painter().rect_filled(rect, 4.0, p.hov);
     }
     if response.has_focus() {

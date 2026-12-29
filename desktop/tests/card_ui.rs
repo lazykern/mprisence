@@ -10,6 +10,7 @@ use egui::accesskit::Role;
 use egui::{Key, Modifiers};
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::Harness;
+use mprisence::template::{render_preview_lines, sample_context_for_player};
 use mprisence_desktop::app::card::{preview, Part};
 use mprisence_desktop::app::{Tab, View};
 use mprisence_desktop::model::{
@@ -67,6 +68,7 @@ fn harness(snap: AppSnapshot, width: f32) -> (Harness<'static, View>, Actions) {
     let recorded = actions.clone();
     let mut harness = Harness::builder()
         .with_size(egui::vec2(width, 3000.0))
+        .with_max_steps(16)
         .build_ui_state(
             move |ui, view: &mut View| {
                 ui.ctx()
@@ -127,8 +129,11 @@ const FILE: &str = "# mine\n[template] # words\ndetails = \"{{{title}}}\" # firs
 
 impl Page {
     fn new(file: &str, part: Part) -> Self {
+        Self::with(playing(), file, part)
+    }
+
+    fn with(mut snap: AppSnapshot, file: &str, part: Part) -> Self {
         let (config, settings) = settings_from(file);
-        let mut snap = playing();
         snap.settings = Some(settings);
         let (mut harness, actions) = harness(snap, 700.0);
         answer(&mut harness, &actions);
@@ -841,4 +846,104 @@ fn a_ready_made_choice_and_a_piece_work_from_the_keyboard() {
         page.settle();
     }
     assert_eq!(page.template("details"), "");
+}
+
+const WEBSITE: &str = "web:youtube_music";
+const WEBSITE_FILE: &str = "# mine
+[web_player.youtube_music] # words
+show_icon = false # first
+[template]
+state = \"{{{artist_display}}}\" # second
+";
+
+fn website() -> AppSnapshot {
+    let mut snap = playing();
+    snap.state.as_mut().unwrap().activities = vec![activity(WEBSITE, "YouTube Music")];
+    snap.players = vec![PlayerRow {
+        id: WEBSITE.into(),
+        name: "YouTube Music".into(),
+        kind: "web".into(),
+        shown: true,
+        running: true,
+        ..Default::default()
+    }];
+    snap
+}
+
+#[test]
+fn a_website_has_its_own_settings_written() {
+    let mut page = Page::with(website(), WEBSITE_FILE, Part::Friends);
+    page.click(Role::RadioButton, "Second line: YOASOBI");
+    page.holds("web_player.youtube_music.status_display_type", "state");
+    page.button("Change it for every website");
+    page.click(Role::RadioButton, "First line: 夜に駆ける");
+    page.holds("web_player.default.status_display_type", "details");
+    page.comments_kept();
+
+    let mut page = Page::with(website(), WEBSITE_FILE, Part::Name);
+    page.type_into("Name", "Music");
+    page.button("Save Name");
+    page.holds("web_player.youtube_music.name", "Music");
+    page.comments_kept();
+}
+
+#[test]
+fn a_separate_line_for_a_website_is_what_the_engine_shows_for_it() {
+    let mut page = Page::with(website(), WEBSITE_FILE, Part::Second);
+    page.button("Only YouTube Music");
+    page.button("Write a separate line");
+    page.click(Role::RadioButton, "Album: Sample Album");
+    let written = page.template("state");
+    let shown = |player: &str| {
+        render_preview_lines(
+            std::slice::from_ref(&written),
+            &sample_context_for_player(Some(player)),
+        )
+        .remove(0)
+        .text
+        .unwrap()
+    };
+    assert_eq!(shown(WEBSITE), "Sample Album");
+    assert_eq!(shown("player:youtube_music"), "Sample Artist");
+    page.comments_kept();
+}
+
+#[test]
+fn the_panel_starts_at_one_left_edge() {
+    let (config, settings) = settings_from(PANELS);
+    for width in [480.0, 700.0, 1000.0] {
+        for (part, names) in [
+            (Part::First, &["Only VLC", "Ready-made"][..]),
+            (Part::Time, &["For every player", "Show the time"][..]),
+            (
+                Part::Cover,
+                &[
+                    "For every player",
+                    "Catbox",
+                    "Music folders and saved covers",
+                ][..],
+            ),
+            (Part::Friends, &["Change it for every player"][..]),
+            (
+                Part::Icon,
+                &["Show the player icon on covers", "Player icon"][..],
+            ),
+        ] {
+            let mut snap = playing();
+            snap.settings = Some(settings.clone());
+            let (mut harness, actions) = harness(snap, width);
+            harness.state_mut().card.open(part, "player:vlc", "VLC");
+            answer(&mut harness, &actions);
+            let edge = harness.state().layout["card_back"].left();
+            for name in names {
+                let below = harness.state().layout["card_back"].bottom();
+                let found = harness
+                    .query_all_by_label(name)
+                    .find(|n| n.rect().top() > below);
+                let left = found.unwrap_or_else(|| panic!("{name}")).rect().left();
+                assert!((left - edge).abs() <= 1.0, "{width} {name}: {left} {edge}");
+            }
+        }
+    }
+    std::fs::remove_file(config).unwrap();
 }

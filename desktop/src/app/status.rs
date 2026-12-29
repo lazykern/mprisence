@@ -198,7 +198,22 @@ impl View {
 
             let header = format!("{} {}", activity_verb(&act.activity_type), act.player_name);
             let example = self.example_label(&act.player_id);
-            let header = ui.add(
+            let height = ui.fonts_mut(|f| f.row_height(&theme::font_regular(13.0)));
+            let (row, _) = ui.allocate_exact_size(Vec2::new(inner_width, height), Sense::hover());
+            let mut name_row = row;
+            if let Some(said) = example {
+                let text = RichText::new(said)
+                    .font(theme::font_regular(13.0))
+                    .color(body_color);
+                let mut side = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(row)
+                        .layout(Layout::right_to_left(Align::Min)),
+                );
+                name_row.set_right(side.label(text).rect.left() - SPACE_8);
+            }
+            let mut head = ui.new_child(UiBuilder::new().max_rect(name_row));
+            let header = head.add(
                 egui::Label::new(
                     RichText::new(reorder_for_display(&header).as_ref())
                         .font(theme::font_regular(13.0))
@@ -207,14 +222,7 @@ impl View {
                 .truncate(),
             );
             self.mark("card_header", header.rect);
-            self.hot(ui, Part::Name, header.rect, p, &mut part);
-            if let Some(said) = example {
-                ui.label(
-                    RichText::new(said)
-                        .font(theme::font_regular(13.0))
-                        .color(body_color),
-                );
-            }
+            self.hot(ui, Part::Name, name_row, p, &mut part);
             ui.add_space(SPACE_8);
 
             let (body, _) = ui.allocate_exact_size(Vec2::new(inner_width, COVER), Sense::hover());
