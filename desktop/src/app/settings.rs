@@ -2,6 +2,7 @@
 
 use egui::{RichText, Ui};
 
+use super::card::Part;
 use super::rows::{label_width, Rows};
 use crate::catalog::{Home, Kind, SETTINGS};
 use crate::controls;
@@ -44,8 +45,8 @@ fn row(ui: &mut Ui, rows: &mut Rows, dotted: &str) {
 
 /// Where a button of this page goes.
 pub enum Leads {
-    /// Words to search for, where the page is not built yet.
-    Search(&'static str),
+    /// A panel of the preview card.
+    Card(Part),
     Every {
         website: bool,
     },
@@ -77,19 +78,19 @@ pub fn show(ui: &mut Ui, rows: &mut Rows) -> Option<Leads> {
 
     section(ui, rows, "Card", false);
     labelled(ui, "Text", |ui| {
-        for (label, words) in [
-            ("First line", "first line"),
-            ("Second line", "second line"),
-            ("Third line", "third line"),
+        for (label, part) in [
+            ("First line", Part::First),
+            ("Second line", Part::Second),
+            ("Third line", Part::Third),
         ] {
             if controls::button(ui, label, &format!("Text: {label}"), true, &p) {
-                leads = Some(Leads::Search(words));
+                leads = Some(Leads::Card(part));
             }
         }
     });
     labelled(ui, "Cover", |ui| {
         if controls::button(ui, "Cover sources", "Cover sources", true, &p) {
-            leads = Some(Leads::Search("cover"));
+            leads = Some(Leads::Card(Part::Cover));
         }
     });
 

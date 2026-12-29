@@ -1,0 +1,1115 @@
+//! Editing from the card, driven the way a person would.
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+use egui::accesskit::{Role, Toggled};
+use egui::{Key, Modifiers};
+use egui_kittest::kittest::{NodeT, Queryable};
+use egui_kittest::Harness;
+use mprisence::template::{render_preview_lines, sample_context_for_player};
+use mprisence_desktop::app::card::{preview, Part};
+use mprisence_desktop::app::players::backend::{self, PictureCheck};
+use mprisence_desktop::app::{Tab, View};
+use mprisence_desktop::model::{
+    ActivityInfo, AppSnapshot, BrokenConfig, PlayerRow, ServiceConnection, ServiceState, UiAction,
+};
+use mprisence_desktop::store::{self, read_file, Settings};
+
+type Actions = Rc<RefCell<Vec<UiAction>>>;
+
+fn activity(id: &str, name: &str) -> ActivityInfo {
+    ActivityInfo {
+        player_id: id.into(),
+        player_name: name.into(),
+        activity_type: "listening".into(),
+        details: "夜に駆ける".into(),
+        state: "YOASOBI".into(),
+        large_text: "THE BOOK (2021)".into(),
+        position_ms: Some(98_000),
+        duration_ms: Some(261_000),
+        playback_state: "playing".into(),
+        ..Default::default()
+    }
+}
+
+fn playing() -> AppSnapshot {
+    let players = [("player:vlc", "VLC"), ("player:strawberry", "Strawberry")];
+    let mut snap = AppSnapshot {
+        connection: ServiceConnection::Running,
+        state: Some(ServiceState {
+            format: 1,
+            config_writable: true,
+            discord_connected: true,
+            activities: players.map(|(id, name)| activity(id, name)).to_vec(),
+            ..Default::default()
+        }),
+        state_fetched_at: Some(Instant::now()),
+        players: players
+            .map(|(id, name)| PlayerRow {
+                id: id.into(),
+                name: name.into(),
+                kind: "player".into(),
+                shown: true,
+                running: true,
+                ..Default::default()
+            })
+            .to_vec(),
+        ..Default::default()
+    };
+    snap.config.writable = true;
+    snap
+}
+
+fn harness(snap: AppSnapshot, width: f32) -> (Harness<'static, View>, Actions) {
+    let actions = Actions::default();
+    let recorded = actions.clone();
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(width, 3000.0))
+        .with_max_steps(16)
+        .build_ui_state(
+            move |ui, view: &mut View| {
+                ui.ctx()
+                    .set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+                recorded.borrow_mut().extend(view.show(ui, Instant::now()));
+            },
+            View::new(snap),
+        );
+    harness.run();
+    (harness, actions)
+}
+
+/// Answers what the panel asks to have rendered, with the engine itself.
+fn answer(harness: &mut Harness<'static, View>, actions: &Actions) {
+    for _ in 0..8 {
+        harness.run();
+        let asked: Vec<_> = actions
+            .borrow_mut()
+            .extract_if(.., |a| {
+                matches!(
+                    a,
+                    UiAction::Card(_) | UiAction::Players(backend::Action::CheckPicture { .. })
+                )
+            })
+            .collect();
+        if asked.is_empty() {
+            return;
+        }
+        for action in asked {
+            let card = &mut harness.state_mut().card;
+            match action {
+                UiAction::Card(action) => card.reply(preview::run(None, action)),
+                UiAction::Players(action) => match backend::run(None, action) {
+                    backend::Reply::Picture { url, result } => card.picture_checked(&url, &result),
+                    _ => unreachable!(),
+                },
+                _ => unreachable!(),
+            }
+        }
+    }
+    panic!("previews are asked for again and again");
+}
+
+fn settings_from(text: &str) -> (PathBuf, Settings) {
+    static FILES: AtomicUsize = AtomicUsize::new(0);
+    let n = FILES.fetch_add(1, Ordering::Relaxed);
+    let path =
+        std::env::temp_dir().join(format!("mprisence-card-ui-{}-{n}.toml", std::process::id()));
+    std::fs::write(&path, text).unwrap();
+    let settings = read_file(&path).unwrap();
+    (path, settings)
+}
+
+/// The page over a real file, which every write it emits goes to.
+struct Page {
+    harness: Harness<'static, View>,
+    actions: Actions,
+    config: PathBuf,
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.config);
+    }
+}
+
+const FILE: &str = "# mine\n[template] # words\ndetails = \"{{{title}}}\" # first\nstate = \"{{{artist_display}}}\" # second\n";
+
+impl Page {
+    fn new(file: &str, part: Part) -> Self {
+        Self::with(playing(), file, part)
+    }
+
+    fn with(mut snap: AppSnapshot, file: &str, part: Part) -> Self {
+        let (config, settings) = settings_from(file);
+        snap.settings = Some(settings);
+        let (mut harness, actions) = harness(snap, 700.0);
+        answer(&mut harness, &actions);
+        harness
+            .get_by_role_and_label(Role::Button, &part.change_label())
+            .click();
+        answer(&mut harness, &actions);
+        Self {
+            harness,
+            actions,
+            config,
+        }
+    }
+
+    fn click(&mut self, role: Role, label: &str) {
+        self.harness.get_by_role_and_label(role, label).click();
+        self.settle();
+    }
+
+    fn button(&mut self, label: &str) {
+        self.click(Role::Button, label);
+    }
+
+    /// Writes what the page asked for and reads the file again.
+    fn settle(&mut self) {
+        answer(&mut self.harness, &self.actions);
+        let writes: Vec<_> = self
+            .actions
+            .borrow_mut()
+            .extract_if(.., |a| matches!(a, UiAction::Write { .. }))
+            .collect();
+        for action in writes {
+            let UiAction::Write { ticket, changes } = action else {
+                unreachable!()
+            };
+            let result = store::write(None, &self.config, &changes);
+            let view = self.harness.state_mut();
+            view.forms.written(ticket, result);
+            view.snapshot.settings = Some(read_file(&self.config).unwrap());
+            view.forms.refreshed();
+        }
+        answer(&mut self.harness, &self.actions);
+    }
+
+    fn file(&self) -> String {
+        std::fs::read_to_string(&self.config).unwrap()
+    }
+
+    fn template(&self, key: &str) -> String {
+        let table: toml::Table = toml::from_str(&self.file()).unwrap();
+        table["template"][key].as_str().unwrap().to_string()
+    }
+
+    fn comments_kept(&self) {
+        for comment in ["# mine", "# words", "# first", "# second"] {
+            assert!(self.file().contains(comment), "{}", self.file());
+        }
+    }
+
+    fn field<'a>(&'a mut self, label: &'a str) -> egui_kittest::Node<'a> {
+        let role = if label.ends_with("code") {
+            Role::MultilineTextInput
+        } else if label.ends_with("key") || label.ends_with("account") {
+            Role::PasswordInput
+        } else {
+            Role::TextInput
+        };
+        self.harness.get_by_role_and_label(role, label)
+    }
+
+    fn type_into(&mut self, label: &str, text: &str) {
+        self.field(label).focus();
+        self.settle();
+        self.harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        if text.is_empty() {
+            self.harness.key_press(Key::Backspace);
+        } else {
+            self.field(label).type_text(text);
+        }
+        self.settle();
+    }
+}
+
+#[test]
+fn another_track_shows_on_the_card_until_the_line_is_left() {
+    for width in [1000.0, 480.0] {
+        let (config, settings) = settings_from(FILE);
+        let mut snap = playing();
+        snap.settings = Some(settings);
+        let (mut harness, actions) = harness(snap, width);
+        answer(&mut harness, &actions);
+        harness
+            .get_by_role_and_label(Role::Button, &Part::First.change_label())
+            .click();
+        answer(&mut harness, &actions);
+        harness
+            .get_by_role_and_label(Role::Button, "Pieces")
+            .click();
+        answer(&mut harness, &actions);
+        harness.get_by_label("With other tracks");
+        harness
+            .get_by_role_and_label(Role::Button, "Few details: track_07")
+            .click();
+        answer(&mut harness, &actions);
+        harness.get_by_label("Example: Few details");
+        harness
+            .get_by_role_and_label(Role::Button, "Ready-made")
+            .click();
+        answer(&mut harness, &actions);
+        assert!(harness.query_by_label("Example: Few details").is_none());
+        assert!(harness.query_by_label("With other tracks").is_none());
+        let _ = std::fs::remove_file(&config);
+    }
+}
+
+#[test]
+fn the_third_line_is_written_from_its_code() {
+    let mut page = Page::new(FILE, Part::Third);
+    page.button("Code");
+    page.type_into("Third line code", "{{{year}}}");
+    page.button("Save");
+    assert_eq!(page.template("large_text"), "{{{year}}}");
+    page.comments_kept();
+}
+
+#[test]
+fn a_mistake_in_a_file_that_still_reads_can_be_saved_over() {
+    for (editable, expected) in [(true, "{{{title}}}"), (false, "{{#if title}}")] {
+        let file = FILE.replace("{{{title}}}", "{{#if title}}");
+        let mut snap = playing();
+        snap.config.broken = Some(BrokenConfig {
+            message: "config.toml has a mistake in details".into(),
+            line: Some(3),
+            snippet: None,
+            editable,
+        });
+        let mut page = Page::with(snap, &file, Part::First);
+        if editable {
+            page.type_into("First line code", "{{{title}}}");
+            page.button("Save");
+        }
+        assert_eq!(page.template("details"), expected);
+    }
+}
+
+#[test]
+fn a_ready_made_choice_is_written() {
+    let mut page = Page::new(FILE, Part::First);
+    page.click(Role::RadioButton, "Album: Sample Album");
+    assert_eq!(page.template("details"), "{{{album}}}");
+    page.comments_kept();
+}
+
+#[test]
+fn a_separate_line_is_written_for_one_player_and_removed_again() {
+    let mut page = Page::new(FILE, Part::Second);
+    page.button("Only VLC");
+    page.button("Write a separate line");
+    page.harness.get_by_label("Use the line for every player");
+    assert_eq!(
+        page.template("state"),
+        "{{#if (eq player_id \"player:vlc\")}}{{{artist_display}}}{{else}}{{{artist_display}}}{{/if}}"
+    );
+    page.click(Role::RadioButton, "Album: Sample Album");
+    assert_eq!(
+        page.template("state"),
+        "{{#if (eq player_id \"player:vlc\")}}{{{album}}}{{else}}{{{artist_display}}}{{/if}}"
+    );
+    page.button("Every player");
+    page.harness.get_by_label("VLC has its own line.");
+    page.button("Only VLC");
+    page.button("Use the line for every player");
+    assert_eq!(page.template("state"), "{{{artist_display}}}");
+    page.comments_kept();
+}
+
+#[test]
+fn the_video_switch_covers_both_lines() {
+    let mut page = Page::new(FILE, Part::First);
+    let switch = "Use show and episode for video files";
+    page.click(Role::CheckBox, switch);
+    assert_eq!(
+        page.template("details"),
+        "{{#if anitomy}}{{{anitomy.title}}}{{else}}{{{title}}}{{/if}}"
+    );
+    assert_eq!(
+        page.template("state"),
+        "{{#if anitomy.episode}}Episode {{{anitomy.episode}}}{{else}}{{{artist_display}}}{{/if}}"
+    );
+    page.click(Role::CheckBox, switch);
+    assert_eq!(page.template("details"), "{{{title}}}");
+    page.comments_kept();
+}
+
+#[test]
+fn code_is_saved_only_on_save_and_survives_updates() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Code");
+    page.type_into("First line code", "{{{album}}} ไทย ✨");
+    assert_eq!(page.template("details"), "{{{title}}}");
+    page.harness.get_by_label("Not saved");
+    assert!(
+        page.harness
+            .query_all_by_label("Sample Album ไทย ✨")
+            .count()
+            >= 1
+    );
+    let state = page.harness.state_mut().snapshot.state.as_mut().unwrap();
+    state.activities[0].details = "Next song".into();
+    page.settle();
+    page.button("Back");
+    page.button("Change first line");
+    page.button("Save");
+    assert_eq!(page.template("details"), "{{{album}}} ไทย ✨");
+    page.comments_kept();
+}
+
+#[test]
+fn cancel_drops_the_draft() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Code");
+    page.type_into("First line code", "other");
+    page.button("Cancel");
+    assert!(page.harness.query_by_label("Not saved").is_none());
+    assert_eq!(page.template("details"), "{{{title}}}");
+}
+
+#[test]
+fn a_mistake_says_where_and_cannot_be_saved() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Code");
+    page.type_into("First line code", "ab {{{title}}");
+    page.harness
+        .get_by_label("Line 1, character 4: {{{ is never closed. Fix it before saving.");
+    let save = page.harness.get_by_role_and_label(Role::Button, "Save");
+    assert!(save.accesskit_node().is_disabled());
+    page.button("Close it with }}}");
+    page.button("Save");
+    assert_eq!(page.template("details"), "ab {{{title}}}");
+}
+
+#[test]
+fn an_unknown_helper_in_a_branch_not_taken_cannot_be_saved() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Code");
+    page.type_into(
+        "First line code",
+        "{{#if nothing}}{{#if (eqq title \"a\")}}x{{/if}}{{/if}}",
+    );
+    let save = page.harness.get_by_role_and_label(Role::Button, "Save");
+    assert!(save.accesskit_node().is_disabled());
+}
+
+#[test]
+fn an_unknown_name_offers_the_close_one() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Code");
+    page.type_into("First line code", "{{{titel}}}");
+    page.harness
+        .get_by_label("There is no value called titel, so it stays empty.");
+    page.button("Use title");
+    page.harness.get_by_label("First line code");
+    assert!(page.harness.query_by_label("Not saved").is_none());
+}
+
+#[test]
+fn a_value_goes_where_the_cursor_is() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Code");
+    page.type_into("First line code", "ก✨|");
+    page.harness.key_press(Key::ArrowLeft);
+    page.settle();
+    page.button("Insert Album");
+    page.button("Save");
+    assert_eq!(page.template("details"), "ก✨{{{album}}}|");
+}
+
+#[test]
+fn pieces_add_move_and_remove() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Pieces");
+    page.button("Value: Title");
+    page.button("Add separator");
+    assert_eq!(
+        page.template("details"),
+        "{{{title}}}{{#if (and title false)}}, {{/if}}"
+    );
+    page.button("Add value");
+    page.button("Insert Album");
+    assert_eq!(
+        page.template("details"),
+        "{{{title}}}{{#if (and title album)}}, {{/if}}{{{album}}}"
+    );
+    page.button("Move earlier");
+    page.button("Remove this piece");
+    assert_eq!(
+        page.template("details"),
+        "{{{title}}}{{#if (and title false)}}, {{/if}}"
+    );
+    page.comments_kept();
+}
+
+#[test]
+fn text_typed_in_a_piece_is_saved_when_the_field_is_left() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Pieces");
+    page.button("Add text");
+    page.type_into("Text", " live");
+    assert_eq!(page.template("details"), "{{{title}}}text");
+    page.harness.key_press(Key::Tab);
+    page.settle();
+    assert_eq!(page.template("details"), "{{{title}}} live");
+}
+
+#[test]
+fn a_line_pieces_cannot_show_leads_to_code() {
+    let mut page = Page::new("[template]\ndetails = \"{{len artists}}\"\n", Part::First);
+    page.button("Pieces");
+    page.harness.get_by_label("Pieces cannot show this line.");
+    page.button("Open in Code");
+    page.harness.get_by_label("First line code");
+}
+
+fn part(harness: &Harness<'static, View>) -> Option<Part> {
+    harness.state().card.open.as_ref().map(|o| o.part)
+}
+
+#[test]
+fn each_part_opens_its_panel_and_back_returns() {
+    for width in [480.0, 700.0, 1000.0] {
+        let (mut harness, _) = harness(playing(), width);
+        for wanted in [
+            Part::Name,
+            Part::First,
+            Part::Second,
+            Part::Third,
+            Part::Cover,
+            Part::Time,
+            Part::Friends,
+        ] {
+            harness
+                .get_by_role_and_label(Role::Button, &wanted.change_label())
+                .click();
+            harness.run();
+            assert_eq!(part(&harness), Some(wanted), "{width}");
+            harness.get_by_role_and_label(Role::Button, "Back").click();
+            harness.run();
+            assert_eq!(part(&harness), None);
+            harness.get_by_label("Open now");
+        }
+    }
+}
+
+#[test]
+fn a_part_that_is_not_on_the_card_still_opens() {
+    let (mut harness, _) = harness(playing(), 700.0);
+    harness
+        .get_by_role_and_label(Role::Button, "Change player icon")
+        .click();
+    harness.run();
+    assert_eq!(part(&harness), Some(Part::Icon));
+}
+
+#[test]
+fn parts_open_from_the_keyboard_and_back_takes_the_focus() {
+    let (mut harness, _) = harness(playing(), 700.0);
+    harness
+        .get_by_role_and_label(Role::Button, "Change second line")
+        .focus();
+    harness.run();
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert_eq!(part(&harness), Some(Part::Second));
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert_eq!(part(&harness), None);
+}
+
+#[test]
+fn the_panel_stays_with_its_player_when_it_stops() {
+    let (mut harness, _) = harness(playing(), 700.0);
+    harness
+        .get_by_role_and_label(Role::Button, "Change first line")
+        .click();
+    harness.run();
+    let state = harness.state_mut().snapshot.state.as_mut().unwrap();
+    state.activities.remove(0);
+    harness.run();
+    let open = harness.state().card.open.clone().unwrap();
+    assert_eq!(open.player_id, "player:vlc");
+    assert_eq!(
+        harness.state().selected_player.as_deref(),
+        Some("player:vlc")
+    );
+}
+
+/// Sections and keys with a comment each, so a lost one shows.
+const PANELS: &str = "# mine
+[activity_type] # words
+use_content_type = true # first
+default = \"listening\" # second
+[time]
+show = true # t1
+as_elapsed = false # t2
+[cover]
+while_artwork_loads = \"icon\" # c1
+artwork_timeout_ms = 2000 # c2
+[cover.provider]
+provider = [\"catbox\", \"musicbrainz\"] # c3
+[cover.provider.catbox]
+use_litter = false # c4
+[cover.provider.musicbrainz]
+min_score = 90 # c5
+[player.vlc]
+name = \"VLC\" # p1
+show_icon = false # p2
+status_display_type = \"name\" # p3
+override_activity_type = \"listening\" # p4
+";
+
+impl Page {
+    fn value(&self, dotted: &str) -> toml::Value {
+        let mut at: toml::Value = toml::from_str(&self.file()).unwrap();
+        for part in dotted.split('.') {
+            at = at[part].clone();
+        }
+        at
+    }
+
+    fn holds(&self, dotted: &str, wanted: impl Into<toml::Value>) {
+        assert_eq!(self.value(dotted), wanted.into(), "{}", self.file());
+    }
+
+    fn all_comments(&self, but: &[&str]) {
+        for comment in ["# mine", "# words", "# first", "# second"] {
+            assert!(self.file().contains(comment), "{}", self.file());
+        }
+        for line in PANELS.lines() {
+            let Some((_, comment)) = line.split_once(" # ") else {
+                continue;
+            };
+            let comment = format!("# {comment}");
+            if !but.contains(&comment.as_str()) {
+                assert!(self.file().contains(&comment), "{comment}: {}", self.file());
+            }
+        }
+    }
+
+    fn choose(&mut self, name: &str, option: &str) {
+        self.click(Role::ComboBox, name);
+        self.button(option);
+    }
+}
+
+#[test]
+fn the_name_panel_writes_the_name_and_activity() {
+    let mut page = Page::new(PANELS, Part::Name);
+    page.type_into("Name", "Big player");
+    page.button("Save Name");
+    page.holds("player.vlc.name", "Big player");
+    page.choose("Activity", "Watching");
+    page.holds("player.vlc.override_activity_type", "watching");
+    page.click(
+        Role::CheckBox,
+        "Say “Listening to” for songs and “Watching” for videos",
+    );
+    page.holds("activity_type.use_content_type", false);
+    page.choose("Otherwise say", "Playing");
+    page.holds("activity_type.default", "playing");
+    page.all_comments(&[]);
+    page.type_into("Name", "");
+    page.button("Save Name");
+    assert!(!page.file().contains("name ="), "{}", page.file());
+}
+
+#[test]
+fn the_time_panel_writes_both_options() {
+    let mut page = Page::new(PANELS, Part::Time);
+    page.choose("Count", "Time played");
+    page.holds("time.as_elapsed", true);
+    page.click(Role::CheckBox, "Show the time");
+    page.holds("time.show", false);
+    page.all_comments(&[]);
+}
+
+#[test]
+fn the_friends_panel_writes_for_one_player_or_every_player() {
+    let mut page = Page::new(PANELS, Part::Friends);
+    page.click(Role::RadioButton, "Second line: YOASOBI");
+    page.holds("player.vlc.status_display_type", "state");
+    page.button("Change it for every player");
+    page.click(Role::RadioButton, "First line: 夜に駆ける");
+    page.holds("player.default.status_display_type", "details");
+    page.holds("player.vlc.status_display_type", "state");
+    page.all_comments(&[]);
+}
+
+#[test]
+fn the_cover_panel_writes_sources_and_their_options() {
+    let mut page = Page::new(PANELS, Part::Cover);
+    page.harness
+        .get_by_label("Uploaded covers are public. Anyone with the link can open them.");
+    page.button("Try MusicBrainz earlier");
+    page.holds(
+        "cover.provider.provider",
+        toml::Value::from(vec!["musicbrainz", "catbox"]),
+    );
+    page.click(Role::CheckBox, "Delete uploads after a while");
+    page.holds("cover.provider.catbox.use_litter", true);
+    page.harness
+        .get_by_label("Litterbox can be unstable. Covers are missing while it is down.");
+    page.choose("Delete them after", "3 days");
+    page.holds("cover.provider.catbox.litter_hours", 72);
+    page.type_into("Minimum match score", "50");
+    page.harness.key_press(Key::Tab);
+    page.settle();
+    page.holds("cover.provider.musicbrainz.min_score", 50);
+    page.choose("While a cover loads, show", "Nothing");
+    page.holds("cover.while_artwork_loads", "hidden");
+    page.type_into("Wait for a cover up to", "3");
+    page.harness.key_press(Key::Tab);
+    page.settle();
+    page.holds("cover.artwork_timeout_ms", 3000);
+    page.click(Role::CheckBox, "ImgBB");
+    page.harness
+        .get_by_label("ImgBB is skipped until you add a key.");
+    page.button("Add ImgBB key");
+    page.type_into("ImgBB key", "not-a-real-key");
+    page.button("Save ImgBB key");
+    page.holds("cover.provider.imgbb.api_key", "not-a-real-key");
+    assert!(page.harness.query_by_label("not-a-real-key").is_none());
+    page.button("Add Catbox account");
+    page.type_into("Catbox account", "not-a-real-hash");
+    page.button("Save Catbox account");
+    page.holds("cover.provider.catbox.user_hash", "not-a-real-hash");
+    page.click(Role::CheckBox, "Catbox");
+    page.holds(
+        "cover.provider.provider",
+        toml::Value::from(vec!["musicbrainz", "imgbb"]),
+    );
+    page.all_comments(&[]);
+    page.button("Music folders and saved covers");
+    assert_eq!(page.harness.state().tab, Tab::Settings);
+}
+
+#[test]
+fn the_icon_panel_writes_the_switch_the_link_and_the_hover_text() {
+    let own = PANELS.replace(
+        "[player.vlc]\n",
+        "[player.vlc]\napp_id = \"12345678901234567\"\n",
+    );
+    let mut page = Page::new(&own, Part::Icon);
+    page.click(Role::CheckBox, "Show the player icon on covers");
+    page.holds("player.vlc.show_icon", true);
+    page.button("Add a picture link");
+    page.type_into("Picture link", "/home/me/icon.png");
+    page.button("Save picture link");
+    page.harness
+        .get_by_label("This is a file on this computer, and Discord cannot use it.");
+    page.type_into("Picture link", "my_asset");
+    page.button("Save picture link");
+    page.holds("player.vlc.icon", "my_asset");
+    page.button("Change player icon link");
+    page.type_into("Picture link", "https://example.invalid/a.png");
+    page.button("Save picture link");
+    page.holds("player.vlc.icon", "my_asset");
+    page.button("Use anyway");
+    page.holds("player.vlc.icon", "https://example.invalid/a.png");
+    page.button("Remove player icon link");
+    assert!(!page.file().contains("\nicon ="), "{}", page.file());
+    page.click(Role::RadioButton, "Leave empty: Empty");
+    assert_eq!(page.template("small_text"), "");
+    page.all_comments(&[]);
+}
+
+#[test]
+fn a_checked_link_is_written_after_its_panel_is_left() {
+    let mut page = Page::new(PANELS, Part::Icon);
+    page.button("Add a picture link");
+    page.type_into("Picture link", "https://example.invalid/a.png");
+    page.harness
+        .get_by_role_and_label(Role::Button, "Save picture link")
+        .click();
+    page.harness.run();
+    page.actions.borrow_mut().clear();
+    page.button("Back");
+    page.harness.state_mut().card.picture_checked(
+        "https://example.invalid/a.png",
+        &Ok(PictureCheck {
+            ok: true,
+            error: None,
+        }),
+    );
+    page.settle();
+    page.holds("player.vlc.icon", "https://example.invalid/a.png");
+}
+
+#[test]
+fn a_line_with_a_mistake_is_named_on_the_card_and_opens_on_its_code() {
+    for bad in [
+        "{{#if",
+        "{{#if (eq player_id \\\"player:strawberry\\\")}}{{#if (foo title)}}a{{/if}}{{/if}}",
+    ] {
+        let file = format!("[template]\nstate = \"{bad}\"\n");
+        let (config, settings) = settings_from(&file);
+        let mut snap = playing();
+        snap.settings = Some(settings);
+        let (mut harness, actions) = harness(snap, 700.0);
+        answer(&mut harness, &actions);
+        harness.get_by_label("The second line in config.toml has a mistake.");
+        harness
+            .get_by_role_and_label(Role::Button, "Open the second line")
+            .click();
+        answer(&mut harness, &actions);
+        assert_eq!(part(&harness), Some(Part::Second));
+        let code = harness.get_by_role_and_label(Role::MultilineTextInput, "Second line code");
+        assert_eq!(code.accesskit_node().value(), Some(bad.replace('\\', "")));
+        std::fs::remove_file(config).unwrap();
+    }
+}
+
+#[test]
+fn a_mistake_is_said_without_a_card_too() {
+    let (config, settings) = settings_from("[template]\nstate = \"{{#if\"\n");
+    let mut snap = playing();
+    snap.settings = Some(settings);
+    snap.connection = ServiceConnection::Stopped;
+    snap.state = None;
+    let (mut harness, actions) = harness(snap, 700.0);
+    answer(&mut harness, &actions);
+    harness.get_by_label("The second line in config.toml has a mistake.");
+    harness
+        .get_by_role_and_label(Role::Button, "Open the second line")
+        .click();
+    answer(&mut harness, &actions);
+    assert_eq!(part(&harness), Some(Part::Second));
+    harness.get_by_role_and_label(Role::MultilineTextInput, "Second line code");
+    std::fs::remove_file(config).unwrap();
+}
+
+const LONG_NAME: &str =
+    "เครื่องเล่นเพลง ของฉัน 夜に駆ける 🎧✨ with a very long name that never ends anywhere at all";
+
+fn long_names() -> AppSnapshot {
+    let mut snap = playing();
+    let state = snap.state.as_mut().unwrap();
+    for act in &mut state.activities {
+        act.player_name = LONG_NAME.into();
+        act.details = LONG_NAME.repeat(2);
+    }
+    for row in &mut snap.players {
+        row.name = LONG_NAME.into();
+    }
+    snap
+}
+
+/// Every control of the open panel stays inside the window.
+fn assert_inside(harness: &Harness<'static, View>, width: f32, what: &str) {
+    let roles = [
+        Role::Button,
+        Role::CheckBox,
+        Role::RadioButton,
+        Role::ComboBox,
+        Role::TextInput,
+        Role::MultilineTextInput,
+    ];
+    let left = harness.state().layout["card_back"].left();
+    for role in roles {
+        for node in harness.query_all_by_role(role) {
+            let rect = node.rect();
+            let name = node.accesskit_node().label();
+            assert!(
+                rect.right() <= width + 0.5,
+                "{what} {width} {name:?} {rect:?}"
+            );
+            if rect.top() > harness.state().layout["card_back"].bottom() && width <= 700.0 {
+                assert!(
+                    rect.left() >= left - 8.5,
+                    "{what} {width} {name:?} {rect:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn every_panel_fits_each_width_with_long_names() {
+    let file = "[template]\ndetails = \"{{#if (eq player_id \\\"player:vlc\\\")}}{{{title}}}{{else}}{{{album}}}{{/if}}\"\n";
+    let (config, settings) = settings_from(file);
+    for width in [480.0, 700.0, 1000.0] {
+        for wanted in Part::ALL {
+            let mut snap = long_names();
+            snap.settings = Some(settings.clone());
+            let (mut harness, actions) = harness(snap, width);
+            harness
+                .state_mut()
+                .card
+                .open(wanted, "player:vlc", LONG_NAME);
+            answer(&mut harness, &actions);
+            assert_inside(&harness, width, wanted.title());
+            if matches!(wanted, Part::Second | Part::Third) {
+                for step in ["Pieces", "Code"] {
+                    harness.get_by_role_and_label(Role::Button, step).click();
+                    answer(&mut harness, &actions);
+                    assert_inside(&harness, width, step);
+                }
+            }
+        }
+    }
+    std::fs::remove_file(config).unwrap();
+}
+
+#[test]
+fn a_ready_made_choice_and_a_piece_work_from_the_keyboard() {
+    let mut page = Page::new(FILE, Part::First);
+    page.harness
+        .get_by_role_and_label(Role::RadioButton, "Album: Sample Album")
+        .focus();
+    page.settle();
+    page.harness.key_press(Key::Space);
+    page.settle();
+    assert_eq!(page.template("details"), "{{{album}}}");
+    for (role, name, key) in [
+        (Role::Button, "Pieces", Key::Enter),
+        (Role::Button, "Value: Album", Key::Space),
+        (Role::Button, "Remove this piece", Key::Enter),
+    ] {
+        page.harness.get_by_role_and_label(role, name).focus();
+        page.settle();
+        page.harness.key_press(key);
+        page.settle();
+    }
+    assert_eq!(page.template("details"), "");
+}
+
+const WEBSITE: &str = "web:youtube_music";
+const WEBSITE_FILE: &str = "# mine
+[web_player.youtube_music] # words
+show_icon = false # first
+[template]
+state = \"{{{artist_display}}}\" # second
+";
+
+fn website() -> AppSnapshot {
+    let mut snap = playing();
+    snap.state.as_mut().unwrap().activities = vec![activity(WEBSITE, "YouTube Music")];
+    snap.players = vec![PlayerRow {
+        id: WEBSITE.into(),
+        name: "YouTube Music".into(),
+        kind: "web".into(),
+        shown: true,
+        running: true,
+        ..Default::default()
+    }];
+    snap
+}
+
+#[test]
+fn a_website_has_its_own_settings_written() {
+    let mut page = Page::with(website(), WEBSITE_FILE, Part::Friends);
+    page.click(Role::RadioButton, "Second line: YOASOBI");
+    page.holds("web_player.youtube_music.status_display_type", "state");
+    page.button("Change it for every website");
+    page.click(Role::RadioButton, "First line: 夜に駆ける");
+    page.holds("web_player.default.status_display_type", "details");
+    page.comments_kept();
+
+    let mut page = Page::with(website(), WEBSITE_FILE, Part::Name);
+    page.type_into("Name", "Music");
+    page.button("Save Name");
+    page.holds("web_player.youtube_music.name", "Music");
+    page.comments_kept();
+}
+
+#[test]
+fn a_separate_line_for_a_website_is_what_the_engine_shows_for_it() {
+    let mut page = Page::with(website(), WEBSITE_FILE, Part::Second);
+    page.button("Only YouTube Music");
+    page.button("Write a separate line");
+    page.click(Role::RadioButton, "Album: Sample Album");
+    let written = page.template("state");
+    let shown = |player: &str| {
+        render_preview_lines(
+            std::slice::from_ref(&written),
+            &sample_context_for_player(Some(player)),
+        )
+        .remove(0)
+        .text
+        .unwrap()
+    };
+    assert_eq!(shown(WEBSITE), "Sample Album");
+    assert_eq!(shown("player:youtube_music"), "Sample Artist");
+    page.comments_kept();
+}
+
+#[test]
+fn the_panel_starts_at_one_left_edge() {
+    let (config, settings) = settings_from(PANELS);
+    for width in [480.0, 700.0, 1000.0] {
+        for (part, names) in [
+            (Part::First, &["Only VLC", "Ready-made"][..]),
+            (Part::Time, &["Show the time"][..]),
+            (
+                Part::Cover,
+                &["Catbox", "Music folders and saved covers"][..],
+            ),
+            (Part::Friends, &["Change it for every player"][..]),
+            (
+                Part::Icon,
+                &["Show the player icon on covers", "Player icon"][..],
+            ),
+        ] {
+            let mut snap = playing();
+            snap.settings = Some(settings.clone());
+            let (mut harness, actions) = harness(snap, width);
+            harness.state_mut().card.open(part, "player:vlc", "VLC");
+            answer(&mut harness, &actions);
+            let edge = harness.state().layout["card_back"].left();
+            for name in names {
+                let below = harness.state().layout["card_back"].bottom();
+                let found = harness
+                    .query_all_by_label(name)
+                    .find(|n| n.rect().top() > below);
+                let left = found.unwrap_or_else(|| panic!("{name}")).rect().left();
+                assert!((left - edge).abs() <= 1.0, "{width} {name}: {left} {edge}");
+            }
+        }
+    }
+    std::fs::remove_file(config).unwrap();
+}
+
+#[test]
+fn a_panel_opened_with_the_mouse_shows_no_focus_on_back() {
+    for keyboard in [false, true] {
+        let mut snap = playing();
+        snap.settings = Some(settings_from(FILE).1);
+        let (mut harness, actions) = harness(snap, 700.0);
+        answer(&mut harness, &actions);
+        let label = Part::Time.change_label();
+        let part = harness.get_by_role_and_label(Role::Button, &label);
+        if keyboard {
+            part.focus();
+            harness.run();
+            harness.key_press(Key::Enter);
+        } else {
+            part.click();
+        }
+        answer(&mut harness, &actions);
+        let back = harness.get_by_role_and_label(Role::Button, "Back");
+        assert_eq!(back.is_focused(), keyboard);
+    }
+}
+
+#[test]
+fn the_title_row_says_who_the_panel_is_for_where_it_fits() {
+    for (width, name) in [(1000.0, "VLC"), (480.0, LONG_NAME)] {
+        let mut snap = playing();
+        snap.settings = Some(settings_from(FILE).1);
+        let (mut harness, actions) = harness(snap, width);
+        harness
+            .state_mut()
+            .card
+            .open(Part::Friends, "player:vlc", name);
+        answer(&mut harness, &actions);
+        let layout = &harness.state().layout;
+        let (title, scope) = (layout["card_panel_title"], layout["card_scope"]);
+        if name == LONG_NAME {
+            assert!(scope.top() >= title.bottom(), "{scope:?} {title:?}");
+        } else {
+            assert!(
+                scope.left() > title.right() && scope.right() > width - 25.0,
+                "{scope:?} {title:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_button_beside_the_picker_opens_that_players_settings() {
+    for width in [1000.0, 700.0, 480.0] {
+        let mut snap = playing();
+        snap.settings = Some(settings_from(FILE).1);
+        let (mut harness, _actions) = harness(snap, width);
+        let button = harness.state().layout["player_settings"];
+        let picker = harness.state().layout["picker"];
+        assert!(picker.right() < button.left(), "{picker:?} {button:?}");
+        harness
+            .get_by_role_and_label(Role::Button, "Player settings")
+            .click();
+        harness.run();
+        assert!(harness.state().tab == Tab::Players);
+        assert_eq!(harness.state().players.previewed(), Some("player:vlc"));
+        assert!(harness
+            .query_by_role_and_label(Role::Button, "Player settings")
+            .is_none());
+    }
+}
+
+#[test]
+fn the_settings_page_opens_the_card_panel_for_every_player() {
+    for (button, title) in [
+        ("Text: First line", "First line"),
+        ("Text: Second line", "Second line"),
+        ("Text: Third line", "Third line"),
+        ("Cover sources", "Cover"),
+    ] {
+        let mut snap = playing();
+        snap.settings = Some(settings_from(FILE).1);
+        let (mut harness, actions) = harness(snap, 1000.0);
+        harness.state_mut().tab = Tab::Settings;
+        harness.run();
+        harness.get_by_role_and_label(Role::Button, button).click();
+        answer(&mut harness, &actions);
+        assert!(harness.state().tab == Tab::Status);
+        harness.get_by_label(title);
+        assert!(!harness
+            .get_by_role_and_label(Role::Button, "Back")
+            .is_focused());
+        if title != "Cover" {
+            let every = harness.get_by_role_and_label(Role::Button, "Every player");
+            assert_eq!(every.accesskit_node().toggled(), Some(Toggled::True));
+        }
+    }
+}
+
+#[test]
+fn a_panel_opens_from_settings_with_no_player_open() {
+    let mut snap = playing();
+    snap.players.clear();
+    snap.state.as_mut().unwrap().activities.clear();
+    snap.settings = Some(settings_from(FILE).1);
+    let (mut harness, actions) = harness(snap, 1000.0);
+    harness.state_mut().tab = Tab::Settings;
+    harness.run();
+    harness
+        .get_by_role_and_label(Role::Button, "Text: First line")
+        .click();
+    answer(&mut harness, &actions);
+    harness.get_by_label_contains("Title: ");
+    assert!(harness.query_by_label_contains("Only ").is_none());
+}
+
+#[test]
+fn a_picture_name_needs_your_own_discord_app() {
+    let mut page = Page::new(PANELS, Part::Icon);
+    page.button("Add a picture link");
+    page.type_into("Picture link", "my_asset");
+    page.button("Save picture link");
+    page.harness.get_by_label(
+        "This is not a web address. The name of a picture works only with your own Discord app.",
+    );
+}
+
+#[test]
+fn a_part_clicked_on_the_players_page_preview_opens_on_status() {
+    let mut snap = playing();
+    snap.settings = Some(settings_from(FILE).1);
+    let (mut harness, actions) = harness(snap, 1000.0);
+    harness.state_mut().tab = Tab::Players;
+    harness.state_mut().players.open_settings("player:vlc");
+    harness.run();
+    harness
+        .get_by_role_and_label(Role::Button, &Part::Time.change_label())
+        .click();
+    answer(&mut harness, &actions);
+    assert!(harness.state().tab == Tab::Status);
+    harness.get_by_role_and_label(Role::CheckBox, "Show the time");
+}

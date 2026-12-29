@@ -16,6 +16,7 @@ use mprisence::config::{config_error_with_line, edit::config_path, load_config_f
 use mprisence::{autostart, dbus_api, service};
 use serde::de::DeserializeOwned;
 
+use crate::app::card::preview as card;
 use crate::app::players::{backend, Action as PlayersRequest, Reply as PageReply};
 use crate::model::{
     BrokenConfig, ConfigFile, PlayerIcons, PlayerRow, PlayersReply, ServiceConnection, ServiceState,
@@ -420,6 +421,7 @@ pub enum BackendEvent {
         tray: bool,
         error: Option<(&'static str, String)>,
     },
+    Card(card::Reply),
     Error(String),
     Players(PageReply),
 }
@@ -438,6 +440,7 @@ pub enum BackendCommand {
     ReadStartup,
     SetLogin(bool),
     SetTray(bool),
+    Card(card::Action),
     Players(PlayersRequest),
 }
 
@@ -449,7 +452,9 @@ pub fn merge_refreshes(queued: Vec<BackendCommand>) -> (Vec<BackendCommand>, boo
         .collect();
     let refresh = rest.len() < total
         || rest.iter().any(|c| match c {
-            BackendCommand::OpenPath(_) | BackendCommand::ReadStartup => false,
+            BackendCommand::OpenPath(_) | BackendCommand::ReadStartup | BackendCommand::Card(_) => {
+                false
+            }
             BackendCommand::Players(request) => request.writes(),
             _ => true,
         });
@@ -589,6 +594,9 @@ impl Worker {
                 self.send(BackendEvent::RestoreUndone(result));
             }
             BackendCommand::ReadStartup => self.send_startup(None),
+            BackendCommand::Card(action) => {
+                self.send(BackendEvent::Card(card::run(self.conn.as_ref(), action)));
+            }
             BackendCommand::SetLogin(on) => {
                 let error = system::set_login(on).err().map(|e| ("app.login", e));
                 self.send_startup(error);

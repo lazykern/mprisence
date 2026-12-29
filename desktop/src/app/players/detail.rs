@@ -246,7 +246,7 @@ pub fn show(ui: &mut Ui, page: &mut PlayersPage, rows: &mut Rows, covers: &mut C
         let only = format!("Only {}", source.label);
         let each = format!("Every {}", source.word());
         let options = [(only.as_str(), only.as_str()), (&each, &each)];
-        if let Some(i) = widgets::segments(ui, &options, usize::from(all_of_them), &p) {
+        if let Some(i) = controls::segments(ui, &options, usize::from(all_of_them), &p) {
             page.sub = Sub::Source {
                 id: id.clone(),
                 website,

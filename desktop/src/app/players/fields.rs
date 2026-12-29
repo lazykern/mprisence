@@ -151,7 +151,7 @@ pub struct Editor {
     focus: bool,
 }
 
-fn unreachable_link(reason: &str) -> bool {
+pub(crate) fn unreachable_link(reason: &str) -> bool {
     [
         "Could not resolve",
         "Could not download",
@@ -198,7 +198,7 @@ impl Editor {
 }
 
 /// What is wrong with a link before anything is asked over the network.
-fn link_problem(link: &str, own_app: bool) -> Option<String> {
+pub(crate) fn link_problem(link: &str, own_app: bool) -> Option<String> {
     let lower = link.to_ascii_lowercase();
     let drive = lower.as_bytes().get(1) == Some(&b':')
         && matches!(lower.as_bytes().get(2), Some(b'/' | b'\\'));
@@ -234,7 +234,7 @@ fn link_problem(link: &str, own_app: bool) -> Option<String> {
         .then(|| "This is an SVG picture. Discord takes PNG, JPEG, WebP, GIF and AVIF.".into())
 }
 
-fn has_own_app(rows: &Rows, path: &[String]) -> bool {
+pub(crate) fn has_own_app(rows: &Rows, path: &[String]) -> bool {
     let mut app = path.to_vec();
     app[2] = "app_id".into();
     let shared = text_of(rows, &["player".into(), "default".into(), "app_id".into()]);

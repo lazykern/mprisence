@@ -6,7 +6,7 @@ use egui::{
     Pos2, Rect, Response, RichText, Role, ScrollArea, Sense, TextEdit, Ui, UiBuilder, Vec2,
 };
 
-use super::card::CardEditor;
+use super::card::{CardEditor, Part};
 use super::forms::{Forms, Undo};
 use super::players::{self, PlayersPage};
 use super::rows::Rows;
@@ -32,8 +32,15 @@ pub struct View {
     pub forms: Forms,
     pub players: PlayersPage,
     pub card: CardEditor,
+    pub(super) asked: Option<Asked>,
     /// Where the last frame put the things that have to line up.
     pub layout: BTreeMap<String, Rect>,
+}
+
+/// Where the preview leads away from the page it is on, once the frame is drawn.
+pub(super) enum Asked {
+    Settings(String),
+    Part(Part, String, String),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -75,6 +82,7 @@ impl View {
             forms: Forms::default(),
             players: PlayersPage::default(),
             card: CardEditor::default(),
+            asked: None,
             layout: BTreeMap::new(),
         }
     }
@@ -141,16 +149,18 @@ impl View {
 
         crate::icons::set_players(ui.ctx(), &self.snapshot.icons);
         self.forms.observe_mode(&self.snapshot);
+        self.request_preview(&mut actions);
         self.draw_notices(ui, edge, &palette, &mut actions);
 
         let status = self.tab == Tab::Status && !self.search.open;
-        let idle = self.idle().filter(|_| status);
+        let idle = self.idle().filter(|_| status && self.card.open.is_none());
         let footer = self.snapshot.status_message.clone().or_else(|| {
             (idle != Some(Idle::NoList))
                 .then(|| self.snapshot.problem.clone())
                 .flatten()
         });
         self.draw_footer(ui, footer, edge, &palette, &mut actions);
+        self.card.note_input(ui);
 
         CentralPanel::default()
             .frame(Frame::new().fill(palette.bg))
@@ -183,7 +193,7 @@ impl View {
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 Frame::new().inner_margin(margin).show(ui, |ui| {
-                                    self.draw_open_now(ui, &palette, &mut actions);
+                                    self.draw_inspector(ui, &palette, &mut actions);
                                 });
                             });
                     });
@@ -205,18 +215,34 @@ impl View {
                                     .rect_filled(line, CornerRadius::ZERO, palette.line);
                             }
                             Frame::new().inner_margin(margin).show(ui, |ui| {
-                                self.draw_open_now(ui, &palette, &mut actions);
+                                self.draw_inspector(ui, &palette, &mut actions);
                             });
                         });
                 }
             });
 
+        self.open_asked(&mut actions);
         actions
+    }
+
+    fn open_asked(&mut self, actions: &mut Vec<UiAction>) {
+        match self.asked.take() {
+            Some(Asked::Settings(id)) => {
+                self.open_tab(Tab::Players, actions);
+                self.players.open_settings(&id);
+            }
+            Some(Asked::Part(part, id, name)) => {
+                self.open_tab(Tab::Status, actions);
+                self.card.open(part, &id, &name);
+            }
+            None => {}
+        }
     }
 
     /// With Discord closed the service publishes nothing, so there is no card to show.
     fn has_stage(&self) -> bool {
-        self.snapshot.discord_connected()
+        self.card.open.is_some()
+            || self.snapshot.discord_connected()
             || self
                 .snapshot
                 .state
@@ -360,6 +386,9 @@ impl View {
         let row_shown = self.tab == Tab::Settings && !self.search.open;
         self.snapshot.status_message = result.as_ref().err().filter(|_| !row_shown).cloned();
         let by_service = self.snapshot.is_running();
+        if result.is_ok() {
+            self.card.restored();
+        }
         self.forms.restored(result, can_undo, by_service);
     }
 
@@ -382,12 +411,36 @@ impl View {
         self.players.leave();
         self.tab = tab;
         self.search.close();
+        self.card.close();
         self.forms.ask = None;
         self.forms.open_editor = None;
         self.forms.allowed.close();
         if tab == Tab::Settings {
             actions.push(UiAction::ReadStartup);
         }
+    }
+
+    /// Opens a card panel on the player in the preview, for every player.
+    fn open_card(&mut self, part: Part, actions: &mut Vec<UiAction>) {
+        let state = self.snapshot.state.as_ref();
+        let playing = state.and_then(|s| {
+            let chosen = s
+                .activities
+                .iter()
+                .find(|a| Some(&a.player_id) == self.selected_player.as_ref());
+            chosen.or(s.activities.first())
+        });
+        let (id, name) = match playing {
+            Some(act) => (act.player_id.clone(), act.player_name.clone()),
+            None => self
+                .snapshot
+                .open_players()
+                .first()
+                .map(|row| (row.id.clone(), row.name.clone()))
+                .unwrap_or_default(),
+        };
+        self.open_tab(Tab::Status, actions);
+        self.card.open_for_every(part, &id, &name);
     }
 
     /// A narrow window has the preview above the settings of a player that is showing.
@@ -500,7 +553,7 @@ impl View {
                         }
                     } else {
                         match settings::show(ui, &mut rows) {
-                            Some(settings::Leads::Search(words)) => self.search.start(words),
+                            Some(settings::Leads::Card(part)) => self.open_card(part, actions),
                             Some(settings::Leads::Every { website }) => {
                                 self.open_tab(Tab::Players, actions);
                                 self.players.open_every(website);
@@ -666,6 +719,15 @@ impl View {
                     p,
                     actions,
                 );
+            });
+        }
+
+        // With no card to say it, the notice does.
+        let carded = self.has_stage() && self.idle().is_none();
+        let status = self.tab == Tab::Status && !self.search.open && self.card.open.is_none();
+        if let Some(line) = self.mistaken_line().filter(|_| status && !carded) {
+            band(root_ui, "notice_line", p.bad_bg, &mut |ui| {
+                ui.vertical(|ui| self.mistake_note(ui, line, p));
             });
         }
 

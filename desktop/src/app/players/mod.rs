@@ -3,7 +3,7 @@
 mod add;
 pub mod backend;
 mod detail;
-mod fields;
+pub(crate) mod fields;
 mod list;
 pub mod pattern;
 pub(crate) mod patterns;

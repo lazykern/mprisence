@@ -206,7 +206,11 @@ impl DesktopApp {
                         self.view.forms.errors.insert(store::key(setting), reason);
                     }
                 }
+                BackendEvent::Card(reply) => self.view.card.reply(reply),
                 BackendEvent::Players(reply) => {
+                    if let players::Reply::Picture { url, result } = &reply {
+                        self.view.card.picture_checked(url, result);
+                    }
                     self.view.players.answered(reply, &mut self.view.forms);
                 }
                 BackendEvent::Error(err) => {
@@ -284,7 +288,7 @@ impl DesktopApp {
                 UiAction::Players(request) => {
                     self.backend.send(BackendCommand::Players(request));
                 }
-                UiAction::Card(action) => match action {},
+                UiAction::Card(action) => self.backend.send(BackendCommand::Card(action)),
                 UiAction::OpenExtensionUrl => {
                     self.backend
                         .send(BackendCommand::OpenPath(EXTENSION_URL.to_string()));

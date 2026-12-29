@@ -61,7 +61,7 @@ fn bar(ui: &mut Ui, page: &mut PlayersPage, rows: &mut Rows) {
         let options = filters.map(|(_, words)| words);
         let on = filters.iter().position(|(f, _)| *f == page.filter);
         ui.allocate_ui(Vec2::new(200.0, 28.0), |ui| {
-            if let Some(i) = widgets::segments(ui, &options, on.unwrap_or(0), &p) {
+            if let Some(i) = controls::segments(ui, &options, on.unwrap_or(0), &p) {
                 page.filter = filters[i].0;
             }
         });

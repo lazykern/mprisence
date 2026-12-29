@@ -179,7 +179,7 @@ pub fn show(ui: &mut Ui, page: &mut PlayersPage, rows: &mut Rows) {
         return;
     };
     let kinds = [("Player", "Add a player"), ("Website", "Add a website")];
-    if let Some(i) = widgets::segments(ui, &kinds, usize::from(form.website), &p) {
+    if let Some(i) = controls::segments(ui, &kinds, usize::from(form.website), &p) {
         **form = AddForm {
             website: i == 1,
             name: std::mem::take(&mut form.name),

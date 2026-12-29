@@ -227,6 +227,7 @@ fn discord_closed_is_said_once() {
 
 fn broken() -> Option<BrokenConfig> {
     Some(BrokenConfig {
+        editable: false,
         message: "config.toml has a syntax error on line 14: x".into(),
         line: Some(14),
         snippet: Some("14   show_icon = ture".into()),
@@ -437,23 +438,32 @@ fn edges_line_up() {
         near(at("preview_heading").left(), edge, "preview heading");
         near(at("card").left(), edge, "card");
         near(at("open_heading").left(), column, "open heading");
-        near(at("picker").right(), at("card").right(), "picker end");
+        near(
+            at("player_settings").right(),
+            at("card").right(),
+            "button end",
+        );
+        near(
+            at("picker").right(),
+            at("player_settings").left() - 8.0,
+            "picker end",
+        );
         if width <= 560.0 {
             near(at("card").right(), right, "narrow card");
         }
         near(
             at("time_end").right(),
-            at("card").right() - 13.0,
+            at("card").right() - 20.0,
             "end time",
         );
         near(
             at("card_header").left() - at("card").left(),
-            13.0,
+            20.0,
             "left pad",
         );
         near(at("card_header").top() - at("card").top(), 13.0, "top pad");
         near(
-            at("card").bottom() - at("cover").bottom(),
+            at("card").bottom() - at("part:time").bottom(),
             13.0,
             "bottom pad",
         );
