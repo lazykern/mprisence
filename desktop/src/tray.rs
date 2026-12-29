@@ -173,7 +173,11 @@ impl TrayModel {
         let open = self.open_players();
         if open.is_empty() {
             let mut props = PropMap::new();
-            insert_str(&mut props, "label", "No players open");
+            let label = match self.connection {
+                ServiceConnection::OlderRunning => "Older version running",
+                _ => "No players open",
+            };
+            insert_str(&mut props, "label", label);
             insert_bool(&mut props, "enabled", false);
             children.push(wrap_node(ITEM_NO_PLAYERS, props));
         } else {
@@ -656,7 +660,7 @@ fn refresh_from_service(
     model: &Arc<Mutex<TrayModel>>,
     watch: &mut UnitWatch,
 ) -> (u32, Option<Duration>) {
-    let fetched = ipc::fetch(conn, &ipc::unit_is_active, watch, Instant::now());
+    let fetched = ipc::fetch(conn, &service::runs_without_a_name, watch, Instant::now());
     let broken = ipc::read_config_file(fetched.state.as_ref())
         .broken
         .is_some();
