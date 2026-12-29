@@ -1,4 +1,9 @@
-use std::{cell::RefCell, collections::HashMap, rc::Rc, time::Duration};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use dbus::{
     arg::{Arg, ArgType, Get, Variant},
@@ -8,7 +13,7 @@ use dbus::{
 use mpris::{Metadata, MetadataValue, PlaybackStatus};
 use thiserror::Error;
 
-use super::PlayerDiscoveryError;
+use super::{stall, PlayerDiscoveryError};
 
 const DBUS_DESTINATION: &str = "org.freedesktop.DBus";
 const DBUS_PATH: &str = "/org/freedesktop/DBus";
@@ -28,13 +33,15 @@ pub enum ClientError {
     Message(String),
     #[error("invalid playback status: {0}")]
     PlaybackStatus(String),
+    #[error("the player is not answering")]
+    Stalled,
 }
 
 impl ClientError {
     pub fn name(&self) -> Option<&str> {
         match self {
             Self::DBus(error) => error.name(),
-            Self::Message(_) | Self::PlaybackStatus(_) => None,
+            Self::Message(_) | Self::PlaybackStatus(_) | Self::Stalled => None,
         }
     }
 
@@ -42,6 +49,7 @@ impl ClientError {
         match self {
             Self::DBus(error) => error.message(),
             Self::Message(message) | Self::PlaybackStatus(message) => Some(message),
+            Self::Stalled => None,
         }
     }
 }
@@ -74,12 +82,16 @@ impl PlayerFinder {
         let mut names = reply
             .read1::<Vec<String>>()
             .map_err(|error| ClientError::Message(error.to_string()))?;
+        stall::forget_missing(&names);
         names.retain(|name| name.starts_with(MPRIS_BUS_PREFIX));
         names.sort_unstable();
 
         let players = names
             .into_iter()
             .map(|bus_name| Player::new(self.connection.clone(), bus_name, self.player_timeout_ms))
+            .filter(|player| {
+                !matches!(player, Err(err) if matches!(err.client_error(), ClientError::Stalled))
+            })
             .collect::<Vec<_>>();
         Ok(players.into_iter())
     }
@@ -121,29 +133,55 @@ impl Player {
         .map_err(|source| {
             PlayerDiscoveryError::new(bus_name.clone(), "resolving its D-Bus owner", source)
         })?;
-        let identity = get_property::<String>(
-            &connection,
-            &bus_name,
-            ROOT_INTERFACE,
-            "Identity",
-            timeout_ms,
-        )
-        .map_err(|source| {
-            PlayerDiscoveryError::new(
-                bus_name.clone(),
-                "reading org.mpris.MediaPlayer2.Identity",
-                source,
-            )
-        })?;
-
-        Ok(Self {
+        let mut player = Self {
             connection,
             bus_name,
             unique_name,
-            identity,
+            identity: String::new(),
             timeout_ms,
             snapshot: RefCell::new(None),
-        })
+        };
+        player.identity = player
+            .property(ROOT_INTERFACE, "Identity")
+            .map_err(|source| {
+                PlayerDiscoveryError::new(
+                    player.bus_name.clone(),
+                    "reading org.mpris.MediaPlayer2.Identity",
+                    source,
+                )
+            })?;
+        stall::remember_identity(&player.bus_name, &player.unique_name, &player.identity);
+        Ok(player)
+    }
+
+    /// Every call to the player goes through here, so a stalled one costs one
+    /// timeout and then nothing.
+    fn send(&self, request: Message) -> Result<Message, ClientError> {
+        let default = Duration::from_millis(self.timeout_ms.max(0) as u64);
+        let timeout = stall::allowance(&self.bus_name, &self.unique_name, default)
+            .ok_or(ClientError::Stalled)?;
+        let asked = Instant::now();
+        self.connection
+            .send_with_reply_and_block(request, timeout.as_millis() as i32)
+            .map_err(|error| {
+                // A player that exits mid-call gets the same error name at once.
+                if stall::is_timeout(&error) && asked.elapsed() >= timeout / 2 {
+                    stall::timed_out(&self.bus_name, &self.unique_name);
+                }
+                ClientError::DBus(error)
+            })
+    }
+
+    fn property<T>(&self, interface: &str, property: &str) -> Result<T, ClientError>
+    where
+        T: Arg + for<'a> Get<'a> + 'static,
+    {
+        let request = method_call(&self.bus_name, MPRIS_PATH, PROPERTIES_INTERFACE, "Get")?
+            .append2(interface.to_string(), property.to_string());
+        self.send(request)?
+            .read1::<Variant<T>>()
+            .map(|value| value.0)
+            .map_err(|error| ClientError::Message(error.to_string()))
     }
 
     pub fn bus_name(&self) -> &str {
@@ -158,14 +196,13 @@ impl Player {
         &self.identity
     }
 
-    pub fn set_dbus_timeout_ms(&mut self, timeout_ms: i32) {
-        self.timeout_ms = timeout_ms;
-    }
-
     /// Reads status, metadata and volume in one round trip and answers from
     /// them until `clear_snapshot`. Anything missing is still read on demand.
     pub fn take_snapshot(&self) {
         let snapshot = self.read_snapshot().ok();
+        if let Some(status) = snapshot.as_ref().and_then(|s| s.status.as_deref()) {
+            stall::remember_status(&self.bus_name, &self.unique_name, status);
+        }
         *self.snapshot.borrow_mut() = snapshot;
     }
 
@@ -176,10 +213,7 @@ impl Player {
     fn read_snapshot(&self) -> Result<Snapshot, ClientError> {
         let request = method_call(&self.bus_name, MPRIS_PATH, PROPERTIES_INTERFACE, "GetAll")?
             .append1(PLAYER_INTERFACE.to_string());
-        let reply = self
-            .connection
-            .send_with_reply_and_block(request, self.timeout_ms)?;
-        Ok(parse_snapshot(&reply))
+        Ok(parse_snapshot(&self.send(request)?))
     }
 
     pub fn get_playback_status(&self) -> Result<PlaybackStatus, ClientError> {
@@ -190,13 +224,7 @@ impl Player {
             .and_then(|s| s.status.clone());
         let value = match cached {
             Some(value) => value,
-            None => get_property::<String>(
-                &self.connection,
-                &self.bus_name,
-                PLAYER_INTERFACE,
-                "PlaybackStatus",
-                self.timeout_ms,
-            )?,
+            None => self.property(PLAYER_INTERFACE, "PlaybackStatus")?,
         };
         value
             .parse()
@@ -212,24 +240,12 @@ impl Player {
         {
             return Ok(metadata);
         }
-        let values = get_property::<HashMap<String, MetadataValue>>(
-            &self.connection,
-            &self.bus_name,
-            PLAYER_INTERFACE,
-            "Metadata",
-            self.timeout_ms,
-        )?;
+        let values: HashMap<String, MetadataValue> = self.property(PLAYER_INTERFACE, "Metadata")?;
         Ok(Metadata::from(values))
     }
 
     pub fn get_position(&self) -> Result<Duration, ClientError> {
-        let position = get_property::<i64>(
-            &self.connection,
-            &self.bus_name,
-            PLAYER_INTERFACE,
-            "Position",
-            self.timeout_ms,
-        )?;
+        let position: i64 = self.property(PLAYER_INTERFACE, "Position")?;
         Ok(Duration::from_micros(position.max(0) as u64))
     }
 
@@ -237,13 +253,7 @@ impl Player {
         if let Some(volume) = self.snapshot.borrow().as_ref().and_then(|s| s.volume) {
             return Ok(volume);
         }
-        get_property::<f64>(
-            &self.connection,
-            &self.bus_name,
-            PLAYER_INTERFACE,
-            "Volume",
-            self.timeout_ms,
-        )
+        self.property(PLAYER_INTERFACE, "Volume")
     }
 }
 
@@ -295,25 +305,6 @@ fn call_string_method(
     let reply = connection.send_with_reply_and_block(request, timeout_ms)?;
     reply
         .read1::<String>()
-        .map_err(|error| ClientError::Message(error.to_string()))
-}
-
-fn get_property<T>(
-    connection: &Connection,
-    destination: &str,
-    interface: &str,
-    property: &str,
-    timeout_ms: i32,
-) -> Result<T, ClientError>
-where
-    T: Arg + for<'a> Get<'a> + 'static,
-{
-    let request = method_call(destination, MPRIS_PATH, PROPERTIES_INTERFACE, "Get")?
-        .append2(interface.to_string(), property.to_string());
-    let reply = connection.send_with_reply_and_block(request, timeout_ms)?;
-    reply
-        .read1::<Variant<T>>()
-        .map(|value| value.0)
         .map_err(|error| ClientError::Message(error.to_string()))
 }
 

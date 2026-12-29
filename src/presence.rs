@@ -794,6 +794,10 @@ impl Presence {
     }
 
     /// Returns the current track's URL (xesam:url) if available.
+    pub fn is_stalled(&self) -> bool {
+        crate::player::stall::is_stalled(self.player.unique_name())
+    }
+
     pub fn clear_snapshot(&self) {
         self.player.clear_snapshot();
     }
@@ -1781,6 +1785,9 @@ impl Presence {
     }
 
     pub async fn publish_ready_artwork(&mut self) -> Result<(), DiscordError> {
+        if self.is_stalled() {
+            return Ok(());
+        }
         let Some(job) = self.artwork.job.as_mut() else {
             return Ok(());
         };

@@ -13,6 +13,7 @@ pub mod cmus;
 pub mod events;
 pub mod health;
 pub mod listing;
+pub mod stall;
 
 pub use client::{ClientError, Player, PlayerFinder};
 

@@ -22,6 +22,7 @@ use tokio::sync::{mpsc, Notify};
 
 pub async fn run_service() -> Result<(), error::Error> {
     info!("Starting mprisence");
+    player::stall::enable();
     config::initialize()?;
     let cfg_manager = config::get_config();
     let dbus = service::claim_bus_name()
@@ -103,7 +104,7 @@ impl Mprisence {
                 .values()
                 .filter_map(Presence::current_render_context)
                 .collect();
-            let not_shown = self
+            let mut not_shown: HashMap<String, &'static str> = self
                 .media_players
                 .values()
                 .filter_map(|presence| {
@@ -111,6 +112,14 @@ impl Mprisence {
                     Some((presence.player_id().player_bus_name.to_string(), reason))
                 })
                 .collect();
+            for stalled in player::stall::stalled_players() {
+                if stalled.confirmed {
+                    not_shown.insert(
+                        player::canonical_player_bus_name(&stalled.bus_name),
+                        "unreadable_player",
+                    );
+                }
+            }
             dbus.update_state(discord_connected, published, preview_contexts, not_shown);
         }
     }
@@ -126,6 +135,14 @@ impl Mprisence {
         debug!("Template and cover managers updated successfully");
 
         for presence in self.media_players.values_mut() {
+            if presence.is_stalled() {
+                presence.update_managers(
+                    self.template_manager.clone(),
+                    self.cover_manager.clone(),
+                    self.config.clone(),
+                );
+                continue;
+            }
             let pid = presence.player_id();
             let url = presence.current_url();
             let title = presence.current_title();
@@ -160,6 +177,9 @@ impl Mprisence {
         }
 
         self.media_players.retain(|_norm_id, presence| {
+            if presence.is_stalled() {
+                return true;
+            }
             let pid = presence.player_id();
             let url = presence.current_url();
             let title = presence.current_title();
@@ -280,10 +300,24 @@ impl Mprisence {
                         .iter()
                         .map(|p| format!("x:{}", p.bus_name())),
                 )
+                .chain(
+                    selected
+                        .stalled
+                        .iter()
+                        .map(|p| format!("z:{}:{}", p.bus_name, p.confirmed)),
+                )
                 .collect();
             sig_parts.sort_unstable();
             dbus.update_players_signature(sig_parts.join(","));
         }
+        // A player that has only just stopped answering may be busy, so it
+        // keeps its activity until a probe confirms otherwise.
+        let waiting: HashSet<String> = selected
+            .stalled
+            .iter()
+            .filter(|p| !p.confirmed)
+            .map(|p| p.unique_name.clone())
+            .collect();
         let candidates = selected.shown;
 
         // Phase 1.6: presence-key migration. When URL-merge changes the
@@ -296,6 +330,7 @@ impl Mprisence {
             let existing: HashMap<SmolStr, SmolStr> = self
                 .media_players
                 .iter()
+                .filter(|(_, p)| !waiting.contains(p.player_id().unique_name.as_str()))
                 .map(|(k, p)| (k.clone(), p.player_id().player_bus_name.clone()))
                 .collect();
 
@@ -462,6 +497,11 @@ impl Mprisence {
 
         // Phase 3: remove entries whose player has gone away or been reconfigured.
         self.media_players.retain(|norm_id, presence| {
+            if !current_norm_ids.contains(norm_id)
+                && waiting.contains(presence.player_id().unique_name.as_str())
+            {
+                return true;
+            }
             let (identity, player_bus_name) = {
                 let pid = presence.player_id();
                 (pid.identity.clone(), pid.player_bus_name.clone())
