@@ -56,22 +56,26 @@ fn bar(ui: &mut Ui, page: &mut PlayersPage, rows: &mut Rows) {
         (Filter::Shown, ("Shown", "Only shown players")),
         (Filter::Hidden, ("Hidden", "Only hidden players")),
     ];
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.set_min_height(28.0);
         let options = filters.map(|(_, words)| words);
         let on = filters.iter().position(|(f, _)| *f == page.filter);
-        ui.allocate_ui(Vec2::new(200.0, 28.0), |ui| {
-            if let Some(i) = controls::segments(ui, &options, on.unwrap_or(0), &p) {
-                page.filter = filters[i].0;
-            }
-        });
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let label = "Add a player or website";
-            if controls::button(ui, label, label, !rows.readonly(), &p) {
-                page.leave();
-                page.sub = Sub::Add(Default::default());
-            }
-        });
+        if let Some(i) = controls::segments(ui, &options, on.unwrap_or(0), &p) {
+            page.filter = filters[i].0;
+        }
+        let label = "Add a player or website";
+        let text =
+            ui.painter()
+                .layout_no_wrap(label.to_owned(), crate::theme::font_regular(14.0), p.ink);
+        let wide = text.size().x + 24.0;
+        if wide > ui.available_size_before_wrap().x {
+            ui.end_row();
+        }
+        ui.add_space((ui.available_size_before_wrap().x - wide).max(0.0));
+        if controls::button(ui, label, label, !rows.readonly(), &p) {
+            page.leave();
+            page.sub = Sub::Add(Default::default());
+        }
     });
     ui.add_space(SPACE_4);
 }
