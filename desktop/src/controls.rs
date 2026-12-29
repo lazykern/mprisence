@@ -164,12 +164,14 @@ pub fn mark_button(ui: &mut Ui, mark: Mark, name: &str, enabled: bool, p: &Palet
     let painter = ui.painter();
     match mark {
         Mark::Up => {
-            painter.line_segment([at(-4.0, 2.0), at(0.0, -2.0)], stroke);
-            painter.line_segment([at(0.0, -2.0), at(4.0, 2.0)], stroke);
+            painter.line_segment([at(0.0, 5.0), at(0.0, -5.0)], stroke);
+            painter.line_segment([at(-4.0, -1.0), at(0.0, -5.0)], stroke);
+            painter.line_segment([at(0.0, -5.0), at(4.0, -1.0)], stroke);
         }
         Mark::Down => {
-            painter.line_segment([at(-4.0, -2.0), at(0.0, 2.0)], stroke);
-            painter.line_segment([at(0.0, 2.0), at(4.0, -2.0)], stroke);
+            painter.line_segment([at(0.0, -5.0), at(0.0, 5.0)], stroke);
+            painter.line_segment([at(-4.0, 1.0), at(0.0, 5.0)], stroke);
+            painter.line_segment([at(0.0, 5.0), at(4.0, 1.0)], stroke);
         }
         Mark::Remove => {
             painter.line_segment([at(-3.5, -3.5), at(3.5, 3.5)], stroke);

@@ -533,13 +533,15 @@ impl Mprisence {
                             }
                             interval = tokio::time::interval(Duration::from_millis(self.config.interval()));
 
+                            let mut failed = None;
                             if let Err(e) = self.handle_config_change().await {
                                 error!("Failed to handle configuration change: {}", e);
+                                failed = Some(self.config.apply_error(&e.to_string()));
                             } else if let Err(e) = self.update().await {
                                 error!("Failed to refresh players after config reload: {}", e);
                             }
                             if let Some(dbus) = &self.dbus {
-                                dbus.update_config_error(None);
+                                dbus.update_config_error(failed);
                             }
                         },
                         config::ConfigChange::Error(e) => {
@@ -633,14 +635,16 @@ impl Mprisence {
                             fallback_poll_interval = tokio::time::interval(
                                 Duration::from_millis(self.config.fallback_poll_interval()),
                             );
+                            let mut failed = None;
                             if let Err(e) = self.handle_config_change().await {
                                 error!("Failed to handle configuration change: {}", e);
+                                failed = Some(self.config.apply_error(&e.to_string()));
                             } else if let Err(e) = self.update().await {
                                 error!("Failed to refresh players after config reload: {}", e);
                             }
                             self.ensure_listeners(&event_tx);
                             if let Some(dbus) = &self.dbus {
-                                dbus.update_config_error(None);
+                                dbus.update_config_error(failed);
                             }
                         },
                         config::ConfigChange::Error(e) => {

@@ -1,3 +1,4 @@
+use mprisence::config::load_config_from_file;
 use std::path::Path;
 use std::time::Instant;
 
@@ -243,6 +244,8 @@ pub struct BrokenConfig {
     pub message: String,
     pub line: Option<usize>,
     pub snippet: Option<String>,
+    /// The file still reads, so the app may write the fix.
+    pub editable: bool,
 }
 
 impl BrokenConfig {
@@ -253,6 +256,7 @@ impl BrokenConfig {
             Some(format!("{n}   {text}"))
         });
         Self {
+            editable: load_config_from_file(path).is_ok(),
             message: message
                 .lines()
                 .next()
@@ -270,6 +274,13 @@ pub struct ConfigFile {
     pub path: String,
     pub writable: bool,
     pub broken: Option<BrokenConfig>,
+}
+
+impl ConfigFile {
+    /// The file cannot be read, so nothing may be written over it.
+    pub fn unreadable(&self) -> bool {
+        self.broken.as_ref().is_some_and(|b| !b.editable)
+    }
 }
 
 #[derive(Debug, Clone)]

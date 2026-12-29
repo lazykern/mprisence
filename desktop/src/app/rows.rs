@@ -51,7 +51,7 @@ pub fn label_width(ui: &Ui) -> f32 {
 
 impl Rows<'_> {
     pub fn readonly(&self) -> bool {
-        !self.snapshot.config.writable || self.snapshot.config.broken.is_some()
+        !self.snapshot.config.writable || self.snapshot.config.unreadable()
     }
 
     fn needs_met(&self, settings: &Settings, needs: Needs, path: &[String]) -> bool {
@@ -518,13 +518,15 @@ impl Rows<'_> {
             cancel = edited.escaped;
         });
         let unsaved = self.forms.drafts.get(path).is_some_and(|d| *d != stored);
-        ui.horizontal_wrapped(|ui| {
-            if unsaved {
-                save |= controls::primary(ui, "Save", &format!("Save {name}"), enabled, &p);
-                cancel |= controls::button(ui, "Cancel", &format!("Cancel {name}"), true, &p);
-            }
-            self.reset_button(ui, setting, path, name);
-        });
+        if unsaved || modified {
+            ui.horizontal_wrapped(|ui| {
+                if unsaved {
+                    save |= controls::primary(ui, "Save", &format!("Save {name}"), enabled, &p);
+                    cancel |= controls::button(ui, "Cancel", &format!("Cancel {name}"), true, &p);
+                }
+                self.reset_button(ui, setting, path, name);
+            });
+        }
         if cancel {
             self.forms.drafts.remove(path);
             self.forms.errors.remove(path);
@@ -610,8 +612,15 @@ impl Rows<'_> {
                     if controls::button(ui, "Remove", &format!("Remove {name}"), enabled, &p) {
                         self.forms.ask = Some(Ask::RemoveSecret(path.to_vec()));
                     }
-                } else if controls::button(ui, "Add", &format!("Add {name}"), enabled, &p) {
-                    self.forms.open(path);
+                } else {
+                    let add = match path.last().map(String::as_str) {
+                        Some("api_key") => "+ Add a key",
+                        Some("user_hash") => "+ Add a user hash",
+                        _ => "Add",
+                    };
+                    if controls::button(ui, add, &format!("Add {name}"), enabled, &p) {
+                        self.forms.open(path);
+                    }
                 }
             });
         }

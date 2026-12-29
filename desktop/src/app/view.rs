@@ -136,10 +136,11 @@ impl View {
             });
 
         self.forms.observe_mode(&self.snapshot);
+        self.request_preview(&mut actions);
         self.draw_notices(ui, edge, &palette, &mut actions);
 
         let status = self.tab == Tab::Status && !self.search.open;
-        let idle = self.idle().filter(|_| status);
+        let idle = self.idle().filter(|_| status && self.card.open.is_none());
         let footer = self.snapshot.status_message.clone().or_else(|| {
             (idle != Some(Idle::NoList))
                 .then(|| self.snapshot.problem.clone())
@@ -178,7 +179,7 @@ impl View {
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 Frame::new().inner_margin(margin).show(ui, |ui| {
-                                    self.draw_open_now(ui, &palette, &mut actions);
+                                    self.draw_inspector(ui, &palette, &mut actions);
                                 });
                             });
                     });
@@ -200,7 +201,7 @@ impl View {
                                     .rect_filled(line, CornerRadius::ZERO, palette.line);
                             }
                             Frame::new().inner_margin(margin).show(ui, |ui| {
-                                self.draw_open_now(ui, &palette, &mut actions);
+                                self.draw_inspector(ui, &palette, &mut actions);
                             });
                         });
                 }
@@ -211,7 +212,8 @@ impl View {
 
     /// With Discord closed the service publishes nothing, so there is no card to show.
     fn has_stage(&self) -> bool {
-        self.snapshot.discord_connected()
+        self.card.open.is_some()
+            || self.snapshot.discord_connected()
             || self
                 .snapshot
                 .state
@@ -355,6 +357,9 @@ impl View {
         let row_shown = self.tab == Tab::Settings && !self.search.open;
         self.snapshot.status_message = result.as_ref().err().filter(|_| !row_shown).cloned();
         let by_service = self.snapshot.is_running();
+        if result.is_ok() {
+            self.card.restored();
+        }
         self.forms.restored(result, can_undo, by_service);
     }
 
@@ -376,6 +381,7 @@ impl View {
         self.leave_page(&palette, actions);
         self.tab = tab;
         self.search.close();
+        self.card.close();
         self.forms.ask = None;
         self.forms.open_editor = None;
         if tab == Tab::Settings {
@@ -569,6 +575,15 @@ impl View {
                     p,
                     actions,
                 );
+            });
+        }
+
+        // With no card to say it, the notice does.
+        let carded = self.has_stage() && self.idle().is_none();
+        let status = self.tab == Tab::Status && !self.search.open && self.card.open.is_none();
+        if let Some(line) = self.mistaken_line().filter(|_| status && !carded) {
+            band(root_ui, "notice_line", p.bad_bg, &mut |ui| {
+                ui.vertical(|ui| self.mistake_note(ui, line, p));
             });
         }
 

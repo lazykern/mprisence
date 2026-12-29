@@ -12,6 +12,7 @@ use mprisence::config::{config_error_with_line, edit::config_path, load_config_f
 use mprisence::{autostart, dbus_api, service};
 use serde::de::DeserializeOwned;
 
+use crate::app::card::preview as card;
 use crate::model::{
     BrokenConfig, ConfigFile, PlayerIcons, PlayerRow, PlayersReply, ServiceConnection, ServiceState,
 };
@@ -285,6 +286,7 @@ pub enum BackendEvent {
         tray: bool,
         error: Option<(&'static str, String)>,
     },
+    Card(card::Reply),
     Error(String),
 }
 
@@ -302,6 +304,7 @@ pub enum BackendCommand {
     ReadStartup,
     SetLogin(bool),
     SetTray(bool),
+    Card(card::Action),
 }
 
 pub fn merge_refreshes(queued: Vec<BackendCommand>) -> (Vec<BackendCommand>, bool) {
@@ -311,9 +314,12 @@ pub fn merge_refreshes(queued: Vec<BackendCommand>) -> (Vec<BackendCommand>, boo
         .filter(|c| *c != BackendCommand::Refresh)
         .collect();
     let refresh = rest.len() < total
-        || rest
-            .iter()
-            .any(|c| !matches!(c, BackendCommand::OpenPath(_) | BackendCommand::ReadStartup));
+        || rest.iter().any(|c| {
+            !matches!(
+                c,
+                BackendCommand::OpenPath(_) | BackendCommand::ReadStartup | BackendCommand::Card(_)
+            )
+        });
     (rest, refresh)
 }
 
@@ -434,6 +440,18 @@ impl Worker {
                 self.send(BackendEvent::RestoreUndone(result));
             }
             BackendCommand::ReadStartup => self.send_startup(None),
+            // A picture can take seconds, so it gets its own connection.
+            BackendCommand::Card(action @ card::Action::CheckPicture { .. }) => {
+                let (events, wake) = (self.events.clone(), self.wake.clone());
+                thread::spawn(move || {
+                    let conn = Connection::new_session().ok();
+                    let _ = events.send(BackendEvent::Card(card::run(conn.as_ref(), action)));
+                    wake();
+                });
+            }
+            BackendCommand::Card(action) => {
+                self.send(BackendEvent::Card(card::run(self.conn.as_ref(), action)));
+            }
             BackendCommand::SetLogin(on) => {
                 let error = system::set_login(on).err().map(|e| ("app.login", e));
                 self.send_startup(error);
