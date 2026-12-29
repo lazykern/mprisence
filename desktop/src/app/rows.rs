@@ -1,6 +1,6 @@
 //! One setting as a row, the same on every page and in the search results.
 
-use egui::{Align, Id, Layout, RichText, Ui, Vec2};
+use egui::{Align, Id, Layout, RichText, Shape, Ui, Vec2};
 use serde_json::{json, Value};
 
 use super::forms::{Ask, Forms};
@@ -91,8 +91,28 @@ impl Rows<'_> {
         self.submit(vec![Change::set(path, value)], "Setting changed", true);
     }
 
+    /// A row a search result can lead to.
+    pub fn landing(&mut self, ui: &mut Ui, path: &[String], add: impl FnOnce(&mut Self, &mut Ui)) {
+        let backdrop = ui.painter().add(Shape::Noop);
+        let rect = ui.scope(|ui| add(self, ui)).response.rect;
+        if self.forms.hit.as_deref() == Some(path) {
+            ui.painter().set(
+                backdrop,
+                Shape::rect_filled(rect.expand(3.0), 4, self.p.sel),
+            );
+        }
+        if self.forms.reveal.take_if(|p| p == path).is_some() {
+            ui.scroll_to_rect(rect, Some(Align::Center));
+        }
+    }
+
     /// The whole row: words, control, help and what went wrong.
     pub fn row(&mut self, ui: &mut Ui, setting: &Setting, path: &[String], name: &str) {
+        self.landing(ui, path, |rows, ui| rows.bare_row(ui, setting, path, name));
+        ui.add_space(SPACE_4);
+    }
+
+    fn bare_row(&mut self, ui: &mut Ui, setting: &Setting, path: &[String], name: &str) {
         let p = self.p;
         match setting.kind {
             Kind::Bool | Kind::Shown | Kind::Login | Kind::Tray => {
@@ -132,7 +152,6 @@ impl Rows<'_> {
                 });
             }
         }
-        ui.add_space(SPACE_4);
     }
 
     /// Help, notes and errors below a control.

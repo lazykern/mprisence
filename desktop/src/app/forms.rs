@@ -50,6 +50,10 @@ pub struct Forms {
     pub open_editor: Option<Path>,
     /// The input that takes the keyboard when it first shows.
     pub focus: Option<Path>,
+    /// The row a search result leads to, scrolled into view once.
+    pub reveal: Option<Path>,
+    /// The row painted as that result.
+    pub hit: Option<Path>,
     pub provider_order: Vec<String>,
     next_ticket: u64,
     /// The service keeps what it needs to undo its own restore.

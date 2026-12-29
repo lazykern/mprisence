@@ -497,3 +497,41 @@ fn undo_of_a_restore_goes_away_with_the_service_that_holds_it() {
     harness.run();
     assert!(harness.query_by_label("Undo").is_none());
 }
+
+#[test]
+fn a_result_scrolls_to_its_row_on_the_settings_page() {
+    for (words, result, row, role) in [
+        (
+            "tray",
+            "Show Show a tray icon in Settings",
+            "Show a tray icon",
+            Role::CheckBox,
+        ),
+        (
+            "as soon as",
+            "Show Update as soon as something changes in Settings",
+            "Update as soon as something changes",
+            Role::CheckBox,
+        ),
+    ] {
+        let (mut harness, _) = page(snapshot(""), Tab::Status);
+        harness.set_size(egui::vec2(700.0, 420.0));
+        search(&mut harness, words);
+        harness.get_by_role_and_label(Role::Button, result).click();
+        harness.run();
+        assert_eq!(harness.state().tab, Tab::Settings);
+        assert!(!harness.state().search.open);
+        let at = harness.get_by_role_and_label(role, row).rect();
+        assert!(at.top() > 0.0 && at.bottom() < 420.0, "{row} at {at:?}");
+    }
+}
+
+#[test]
+fn a_player_result_is_its_name_over_what_it_is() {
+    let (mut harness, _) = page(snapshot(""), Tab::Status);
+    search(&mut harness, "vlc");
+    let name = harness.get_by_label("VLC Media Player").rect();
+    let word = harness.get_by_label("Player").rect();
+    assert!(word.top() >= name.bottom() - 1.0);
+    assert!((word.left() - name.left()).abs() < 1.0);
+}

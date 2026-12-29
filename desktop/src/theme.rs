@@ -233,6 +233,17 @@ pub fn draw_focus_ring(ui: &Ui, rect: Rect, rounding: f32, p: &Palette) {
     );
 }
 
+/// The glass inside the left edge of the search field.
+pub fn draw_magnifier(ui: &Ui, field: Rect, p: &Palette) {
+    let center = egui::pos2(field.left() + 12.0, field.center().y - 1.0);
+    let stroke = Stroke::new(1.5, p.dim);
+    ui.painter().circle_stroke(center, 4.5, stroke);
+    ui.painter().line_segment(
+        [center + Vec2::splat(3.2), center + Vec2::splat(6.5)],
+        stroke,
+    );
+}
+
 pub fn switch(ui: &mut Ui, on: bool, enabled: bool, label: &str, p: &Palette) -> Response {
     let desired = Vec2::new(36.0, 20.0);
     let (rect, response) = ui.allocate_exact_size(

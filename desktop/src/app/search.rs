@@ -1,6 +1,10 @@
 //! One search over every setting, shown in place of the page.
 
-use egui::{Align, Layout, RichText, Sense, Ui, Vec2};
+use std::ops::Range;
+
+use egui::accesskit::Role;
+use egui::text::{LayoutJob, TextFormat};
+use egui::{Align, Id, Layout, RichText, Sense, Shape, Ui, Vec2, WidgetInfo};
 
 use super::rows::Rows;
 use crate::bidi::reorder_for_display;
@@ -211,11 +215,7 @@ fn of_source(source: &Source) -> impl Iterator<Item = &'static Setting> + '_ {
 }
 
 pub fn find(text: &str, all: &[Source]) -> Found {
-    let tokens: Vec<String> = text
-        .to_lowercase()
-        .split_whitespace()
-        .map(str::to_owned)
-        .collect();
+    let tokens = tokens(text);
     let mut found = Found::default();
     if tokens.is_empty() {
         return found;
@@ -272,6 +272,88 @@ pub fn find(text: &str, all: &[Source]) -> Found {
     found
 }
 
+fn tokens(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Where a lowercase word sits in the text. Latin words only match at a word start.
+fn matched(text: &str, token: &str) -> Option<Range<usize>> {
+    if token.len() < 2 && token.is_ascii() {
+        return None;
+    }
+    let mut before = ' ';
+    text.char_indices().find_map(|(start, first)| {
+        let inside = token.is_ascii() && before.is_ascii_alphanumeric();
+        before = first;
+        if inside {
+            return None;
+        }
+        let mut rest = text[start..].chars();
+        let mut end = start;
+        for wanted in token.chars() {
+            let found = rest.next()?;
+            if !found.to_lowercase().eq([wanted]) {
+                return None;
+            }
+            end += found.len_utf8();
+        }
+        Some(start..end)
+    })
+}
+
+/// The text with the first searched word found in it set in bold.
+fn marked(ui: &Ui, text: &str, tokens: &[String], p: &theme::Palette) -> LayoutJob {
+    let plain = TextFormat::simple(theme::font_regular(14.0), p.ink);
+    let bold = TextFormat::simple(theme::font_semibold(ui.ctx(), 14.0), p.ink);
+    let mut job = LayoutJob::default();
+    match tokens.iter().find_map(|t| matched(text, t)) {
+        Some(at) => {
+            job.append(&text[..at.start], 0.0, plain.clone());
+            job.append(&text[at.clone()], 0.0, bold);
+            job.append(&text[at.end..], 0.0, plain);
+        }
+        None => job.append(text, 0.0, plain),
+    }
+    job
+}
+
+/// A title over a dim line. With a name the pair is one button.
+fn entry(
+    ui: &mut Ui,
+    title: LayoutJob,
+    caption: &str,
+    name: Option<&str>,
+    p: &theme::Palette,
+) -> bool {
+    let backdrop = ui.painter().add(Shape::Noop);
+    let words = ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.add(egui::Label::new(title).wrap().selectable(false));
+        let small = RichText::new(caption)
+            .font(theme::font_regular(13.0))
+            .color(p.dim);
+        ui.add(egui::Label::new(small).wrap().selectable(false));
+    });
+    let Some(name) = name else {
+        return false;
+    };
+    let rect = words.response.rect;
+    let button = ui.interact(rect, Id::unique(("result", name)), Sense::click());
+    button.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+    controls::named(ui, &button, name);
+    if button.hovered() {
+        ui.painter()
+            .set(backdrop, Shape::rect_filled(rect.expand(3.0), 4, p.hov));
+    }
+    if button.has_focus() {
+        theme::draw_focus_ring(ui, rect, 4.0, p);
+    }
+    button.clicked()
+}
+
 /// One setting among the results. Whatever has no page yet is changed right here.
 fn result(
     ui: &mut Ui,
@@ -280,6 +362,7 @@ fn result(
     path: &[String],
     name: &str,
     place: &str,
+    tokens: &[String],
 ) -> bool {
     let p = rows.p;
     let mut open_page = false;
@@ -301,20 +384,11 @@ fn result(
         );
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            ui.add(egui::Label::new(setting.label).wrap());
-            let small = RichText::new(place)
-                .font(theme::font_regular(13.0))
-                .color(p.dim);
-            if setting.has_page() {
-                let link = ui.add(egui::Label::new(small).sense(Sense::click()));
-                controls::named(ui, &link, &format!("Show {name} in Settings"));
-                if link.has_focus() {
-                    theme::draw_focus_ring(ui, link.rect, 4.0, &p);
-                }
-                open_page = link.clicked();
-            } else {
-                ui.label(small);
-            }
+            let title = marked(ui, setting.label, tokens, &p);
+            let link = setting
+                .has_page()
+                .then(|| format!("Show {name} in Settings"));
+            open_page = entry(ui, title, place, link.as_deref(), &p);
             ui.spacing_mut().item_spacing.y = SPACE_4;
             if !checkable {
                 ui.add_space(SPACE_4);
@@ -327,7 +401,13 @@ fn result(
     open_page
 }
 
-fn source_row(ui: &mut Ui, rows: &mut Rows, search: &mut Search, source: &Source) {
+fn source_row(
+    ui: &mut Ui,
+    rows: &mut Rows,
+    search: &mut Search,
+    source: &Source,
+    tokens: &[String],
+) {
     let p = rows.p;
     ui.horizontal(|ui| {
         ui.set_min_height(32.0);
@@ -362,14 +442,11 @@ fn source_row(ui: &mut Ui, rows: &mut Rows, search: &mut Search, source: &Source
         theme::draw_player_icon(ui, icon, &source.id, &source.label);
         let open = search.expanded.as_ref() == Some(&source.id);
         let label = reorder_for_display(&source.label).into_owned();
-        if controls::button(ui, &label, &format!("{} settings", source.label), true, &p) {
+        let title = marked(ui, &label, tokens, &p);
+        let name = format!("{} settings", source.label);
+        if entry(ui, title, source.word(), Some(&name), &p) {
             search.expanded = (!open).then(|| source.id.clone());
         }
-        ui.label(
-            RichText::new(source.word())
-                .font(theme::font_regular(13.0))
-                .color(p.dim),
-        );
     });
     if search.expanded.as_ref() == Some(&source.id) {
         ui.indent(&source.id, |ui| {
@@ -394,9 +471,9 @@ fn subheading(ui: &mut Ui, rows: &Rows, title: &str) {
     ui.add_space(SPACE_4);
 }
 
-/// Returns true when a result asks for the Settings page.
-pub fn show(ui: &mut Ui, rows: &mut Rows, search: &mut Search) -> bool {
-    let mut open_page = false;
+/// Returns the setting a result asks to see on the Settings page.
+pub fn show(ui: &mut Ui, rows: &mut Rows, search: &mut Search) -> Option<Vec<String>> {
+    let mut open_page = None;
     ui.set_max_width(ui.available_width().min(WIDTH));
     ui.spacing_mut().item_spacing = Vec2::new(SPACE_8, SPACE_4);
     let all = sources(rows.snapshot.settings.as_ref(), &rows.snapshot.players);
@@ -408,7 +485,9 @@ pub fn show(ui: &mut Ui, rows: &mut Rows, search: &mut Search) -> bool {
                 continue;
             };
             let place = place(setting, &path);
-            open_page |= result(ui, rows, setting, &path, setting.label, &place);
+            if result(ui, rows, setting, &path, setting.label, &place, &[]) {
+                open_page = Some(path);
+            }
         }
         ui.add_space(SPACE_12);
         controls::hint(ui, "“vlc icon” finds the icon setting of VLC.", &rows.p);
@@ -416,6 +495,7 @@ pub fn show(ui: &mut Ui, rows: &mut Rows, search: &mut Search) -> bool {
     }
 
     let found = find(&search.text, &all);
+    let tokens = tokens(&search.text);
     let (max_sources, max) = if search.all {
         (usize::MAX, usize::MAX)
     } else {
@@ -424,7 +504,7 @@ pub fn show(ui: &mut Ui, rows: &mut Rows, search: &mut Search) -> bool {
     if !found.sources.is_empty() {
         subheading(ui, rows, "Players and websites");
         for source in found.sources.iter().take(max_sources) {
-            source_row(ui, rows, search, source);
+            source_row(ui, rows, search, source, &tokens);
         }
     }
     if !found.of_one.is_empty() {
@@ -433,7 +513,7 @@ pub fn show(ui: &mut Ui, rows: &mut Rows, search: &mut Search) -> bool {
             let field = setting.key.rsplit('.').next().unwrap_or_default();
             let path = source.path(field);
             let name = format!("{}: {}", source.label, setting.label);
-            result(ui, rows, setting, &path, &name, &source.label);
+            result(ui, rows, setting, &path, &name, &source.label, &tokens);
         }
     }
     if !found.settings.is_empty() {
@@ -446,7 +526,9 @@ pub fn show(ui: &mut Ui, rows: &mut Rows, search: &mut Search) -> bool {
             } else {
                 setting.label.to_string()
             };
-            open_page |= result(ui, rows, setting, path, &name, &place);
+            if result(ui, rows, setting, path, &name, &place, &tokens) {
+                open_page = Some(path.clone());
+            }
         }
     }
     let total = found.sources.len() + found.of_one.len() + found.settings.len();
@@ -462,4 +544,17 @@ pub fn show(ui: &mut Ui, rows: &mut Rows, search: &mut Search) -> bool {
         ui.label(format!("Nothing matches “{}”.", search.text.trim()));
     }
     open_page
+}
+
+#[cfg(test)]
+mod tests {
+    use super::matched;
+
+    #[test]
+    fn the_match_to_embolden_starts_a_word() {
+        assert_eq!(matched("VLC Media Player", "med"), Some(4..7));
+        assert_eq!(matched("Show the player icon", "how"), None);
+        assert_eq!(matched("Show the player icon", "i"), None);
+        assert_eq!(matched("Música", "mús"), Some(0..4));
+    }
 }

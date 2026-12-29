@@ -54,13 +54,15 @@ pub fn show(ui: &mut Ui, rows: &mut Rows) -> Option<&'static str> {
     row(ui, rows, "app.tray");
     rows.file_row(ui);
     if let Some(restore) = SETTINGS.iter().find(|s| s.kind == Kind::Restore) {
-        labelled(ui, "All settings", |ui| {
-            ui.vertical(|ui| {
-                let path = key(restore.key);
-                rows.control(ui, restore, &path, restore.label);
-                if let Some(error) = rows.forms.errors.get(&path) {
-                    controls::error_line(ui, error, &p);
-                }
+        let path = key(restore.key);
+        rows.landing(ui, &path, |rows, ui| {
+            labelled(ui, "All settings", |ui| {
+                ui.vertical(|ui| {
+                    rows.control(ui, restore, &path, restore.label);
+                    if let Some(error) = rows.forms.errors.get(&path) {
+                        controls::error_line(ui, error, &p);
+                    }
+                });
             });
         });
     }
@@ -125,14 +127,16 @@ pub fn show(ui: &mut Ui, rows: &mut Rows) -> Option<&'static str> {
         .settings
         .as_ref()
         .is_none_or(|s| rows.forms.value(s, &key("event_driven")) != false);
-    row(
-        ui,
-        rows,
-        if events {
-            "fallback_poll_interval"
-        } else {
-            "interval"
-        },
-    );
+    let (used, unused) = if events {
+        ("fallback_poll_interval", "interval")
+    } else {
+        ("interval", "fallback_poll_interval")
+    };
+    // The unused interval has no row, so a result for it lands on the choice.
+    if rows.forms.hit == Some(key(unused)) {
+        rows.forms.hit = Some(key("event_driven"));
+        rows.forms.reveal = rows.forms.hit.clone();
+    }
+    row(ui, rows, used);
     search
 }

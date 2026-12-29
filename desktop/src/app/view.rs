@@ -326,8 +326,14 @@ impl View {
                 } else {
                     ui.available_width().min(380.0)
                 })
-                .margin(Margin::symmetric(6, 4)),
+                .margin(Margin {
+                    left: 25,
+                    right: 6,
+                    top: 4,
+                    bottom: 4,
+                }),
         );
+        theme::draw_magnifier(ui, field.rect, p);
         controls::named(ui, &field, "Find a player or setting");
         self.mark("search", field.rect);
         if wanted {
@@ -361,6 +367,8 @@ impl View {
             actions,
         }
         .commit_numbers();
+        self.forms.reveal = None;
+        self.forms.hit = None;
     }
 
     pub fn open_tab(&mut self, tab: Tab, actions: &mut Vec<UiAction>) {
@@ -402,8 +410,10 @@ impl View {
                         actions,
                     };
                     if self.search.open {
-                        if search::show(ui, &mut rows, &mut self.search) {
+                        if let Some(path) = search::show(ui, &mut rows, &mut self.search) {
                             self.open_tab(Tab::Settings, actions);
+                            self.forms.reveal = Some(path.clone());
+                            self.forms.hit = Some(path);
                         }
                     } else if let Some(words) = settings::show(ui, &mut rows) {
                         self.search.start(words);
