@@ -175,7 +175,7 @@ impl Rows<'_> {
         }
         let error = self.forms.errors.get(path).cloned();
         let tray_note = setting.kind == Kind::Tray
-            && self.snapshot.tray_wanted
+            && self.snapshot.tray_on()
             && self.snapshot.tray != TrayStatus::Available;
         if lines.is_empty() && error.is_none() && !tray_note {
             return;
@@ -227,7 +227,7 @@ impl Rows<'_> {
                 }
             }
             Kind::Tray => {
-                let on = self.snapshot.tray_wanted;
+                let on = self.snapshot.tray_on();
                 if controls::check(ui, on, true, name, text, &p) {
                     self.forms.errors.remove(path);
                     self.actions.push(UiAction::SetTray(!on));

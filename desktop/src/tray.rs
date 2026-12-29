@@ -562,7 +562,7 @@ pub fn run_tray() -> Result<(), String> {
                             .name("mprisence-tray-power".to_string())
                             .spawn(move || {
                                 let (verb, result) = if start {
-                                    ("start", service::start())
+                                    ("start", ipc::start_service())
                                 } else {
                                     ("stop", service::stop())
                                 };

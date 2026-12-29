@@ -79,7 +79,7 @@ pub fn read_tray_status(conn: &Connection, is_gnome: bool) -> TrayStatus {
     }
 }
 
-fn tray_is_running(conn: &Connection) -> bool {
+pub(crate) fn tray_is_running(conn: &Connection) -> bool {
     let proxy = conn.with_proxy(
         "org.freedesktop.DBus",
         "/org/freedesktop/DBus",
@@ -111,8 +111,6 @@ impl PortalWatcher {
                     let _ = tx.send(PortalEvent::Theme(theme));
                     on_event();
                 }
-                let _ = tx.send(PortalEvent::TrayRunning(tray_is_running(&conn)));
-                on_event();
                 let tray = read_tray_status(&conn, is_gnome);
                 let _ = tx.send(PortalEvent::Tray(tray));
                 on_event();
@@ -183,8 +181,8 @@ impl PortalWatcher {
                     .with_interface("org.freedesktop.DBus")
                     .with_member("NameOwnerChanged")
                     .with_path("/org/freedesktop/DBus");
-                let tx_owner = tx;
-                let wake_owner = on_event;
+                let tx_owner = tx.clone();
+                let wake_owner = on_event.clone();
                 let _ = conn.add_match(owner_rule, move |_: (), c, msg| {
                     let (name, _old, new_owner): (Option<&str>, Option<&str>, Option<&str>) =
                         msg.get3();
@@ -205,6 +203,10 @@ impl PortalWatcher {
                     }
                     true
                 });
+
+                // Asked after the match, so no change falls between the two.
+                let _ = tx.send(PortalEvent::TrayRunning(tray_is_running(&conn)));
+                on_event();
 
                 while !stop_bg.load(Ordering::Relaxed) {
                     if conn.process(Duration::from_secs(30)).is_err() {

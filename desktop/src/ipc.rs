@@ -1,13 +1,17 @@
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use dbus::arg::{AppendAll, ReadAll};
+use dbus::arg::{AppendAll, ReadAll, RefArg, Variant};
 use dbus::blocking::Connection;
 use dbus::message::{MatchRule, MessageType};
+use dbus::Path as DbusPath;
 use mprisence::config::{config_error_with_line, edit::config_path, load_config_from_file};
 use mprisence::{autostart, dbus_api, service};
 use serde::de::DeserializeOwned;
@@ -237,23 +241,153 @@ fn file_stamp(path: &std::path::Path) -> Option<(SystemTime, u64)> {
     Some((meta.modified().ok()?, meta.len()))
 }
 
+const SYSTEMD: &str = "org.freedesktop.systemd1";
+const SYSTEMD_PATH: &str = "/org/freedesktop/systemd1";
+const SYSTEMD_MANAGER: &str = "org.freedesktop.systemd1.Manager";
+const SCOPE_TIMEOUT: Duration = Duration::from_secs(2);
+const APP_ID: &str = "io.github.lazykern.mprisence";
+type UnitProperty = (&'static str, Variant<Box<dyn RefArg>>);
+
+static SPAWNING: RwLock<()> = RwLock::new(());
+
+/// Blocks until every process being started has its own scope.
+pub fn finish_spawns() {
+    drop(SPAWNING.write());
+}
+
+/// Starts a process that outlives this one, even when this one runs as a systemd service.
 pub fn spawn_reaped(mut command: Command) -> std::io::Result<()> {
-    let mut child = command
+    let _spawning = SPAWNING.read();
+    let app_id = if command.get_program() == "xdg-open" {
+        "mprisence_open"
+    } else {
+        APP_ID
+    };
+    // The child waits at the gate, so whatever it forks starts inside the scope.
+    let (mut gate, mut child_gate) = UnixStream::pair()?;
+    gate.set_read_timeout(Some(SCOPE_TIMEOUT))?;
+    child_gate.set_read_timeout(Some(SCOPE_TIMEOUT * 3))?;
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
+        .stderr(Stdio::null());
+    // SAFETY: only getpid, send and recv run between fork and exec.
+    unsafe {
+        command.pre_exec(move || {
+            let _ = child_gate.write_all(&std::process::id().to_ne_bytes());
+            let _ = child_gate.read(&mut [0]);
+            Ok(())
+        });
+    }
+    let (started, start) = mpsc::channel();
+    // `spawn` returns only after exec, so it cannot run on the thread that opens the gate.
     thread::Builder::new()
         .name("mprisence-reap".to_string())
-        .spawn(move || {
-            let _ = child.wait();
+        .spawn(move || match command.spawn() {
+            Ok(mut child) => {
+                let _ = started.send(Ok(()));
+                let _ = child.wait();
+            }
+            Err(err) => {
+                let _ = started.send(Err(err));
+            }
         })?;
-    Ok(())
+    let mut pid = [0; 4];
+    if gate.read_exact(&mut pid).is_ok() {
+        move_to_own_scope(u32::from_ne_bytes(pid), app_id);
+        let _ = gate.write_all(&[1]);
+    }
+    start.recv().map_err(std::io::Error::other)?
+}
+
+fn move_to_own_scope(pid: u32, app_id: &str) {
+    if let Err(err) = start_scope(pid, app_id) {
+        log::warn!("Process {pid} stays in this process's cgroup: {err}");
+    }
+}
+
+fn start_scope(pid: u32, app_id: &str) -> Result<(), String> {
+    let fail = |err: dbus::Error| err.to_string();
+    let conn = Connection::new_session().map_err(fail)?;
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let scope = format!("app-{app_id}-{pid}{nanos}.scope");
+
+    let (finished, job) = mpsc::channel();
+    let unit = scope.clone();
+    let removed = MatchRule::new()
+        .with_type(MessageType::Signal)
+        .with_interface(SYSTEMD_MANAGER)
+        .with_member("JobRemoved")
+        .with_path(SYSTEMD_PATH);
+    conn.add_match(removed, move |_: (), _c, msg| {
+        let (_, _, name, result) = msg.get4::<u32, DbusPath, &str, &str>();
+        if name == Some(unit.as_str()) {
+            let _ = finished.send(result.map(str::to_owned));
+        }
+        true
+    })
+    .map_err(fail)?;
+
+    let property = |name, value: Box<dyn RefArg>| -> UnitProperty { (name, Variant(value)) };
+    let properties = vec![
+        property("PIDs", Box::new(vec![pid])),
+        property("Slice", Box::new("app.slice".to_string())),
+        property("CollectMode", Box::new("inactive-or-failed".to_string())),
+    ];
+    let aux: Vec<(&str, Vec<UnitProperty>)> = Vec::new();
+    let _: (DbusPath,) = conn
+        .with_proxy(SYSTEMD, SYSTEMD_PATH, SCOPE_TIMEOUT)
+        .method_call(
+            SYSTEMD_MANAGER,
+            "StartTransientUnit",
+            (&scope, "fail", properties, aux),
+        )
+        .map_err(fail)?;
+
+    // The reply only says the job is queued.
+    let deadline = Instant::now() + SCOPE_TIMEOUT;
+    loop {
+        if let Ok(result) = job.try_recv() {
+            return match result.as_deref() {
+                Some("done") => Ok(()),
+                other => Err(format!("systemd answered {other:?} for {scope}")),
+            };
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(format!("systemd did not start {scope} in time"));
+        }
+        conn.process(left).map_err(fail)?;
+    }
+}
+
+/// Without a unit, the service is a child of this process and needs its own scope.
+pub fn start_service() -> Result<String, String> {
+    let _spawning = SPAWNING.read();
+    let result = service::start();
+    if let Some(pid) =
+        service::daemon_pid().filter(|pid| parent_of(*pid) == Some(std::process::id()))
+    {
+        move_to_own_scope(pid, APP_ID);
+    }
+    result
+}
+
+fn parent_of(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
 }
 
 pub fn restart_service() -> Result<String, String> {
     service::stop()?;
-    service::start()
+    start_service()
 }
 
 #[derive(Debug, Clone)]
@@ -410,7 +544,7 @@ impl Worker {
             }
             BackendCommand::StartService => self.send(BackendEvent::PowerDone {
                 starting: true,
-                result: service::start(),
+                result: start_service(),
             }),
             BackendCommand::StopService => self.send(BackendEvent::PowerDone {
                 starting: false,
@@ -611,5 +745,11 @@ mod tests {
             })
             .count();
         assert_eq!(zombies, 0);
+    }
+
+    #[test]
+    fn a_missing_program_is_still_reported() {
+        let err = spawn_reaped(Command::new("/nonexistent/program")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
     }
 }

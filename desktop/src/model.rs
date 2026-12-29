@@ -330,10 +330,13 @@ impl AppSnapshot {
         self.connection == ServiceConnection::Running
     }
 
+    /// An icon is showing now or will be at the next login.
+    pub fn tray_on(&self) -> bool {
+        self.tray_running || self.tray_wanted
+    }
+
     pub fn show_tray_note(&self) -> bool {
-        self.tray != TrayStatus::Available
-            && (self.tray_running || self.tray_wanted)
-            && !self.tray_note_closed
+        self.tray != TrayStatus::Available && self.tray_on() && !self.tray_note_closed
     }
 
     pub fn discord_connected(&self) -> bool {
