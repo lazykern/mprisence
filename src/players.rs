@@ -49,6 +49,8 @@ pub struct PlayerItem {
     pub running: bool,
     pub blocked_reason: Option<&'static str>,
     pub blocked_option: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub built_in: Option<bool>,
 }
 
 pub fn get_status() -> StatusInfo {
@@ -164,6 +166,7 @@ pub fn list_players(cfg: &Config, entries: &[ListedPlayer]) -> Vec<PlayerItem> {
                 running: true,
                 blocked_reason,
                 blocked_option,
+                built_in: None,
             });
         }
     }
@@ -197,6 +200,7 @@ pub fn list_players(cfg: &Config, entries: &[ListedPlayer]) -> Vec<PlayerItem> {
             running: false,
             blocked_reason,
             blocked_option,
+            built_in: None,
         });
     }
 
@@ -226,6 +230,7 @@ pub fn list_players(cfg: &Config, entries: &[ListedPlayer]) -> Vec<PlayerItem> {
             running: false,
             blocked_reason,
             blocked_option,
+            built_in: None,
         });
     }
 
@@ -236,6 +241,125 @@ pub fn list_players(cfg: &Config, entries: &[ListedPlayer]) -> Vec<PlayerItem> {
             .then_with(|| a.id.cmp(&b.id))
     });
     items
+}
+
+pub fn list_players_with_builtins(cfg: &Config, entries: &[ListedPlayer]) -> Vec<PlayerItem> {
+    let mut items = list_players(cfg, entries);
+    let mut present: HashSet<String> = HashSet::new();
+    for item in &mut items {
+        present.insert(item.id.clone());
+        item.built_in = Some(if let Some(k) = item.id.strip_prefix("player:") {
+            cfg.bundled_player.contains_key(k)
+        } else if let Some(k) = item.id.strip_prefix("web:") {
+            cfg.bundled_web_player.contains_key(k)
+        } else {
+            false
+        });
+    }
+    let scoped_only = allowed_players_only_scoped_keys(cfg);
+    let player_configs = cfg.effective_player_configs();
+    let web_configs = cfg.effective_web_player_configs();
+
+    for key in cfg.bundled_player.keys() {
+        let id = format!("player:{key}");
+        if key == "default" || present.contains(&id) {
+            continue;
+        }
+        let resolved = player_configs.get(key);
+        let name = resolved
+            .and_then(|c| c.name.clone())
+            .unwrap_or_else(|| key.clone());
+        let allowed =
+            !scoped_only || cfg.is_source_allowed(key, key, std::slice::from_ref(key), None);
+        let (blocked_reason, blocked_option) = if !allowed {
+            (Some(BLOCKED_ALLOWED_PLAYERS), Some("allowed_players"))
+        } else {
+            (None, None)
+        };
+        items.push(PlayerItem {
+            id,
+            name,
+            kind: "player",
+            title: None,
+            state: None,
+            shown: !resolved.is_some_and(|c| c.ignore) && allowed,
+            running: false,
+            blocked_reason,
+            blocked_option,
+            built_in: Some(true),
+        });
+    }
+    for key in cfg.bundled_web_player.keys() {
+        let id = format!("web:{key}");
+        if key == "default" || present.contains(&id) {
+            continue;
+        }
+        let resolved = web_configs.get(key);
+        let name = resolved
+            .and_then(|c| c.name.clone())
+            .unwrap_or_else(|| key.clone());
+        let allowed = !scoped_only || cfg.is_source_allowed("", "", &[], Some(key));
+        let (blocked_reason, blocked_option) = if !cfg.web_player_enabled {
+            (Some(BLOCKED_WEB_DISABLED), Some("web_player_enabled"))
+        } else if !allowed {
+            (Some(BLOCKED_ALLOWED_PLAYERS), Some("allowed_players"))
+        } else {
+            (None, None)
+        };
+        items.push(PlayerItem {
+            id,
+            name,
+            kind: "website",
+            title: None,
+            state: None,
+            shown: !resolved.is_some_and(|c| c.ignore) && cfg.web_player_enabled && allowed,
+            running: false,
+            blocked_reason,
+            blocked_option,
+            built_in: Some(true),
+        });
+    }
+    items.sort_by(|a, b| {
+        b.running
+            .cmp(&a.running)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    items
+}
+
+pub fn remove_entry(kind: &str, key: &str) -> Result<(), String> {
+    let source_kind = match kind {
+        "player" => SourceKind::Player,
+        "website" => SourceKind::Website,
+        _ => return Err("Kind must be 'player' or 'website'.".to_string()),
+    };
+    let norm = normalize_player_identity(key.trim());
+    if norm.is_empty() {
+        return Err("Specify an entry key.".to_string());
+    }
+    if norm == "default" {
+        return Err("Cannot remove the default entry.".to_string());
+    }
+    let path = config_path();
+    let cfg = load_config_fresh(&path)?;
+    let (is_bundled, is_user) = match source_kind {
+        SourceKind::Player => (
+            cfg.bundled_player.contains_key(&norm),
+            cfg.user_player.contains_key(&norm),
+        ),
+        SourceKind::Website => (
+            cfg.bundled_web_player.contains_key(&norm),
+            cfg.user_web_player.contains_key(&norm),
+        ),
+    };
+    if is_bundled {
+        return Err("Cannot remove a built-in entry; hide it instead.".to_string());
+    }
+    if !is_user {
+        return Err(format!("Could not find user entry '{key}'."));
+    }
+    crate::config::edit::remove_source_entry(&path, source_kind, &norm)
 }
 
 pub fn set_player_enabled(input: &str, enabled: bool) -> Result<String, String> {

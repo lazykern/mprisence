@@ -3,11 +3,12 @@ use std::{
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
 
-use dbus::blocking::{stdintf::org_freedesktop_dbus::RequestNameReply, Connection};
+use dbus::blocking::{stdintf::org_freedesktop_dbus::RequestNameReply, Connection, SyncConnection};
 use log::warn;
 
 use crate::autostart;
@@ -65,8 +66,8 @@ pub fn exec_daemon() -> Result<(), String> {
     Err(format!("Could not start {}: {err}", daemon.display()))
 }
 
-pub fn claim_bus_name() -> Option<Connection> {
-    let conn = match Connection::new_session() {
+pub fn claim_bus_name() -> Option<Arc<SyncConnection>> {
+    let conn = match SyncConnection::new_session() {
         Ok(conn) => conn,
         Err(err) => {
             warn!("Failed to connect to session bus to claim {BUS_NAME}: {err}");
@@ -74,7 +75,7 @@ pub fn claim_bus_name() -> Option<Connection> {
         }
     };
     match conn.request_name(BUS_NAME, false, false, true) {
-        Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => Some(conn),
+        Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => Some(Arc::new(conn)),
         Ok(_) => {
             warn!("D-Bus name {BUS_NAME} is already taken by another instance");
             None
