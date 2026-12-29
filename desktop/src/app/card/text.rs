@@ -11,7 +11,7 @@ use super::{Editor, Panel, Step, Target};
 use crate::bidi::reorder_for_display;
 use crate::controls;
 use crate::store::{Change, Settings};
-use crate::theme::{self, Palette, SPACE_12, SPACE_4, SPACE_8};
+use crate::theme::{self, Palette, SPACE_12, SPACE_16, SPACE_4, SPACE_8};
 
 const TWO_COLUMNS: f32 = 480.0;
 const VIDEO_LABEL: &str = "Use show and episode for video files";
@@ -247,9 +247,14 @@ impl Editor<'_> {
         );
     }
 
+    /// The first heading of a panel.
     pub(super) fn heading(&self, ui: &mut Ui, text: &str) {
-        ui.add_space(SPACE_8);
-        theme::heading(ui, text, &self.rows.p);
+        section(ui, text, &self.rows.p);
+    }
+
+    pub(super) fn next_heading(&self, ui: &mut Ui, text: &str) {
+        ui.add_space(SPACE_16);
+        section(ui, text, &self.rows.p);
     }
 
     pub(super) fn button(&self, ui: &mut Ui, label: &str, name: &str, enabled: bool) -> bool {
@@ -263,20 +268,33 @@ impl Editor<'_> {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             for (i, (label, on)) in options.iter().enumerate() {
-                let shown = reorder_for_display(label);
-                let button = egui::Button::selectable(
-                    *on,
-                    RichText::new(shown.as_ref()).font(theme::font_regular(14.0)),
-                )
-                .truncate()
-                .min_size(Vec2::new(0.0, 28.0));
-                let response = ui.add(button);
+                let mut job = LayoutJob::simple_singleline(
+                    reorder_for_display(label).into_owned(),
+                    theme::font_regular(14.0),
+                    p.ink,
+                );
+                job.wrap.max_width = ui.max_rect().width() - 22.0;
+                job.wrap.max_rows = 1;
+                job.wrap.break_anywhere = true;
+                let galley = ui.fonts_mut(|f| f.layout_job(job));
+                let size = Vec2::new(galley.size().x + 22.0, 28.0);
+                let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+                let fill = if *on {
+                    p.sel
+                } else if response.hovered() {
+                    p.hov
+                } else {
+                    egui::Color32::TRANSPARENT
+                };
+                ui.painter().rect_filled(rect, 4.0, fill);
+                ui.painter()
+                    .galley(rect.center() - galley.size() / 2.0, galley, p.ink);
                 response.widget_info(|| {
                     WidgetInfo::selected(Role::Button, true, *on, label.to_string())
                 });
                 controls::named(ui, &response, label);
                 if response.has_focus() {
-                    theme::draw_focus_ring(ui, response.rect, 4.0, &p);
+                    theme::draw_focus_ring(ui, rect, 4.0, &p);
                 }
                 if response.clicked() && !on {
                     picked = Some(i);
@@ -439,35 +457,37 @@ impl Editor<'_> {
         }
         let dirty = self.card.dirty(&whole, target);
         let writable = !self.rows.readonly();
-        ui.horizontal_wrapped(|ui| {
-            if step != Step::Code && dirty {
-                controls::hint(ui, "Not saved", &p);
-                let ok = writable && self.card.can_save(&text);
-                if !bad && controls::primary(ui, "Save", "Save", ok, &p) {
-                    self.save(target, &text);
-                }
-                if controls::button(ui, "Cancel", "Cancel", true, &p) {
-                    self.card.drafts.remove(target);
-                    self.card.leave_line();
-                }
-            }
-            if removable {
-                let label = "Use the line for every player";
-                if self.button(ui, label, label, writable) {
-                    let mut split = lines::unjoin(&whole);
-                    if let Some(player) = &target.1 {
-                        split.remove(player);
+        if (step != Step::Code && dirty) || removable {
+            ui.horizontal_wrapped(|ui| {
+                if step != Step::Code && dirty {
+                    controls::hint(ui, "Not saved", &p);
+                    let ok = writable && self.card.can_save(&text);
+                    if !bad && controls::primary(ui, "Save", "Save", ok, &p) {
+                        self.save(target, &text);
                     }
-                    self.card.drafts.remove(target);
-                    self.card.leave_line();
-                    self.card.every = Some(false);
-                    let said = format!("{} changed", target.0.label());
-                    self.write(vec![(target.0, split.join())], said);
+                    if controls::button(ui, "Cancel", "Cancel", true, &p) {
+                        self.card.drafts.remove(target);
+                        self.card.leave_line();
+                    }
                 }
-            }
-        });
+                if removable {
+                    let label = "Use the line for every player";
+                    if self.button(ui, label, label, writable) {
+                        let mut split = lines::unjoin(&whole);
+                        if let Some(player) = &target.1 {
+                            split.remove(player);
+                        }
+                        self.card.drafts.remove(target);
+                        self.card.leave_line();
+                        self.card.every = Some(false);
+                        let said = format!("{} changed", target.0.label());
+                        self.write(vec![(target.0, split.join())], said);
+                    }
+                }
+            });
+        }
         self.path_error(ui, target.0);
-        ui.add_space(SPACE_4);
+        ui.add_space(6.0);
         match step {
             Step::ReadyMade => self.ready_made(ui, target),
             Step::Pieces => self.pieces(ui, target),
@@ -513,6 +533,7 @@ impl Editor<'_> {
         let (video, rest) = line.split_video(&text);
         let chosen = line.presets().iter().position(|x| x.text == rest);
         let writable = !self.rows.readonly();
+        ui.spacing_mut().item_spacing.y = 0.0;
         if chosen.is_none() {
             let shown = self.shown(&text);
             if self.option(ui, "Your own line", &shown, true, true) {
@@ -545,7 +566,7 @@ impl Editor<'_> {
     /// The switch covers the first and second line together.
     fn video_switch(&mut self, ui: &mut Ui, target: &Target, on: bool) {
         let p = self.p();
-        ui.add_space(SPACE_8);
+        ui.add_space(10.0);
         let writable = !self.rows.readonly();
         if controls::check(ui, on, writable, VIDEO_LABEL, Some(VIDEO_LABEL), &p) {
             let mut changes = Vec::new();
@@ -589,19 +610,22 @@ impl Editor<'_> {
         let name = format!("{label}: {sample}");
         response.widget_info(|| WidgetInfo::selected(Role::RadioButton, enabled, chosen, label));
         controls::named(ui, &response, &name);
-        if chosen {
-            ui.painter().rect_filled(rect, 4.0, p.sel);
-        } else if enabled && response.hovered() {
-            ui.painter().rect_filled(rect, 4.0, p.hov);
+        if enabled && response.hovered() {
+            ui.painter()
+                .rect_filled(rect.expand2(Vec2::new(8.0, 0.0)), 4.0, p.fill);
         }
-        let dot = egui::pos2(rect.left() + 14.0, rect.center().y);
-        ui.painter()
-            .circle_stroke(dot, 7.0, egui::Stroke::new(1.0, p.edge));
+        let dot = egui::pos2(rect.left() + 8.0, rect.center().y);
         if chosen {
-            ui.painter().circle_filled(dot, 4.0, p.ac);
+            ui.painter().circle_filled(dot, 8.0, p.ac);
+            ui.painter().circle_filled(dot, 3.0, p.field);
+        } else {
+            ui.painter().circle_filled(dot, 8.0, p.field);
+            ui.painter()
+                .circle_stroke(dot, 7.5, egui::Stroke::new(1.0, p.edge));
         }
         let ink = if enabled { p.ink } else { p.dim };
-        let label_width = 130.0_f32.min(width * 0.4);
+        let narrow = ui.ctx().content_rect().width() <= 560.0;
+        let label_width: f32 = if narrow { 122.0 } else { 160.0 };
         let put = |x: f32, room: f32, text: &str, color| {
             let mut job = LayoutJob::simple_singleline(
                 reorder_for_display(text).into_owned(),
@@ -615,15 +639,10 @@ impl Editor<'_> {
             let at = egui::pos2(x, rect.center().y - galley.size().y / 2.0);
             ui.painter().galley(at, galley, color);
         };
-        let left = rect.left() + 30.0;
+        let left = rect.left() + 26.0;
         put(left, label_width - 4.0, label, ink);
-        let from = left + label_width + SPACE_8;
-        put(
-            from,
-            (rect.right() - from - SPACE_8).max(0.0),
-            sample,
-            p.dim,
-        );
+        let from = left + label_width + 10.0;
+        put(from, (rect.right() - from).max(0.0), sample, p.dim);
         if response.has_focus() {
             theme::draw_focus_ring(ui, rect, 4.0, &p);
         }
@@ -805,7 +824,8 @@ impl Editor<'_> {
                 continue;
             }
             any = true;
-            self.heading(ui, group);
+            ui.add_space(SPACE_8);
+            section(ui, group, &p);
             let columns = if ui.available_width() >= TWO_COLUMNS {
                 2
             } else {
@@ -843,7 +863,8 @@ impl Editor<'_> {
         if found.is_empty() {
             return None;
         }
-        self.heading(ui, "Helpers");
+        ui.add_space(SPACE_8);
+        section(ui, "Helpers", &p);
         let mut picked = None;
         for (name, about, example) in found {
             controls::hint(ui, about, &p);
@@ -863,6 +884,16 @@ impl Editor<'_> {
         ui.add_space(SPACE_12);
         picked
     }
+}
+
+/// A heading inside a panel.
+pub(super) fn section(ui: &mut Ui, text: &str, p: &Palette) {
+    let font = theme::font_semibold(ui.ctx(), 14.0);
+    ui.label(
+        RichText::new(reorder_for_display(text).as_ref())
+            .font(font)
+            .color(p.ink),
+    );
 }
 
 /// A value's name on the left and what it holds on the right.
@@ -924,7 +955,7 @@ fn highlight(text: &str, mark: Option<usize>, p: &Palette) -> LayoutJob {
         let end = end + usize::from(text[end..].starts_with('}'));
         let body = text[start..end].trim_start_matches('{');
         let block = body.starts_with(['#', '/']) || body.trim_start().starts_with("else");
-        spans.push((start..end, if block { p.dim } else { p.ac }));
+        spans.push((start..end, if block { p.code_block } else { p.code_value }));
         at = end;
     }
     if at < text.len() {

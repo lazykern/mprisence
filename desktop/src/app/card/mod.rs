@@ -1,8 +1,9 @@
 //! Editing what the card shows, opened from the parts of the preview.
 
+use egui::layers::ShapeIdx;
 use egui::{
-    Align, CornerRadius, Layout, Rect, Response, RichText, Role, Sense, Stroke, StrokeKind, Ui,
-    UiBuilder, Vec2, WidgetInfo,
+    Align, Color32, CornerRadius, Layout, Rect, Response, RichText, Role, Sense, Stroke,
+    StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo,
 };
 
 pub mod lines;
@@ -18,6 +19,7 @@ mod text;
 use self::lines::Line;
 use self::pieces::{At, Piece};
 use super::rows::Rows;
+use super::status::{CARD_GAP, PART_PAD};
 use super::view::{Tab, View, HEADING_ROW};
 use std::collections::BTreeMap;
 
@@ -97,6 +99,85 @@ impl Part {
     }
 }
 
+const BACK_GAP: f32 = 10.0;
+const BACK_BELOW: f32 = 6.0;
+const FRIEND: f32 = 47.0;
+const AVATAR: f32 = 30.0;
+const TIP_BUTTON: f32 = 22.0;
+
+fn outline(ui: &Ui, rect: Rect, width: f32, color: Color32) {
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(width, color),
+        StrokeKind::Outside,
+    );
+}
+
+/// The symbol before a name in the friends list: a screen for videos, a note otherwise.
+fn draw_activity(ui: &Ui, activity: &str, center: egui::Pos2, color: Color32) {
+    let at = |x: f32, y: f32| center + Vec2::new(x, y) * 0.75;
+    let stroke = Stroke::new(1.2, color);
+    let painter = ui.painter();
+    if activity.eq_ignore_ascii_case("watching") {
+        let screen = Rect::from_min_max(at(-7.0, -5.0), at(7.0, 4.0));
+        painter.rect_stroke(screen, 1.0, stroke, StrokeKind::Middle);
+        painter.line_segment([at(-3.0, 7.0), at(3.0, 7.0)], stroke);
+    } else {
+        painter.line_segment([at(-2.0, 4.0), at(-2.0, -4.0)], stroke);
+        painter.line_segment([at(-2.0, -4.0), at(5.0, -5.5)], stroke);
+        painter.line_segment([at(5.0, -5.5), at(5.0, 2.0)], stroke);
+        painter.circle_stroke(at(-3.5, 4.0), 1.2, stroke);
+        painter.circle_stroke(at(3.5, 2.5), 1.2, stroke);
+    }
+}
+
+fn tip_button(ui: &mut Ui, label: &str, name: &str, p: &Palette) -> bool {
+    let font = theme::font_regular(13.0);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, p.ink);
+    let size = Vec2::new(galley.size().x + 16.0, TIP_BUTTON);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let fill = if response.hovered() { p.hov } else { p.fill };
+    ui.painter().rect_filled(rect, 4.0, fill);
+    ui.painter()
+        .galley(rect.center() - galley.size() / 2.0, galley, p.ink);
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+    controls::named(ui, &response, name);
+    if response.has_focus() {
+        theme::draw_focus_ring(ui, rect, 4.0, p);
+    }
+    response.clicked()
+}
+
+/// A drawn chevron and the word, as on the Players page.
+fn back_button(ui: &mut Ui, p: &Palette) -> Response {
+    let font = theme::font_regular(14.0);
+    let text = ui
+        .painter()
+        .layout_no_wrap("Back".to_owned(), font.clone(), p.ink);
+    let size = Vec2::new(text.size().x + 28.0, 28.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let fill = if response.hovered() { p.hov } else { p.fill };
+    ui.painter().rect_filled(rect, CornerRadius::same(4), fill);
+    let c = rect.left_center() + Vec2::new(10.0, 0.0);
+    let stroke = Stroke::new(1.5, p.ink);
+    ui.painter()
+        .line_segment([c + Vec2::new(3.0, -4.0), c + Vec2::new(-1.0, 0.0)], stroke);
+    ui.painter()
+        .line_segment([c + Vec2::new(-1.0, 0.0), c + Vec2::new(3.0, 4.0)], stroke);
+    ui.painter().galley(
+        rect.left_center() + Vec2::new(19.0, -text.size().y / 2.0),
+        text,
+        p.ink,
+    );
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Back"));
+    controls::named(ui, &response, "Back");
+    if response.has_focus() {
+        theme::draw_focus_ring(ui, rect, 4.0, p);
+    }
+    response
+}
+
 /// The open panel. The player is kept here so a write never moves to another one
 /// when this one stops.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,6 +207,8 @@ pub enum Picker {
 pub struct CardEditor {
     pub open: Option<Panel>,
     focus_back: bool,
+    /// The last thing done was with the mouse, so Back takes no focus.
+    by_pointer: bool,
     focus_code: bool,
     /// Which line is being edited when picked. Until then it is the one in use.
     every: Option<bool>,
@@ -167,6 +250,19 @@ impl CardEditor {
     pub fn close(&mut self) {
         self.open = None;
         self.leave_line();
+    }
+
+    fn note_input(&mut self, ui: &Ui) {
+        ui.input(|input| {
+            for event in &input.events {
+                match event {
+                    egui::Event::PointerButton { pressed: true, .. } => self.by_pointer = true,
+                    egui::Event::Key { pressed: true, .. }
+                    | egui::Event::AccessKitActionRequest(_) => self.by_pointer = false,
+                    _ => {}
+                }
+            }
+        });
     }
 
     /// Before another line or player shows.
@@ -215,33 +311,15 @@ struct Editor<'a> {
 impl View {
     /// What stands where "Open now" is: the list, or the panel of the part clicked.
     pub(super) fn draw_inspector(&mut self, ui: &mut Ui, p: &Palette, actions: &mut Vec<UiAction>) {
+        self.card.note_input(ui);
         let Some(panel) = self.card.open.clone() else {
             self.draw_open_now(ui, p, actions);
             return;
         };
         ui.spacing_mut().item_spacing = Vec2::new(SPACE_8, SPACE_4);
-        let (row, _) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), HEADING_ROW), Sense::hover());
-        let mut head = ui.new_child(
-            UiBuilder::new()
-                .max_rect(row)
-                .layout(Layout::left_to_right(Align::Center)),
-        );
-        head.spacing_mut().item_spacing.x = SPACE_8;
-        let back = theme::action_button(&mut head, "‹ Back", false, false, true, p);
-        controls::named(&head, &back, "Back");
-        self.mark("card_back", back.rect);
-        if std::mem::take(&mut self.card.focus_back) {
-            back.request_focus();
-            back.scroll_to_me(None);
-        }
-        let title = theme::heading(&mut head, panel.part.title(), p);
-        self.mark("card_panel_title", title.rect);
-        if back.clicked() {
-            self.card.close();
+        if !self.draw_panel_head(ui, &panel, p) {
             return;
         }
-        ui.add_space(SPACE_8);
         let activity = self
             .snapshot
             .state
@@ -286,8 +364,137 @@ impl View {
         }
     }
 
-    /// Makes a painted part of the card a button.
+    /// Back, the panel's name and who it is for. False once Back closed the panel.
+    fn draw_panel_head(&mut self, ui: &mut Ui, panel: &Panel, p: &Palette) -> bool {
+        let scope = match panel.part {
+            Part::Cover | Part::Time => Some("For every player".to_string()),
+            Part::Friends if !self.card.friends_every => {
+                Some(format!("Only {}", panel.player_name))
+            }
+            Part::Friends if panel.player_id.starts_with("web:") => {
+                Some("Every website".to_string())
+            }
+            Part::Friends => Some("Every player".to_string()),
+            _ => None,
+        };
+        let (row, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), HEADING_ROW), Sense::hover());
+        let mut head = ui.new_child(
+            UiBuilder::new()
+                .max_rect(row)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        head.spacing_mut().item_spacing.x = BACK_GAP;
+        let back = back_button(&mut head, p);
+        self.mark("card_back", back.rect);
+        if std::mem::take(&mut self.card.focus_back) {
+            if !self.card.by_pointer {
+                back.request_focus();
+            }
+            back.scroll_to_me(None);
+        }
+        let title = theme::heading(&mut head, panel.part.title(), p);
+        self.mark("card_panel_title", title.rect);
+        if back.clicked() {
+            self.card.close();
+            return false;
+        }
+        if let Some(scope) = scope {
+            let text = RichText::new(reorder_for_display(&scope).as_ref())
+                .font(theme::font_regular(14.0))
+                .color(p.dim);
+            let font = theme::font_regular(14.0);
+            let wide = ui
+                .painter()
+                .layout_no_wrap(scope.clone(), font, p.dim)
+                .size()
+                .x;
+            if title.rect.right() + BACK_GAP + wide <= row.right() {
+                let mut side = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(row)
+                        .layout(Layout::right_to_left(Align::Center)),
+                );
+                let shown = side.label(text);
+                self.mark("card_scope", shown.rect);
+            } else {
+                let shown = ui.add(egui::Label::new(text).truncate());
+                self.mark("card_scope", shown.rect);
+            }
+        }
+        ui.add_space(BACK_BELOW);
+        true
+    }
+
+    /// A part of the card with words in it.
+    pub(super) fn part_text(
+        &mut self,
+        ui: &mut Ui,
+        part: Part,
+        rect: Rect,
+        text: RichText,
+        p: &Palette,
+        clicked: &mut Option<Part>,
+    ) -> Response {
+        let under = ui.painter().add(egui::Shape::Noop);
+        let mut inner = ui.new_child(
+            UiBuilder::new()
+                .max_rect(rect.shrink2(Vec2::new(PART_PAD, 0.0)))
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        inner.add(egui::Label::new(text).truncate().selectable(false));
+        self.hot(ui, part, rect, under, p, clicked)
+    }
+
+    /// Makes a part of the card a button, filled in under what is drawn there.
     pub(super) fn hot(
+        &mut self,
+        ui: &mut Ui,
+        part: Part,
+        rect: Rect,
+        under: ShapeIdx,
+        p: &Palette,
+        clicked: &mut Option<Part>,
+    ) -> Response {
+        let response = self.part_button(ui, part, rect, p, clicked);
+        let chosen = self.is_chosen(part);
+        let fill = if chosen {
+            p.sel
+        } else if response.hovered() {
+            p.dc_part_hover
+        } else {
+            p.dc_part
+        };
+        ui.painter()
+            .set(under, egui::epaint::RectShape::filled(rect, 4.0, fill));
+        if chosen {
+            outline(ui, rect, 1.0, p.ac);
+        }
+        response
+    }
+
+    /// The cover and the icon, which have an edge and no fill.
+    pub(super) fn hot_picture(
+        &mut self,
+        ui: &mut Ui,
+        part: Part,
+        rect: Rect,
+        p: &Palette,
+        clicked: &mut Option<Part>,
+    ) {
+        let response = self.part_button(ui, part, rect, p, clicked);
+        if self.is_chosen(part) {
+            outline(ui, rect, 2.0, p.ac);
+        } else if response.hovered() {
+            outline(ui, rect, 2.0, p.edge);
+        }
+    }
+
+    fn is_chosen(&self, part: Part) -> bool {
+        self.card.open.as_ref().is_some_and(|o| o.part == part)
+    }
+
+    fn part_button(
         &mut self,
         ui: &mut Ui,
         part: Part,
@@ -295,29 +502,10 @@ impl View {
         p: &Palette,
         clicked: &mut Option<Part>,
     ) -> Response {
-        let rect = rect.expand2(Vec2::new(3.0, 1.0));
         let id = ui.scope_id().with(("card_part", part.key()));
         let response = ui.interact(rect, id, Sense::click());
         response.widget_info(|| WidgetInfo::labeled(Role::Button, true, part.change_label()));
         controls::named(ui, &response, &part.change_label());
-        let chosen = self.card.open.as_ref().is_some_and(|o| o.part == part);
-        if !matches!(part, Part::Cover | Part::Icon) {
-            let fill = if chosen {
-                p.ac.gamma_multiply(0.14)
-            } else {
-                p.ink.gamma_multiply(0.05)
-            };
-            ui.painter().rect_filled(rect, 4.0, fill);
-        }
-        if chosen || response.hovered() {
-            let color = if chosen { p.ac } else { p.edge };
-            ui.painter().rect_stroke(
-                rect,
-                CornerRadius::same(4),
-                Stroke::new(1.0, color),
-                StrokeKind::Outside,
-            );
-        }
         if response.has_focus() {
             theme::draw_focus_ring(ui, rect, 4.0, p);
         }
@@ -377,43 +565,10 @@ impl View {
         p: &Palette,
         clicked: &mut Option<Part>,
     ) {
+        self.draw_friend(ui, width, act, p, clicked);
         if let Some(line) = self.mistaken_line() {
+            ui.add_space(CARD_GAP);
             ui.allocate_ui(Vec2::new(width, 0.0), |ui| self.mistake_note(ui, line, p));
-            ui.add_space(SPACE_8);
-        }
-        let member = self.member_name(act);
-        let (row, _) = ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::hover());
-        let avatar = egui::pos2(row.left() + 15.0, row.center().y);
-        ui.painter().circle_filled(avatar, 15.0, p.fill);
-        ui.painter()
-            .circle_filled(avatar - Vec2::new(0.0, 4.0), 5.5, p.edge);
-        let mut column = ui.new_child(
-            UiBuilder::new()
-                .max_rect(Rect::from_min_max(
-                    egui::pos2(row.left() + 40.0, row.top()),
-                    row.max,
-                ))
-                .layout(Layout::top_down(Align::Min)),
-        );
-        column.spacing_mut().item_spacing = Vec2::ZERO;
-        column.label(
-            RichText::new("you")
-                .font(theme::font_semibold(column.ctx(), 13.0))
-                .color(p.ink),
-        );
-        column.add(
-            egui::Label::new(
-                RichText::new(reorder_for_display(&member).as_ref())
-                    .font(theme::font_regular(13.0))
-                    .color(p.dim),
-            )
-            .truncate(),
-        );
-        self.hot(ui, Part::Friends, row, p, clicked);
-
-        ui.add_space(SPACE_4);
-        if self.card.open.is_none() {
-            controls::hint(ui, "Click any part to change it.", p);
         }
         let missing = [
             (Part::First, act.details.is_empty()),
@@ -422,14 +577,25 @@ impl View {
             (Part::Icon, !self.badge_shown(act)),
             (Part::Time, act.position_ms.is_none()),
         ];
-        if missing.iter().any(|(_, gone)| *gone) {
-            ui.add_space(SPACE_4);
+        let tip = self.card.open.is_none();
+        let gone = missing.iter().any(|(_, gone)| *gone);
+        if tip || gone {
+            ui.add_space(SPACE_8);
+        }
+        if tip {
+            controls::hint(ui, "Click any part to change it.", p);
+        }
+        if gone {
+            if tip {
+                ui.add_space(SPACE_4);
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.set_max_width(width);
-                ui.spacing_mut().item_spacing = Vec2::splat(SPACE_4);
+                ui.spacing_mut().item_spacing = Vec2::new(SPACE_8, SPACE_4);
+                ui.spacing_mut().interact_size.y = TIP_BUTTON;
                 controls::hint(ui, "Not on the card now", p);
                 for (part, gone) in missing {
-                    if gone && controls::button(ui, part.title(), &part.change_label(), true, p) {
+                    if gone && tip_button(ui, part.title(), &part.change_label(), p) {
                         *clicked = Some(part);
                     }
                 }
@@ -442,6 +608,67 @@ impl View {
             ui.allocate_ui(Vec2::new(width, 0.0), |ui| {
                 self.card.draw_samples(ui, width, &whole, &target, p);
             });
+        }
+    }
+
+    fn draw_friend(
+        &mut self,
+        ui: &mut Ui,
+        width: f32,
+        act: &ActivityInfo,
+        p: &Palette,
+        clicked: &mut Option<Part>,
+    ) {
+        let member = self.member_name(act);
+        let (row, _) = ui.allocate_exact_size(Vec2::new(width, FRIEND), Sense::hover());
+        let under = ui.painter().add(egui::Shape::Noop);
+        let avatar = egui::pos2(row.left() + 8.0 + AVATAR / 2.0, row.center().y);
+        ui.painter().circle_filled(avatar, AVATAR / 2.0, p.fill);
+        ui.painter()
+            .circle_filled(avatar - Vec2::new(0.0, 4.0), 5.5, p.edge);
+
+        let left = row.left() + 8.0 + AVATAR + 10.0;
+        let strong = theme::font_semibold(ui.ctx(), 14.0);
+        let small = theme::font_regular(13.0);
+        let first = ui.fonts_mut(|f| f.row_height(&strong));
+        let second = ui.fonts_mut(|f| f.row_height(&small));
+        let top = row.center().y - (first + second) / 2.0;
+        let line = |top: f32, from: f32, height: f32| {
+            Rect::from_min_max(
+                egui::pos2(from, top),
+                egui::pos2(row.right() - 8.0, top + height),
+            )
+        };
+        ui.new_child(UiBuilder::new().max_rect(line(top, left, first)))
+            .add(
+                egui::Label::new(RichText::new("you").font(strong).color(p.ink)).selectable(false),
+            );
+        let symbol = egui::pos2(left + 6.0, top + first + second / 2.0);
+        draw_activity(ui, &act.activity_type, symbol, p.dim);
+        ui.new_child(UiBuilder::new().max_rect(line(top + first, left + 16.0, second)))
+            .add(
+                egui::Label::new(
+                    RichText::new(reorder_for_display(&member).as_ref())
+                        .font(small)
+                        .color(p.dim),
+                )
+                .truncate()
+                .selectable(false),
+            );
+
+        let response = self.part_button(ui, Part::Friends, row, p, clicked);
+        let chosen = self.is_chosen(Part::Friends);
+        let fill = if chosen {
+            p.sel
+        } else if response.hovered() {
+            p.hov
+        } else {
+            p.dc_part
+        };
+        ui.painter()
+            .set(under, egui::epaint::RectShape::filled(row, 4.0, fill));
+        if chosen {
+            outline(ui, row, 1.0, p.ac);
         }
     }
 

@@ -1003,6 +1003,20 @@ def main():
                 print("PASS: concurrent D-Bus and CLI edits")
 
                 # 9. Broken config and read-only config
+                good = cfg_path.read_text()
+                cfg_path.write_text(
+                    "event_driven = true\n[template]\ndetails = \"{{#if title}}\"\n"
+                )
+                st_line = wait_for(
+                    lambda: (s := call_json(p, "GetState")) if call_json(p, "GetState")["config_error"] else None,
+                    "config_error on a text line mistake",
+                    timeout=6.0,
+                )
+                assert "details" in st_line["config_error"], st_line
+                assert st_line["config_error_line"] == 3, st_line
+                cfg_path.write_text(good)
+                wait_for(lambda: call_json(p, "GetState")["config_error"] is None, "text line mistake cleared", timeout=6.0)
+
                 cfg_path.write_text("event_driven = true\nbroken = [toml\n")
                 st_err = wait_for(
                     lambda: (s := call_json(p, "GetState")) if call_json(p, "GetState")["config_error"] else None,

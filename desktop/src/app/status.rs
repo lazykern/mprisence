@@ -21,7 +21,12 @@ const COVER: f32 = 86.0;
 const BADGE: f32 = 28.0;
 const ROW_HEIGHT: f32 = 44.0;
 const ROW_OUTSET: f32 = 8.0;
-const COVER_GAP: f32 = SPACE_12;
+const COVER_GAP: f32 = 14.0;
+pub(super) const PART: f32 = 24.0;
+pub(super) const PART_PAD: f32 = 7.0;
+const PART_GAP: f32 = 3.0;
+const HEADER_GAP: f32 = 9.0;
+pub(super) const CARD_GAP: f32 = 10.0;
 
 impl View {
     pub(super) fn draw_stage(&mut self, ui: &mut Ui, wide: bool, now: Instant, p: &Palette) {
@@ -203,54 +208,27 @@ impl View {
 
             let header = format!("{} {}", activity_verb(&act.activity_type), act.player_name);
             let example = self.example_label(&act.player_id);
-            let height = ui.fonts_mut(|f| f.row_height(&theme::font_regular(13.0)));
-            let (row, _) = ui.allocate_exact_size(Vec2::new(inner_width, height), Sense::hover());
+            let (row, _) = ui.allocate_exact_size(Vec2::new(inner_width, PART), Sense::hover());
             let mut name_row = row;
             if let Some(said) = example {
-                let text = RichText::new(said)
-                    .font(theme::font_regular(13.0))
-                    .color(body_color);
                 let mut side = ui.new_child(
                     UiBuilder::new()
                         .max_rect(row)
-                        .layout(Layout::right_to_left(Align::Min)),
+                        .layout(Layout::right_to_left(Align::Center)),
                 );
-                name_row.set_right(side.label(text).rect.left() - SPACE_8);
+                let text = RichText::new(said)
+                    .font(theme::font_regular(13.0))
+                    .color(body_color);
+                name_row.set_right(side.label(text).rect.left() - 10.0);
             }
-            let mut head = ui.new_child(UiBuilder::new().max_rect(name_row));
-            let header = head.add(
-                egui::Label::new(
-                    RichText::new(reorder_for_display(&header).as_ref())
-                        .font(theme::font_regular(13.0))
-                        .color(heading_color),
-                )
-                .truncate(),
-            );
-            self.mark("card_header", header.rect);
-            self.hot(ui, Part::Name, name_row, p, &mut part);
-            ui.add_space(SPACE_8);
+            let text = RichText::new(reorder_for_display(&header).as_ref())
+                .font(theme::font_regular(13.0))
+                .color(heading_color);
+            self.part_text(ui, Part::Name, name_row, text, p, &mut part);
+            self.mark("card_header", name_row.shrink2(Vec2::new(PART_PAD, 0.0)));
+            ui.add_space(HEADER_GAP);
 
-            let (body, _) = ui.allocate_exact_size(Vec2::new(inner_width, COVER), Sense::hover());
-            let cover_rect = Rect::from_min_size(body.min, Vec2::splat(COVER));
-            self.mark("cover", cover_rect);
-            match cover.as_ref().or(icon.as_ref()) {
-                Some(texture) => paint_picture(ui, texture, cover_rect, tint, p),
-                None => theme::draw_player_icon(ui, cover_rect, &act.player_id, &act.player_name),
-            }
-            self.hot(ui, Part::Cover, cover_rect, p, &mut part);
-            if let (Some(_), Some(icon), true) = (&cover, &icon, show_icon) {
-                let badge = Rect::from_min_size(
-                    cover_rect.max - Vec2::splat(BADGE - 6.0),
-                    Vec2::splat(BADGE),
-                );
-                paint_picture(ui, icon, badge, tint, p);
-                self.hot(ui, Part::Icon, badge, p, &mut part);
-            }
-
-            let text = Rect::from_min_max(
-                Pos2::new(cover_rect.right() + COVER_GAP, body.top()),
-                body.max,
-            );
+            let text_width = inner_width - COVER - COVER_GAP;
             let mut lines = Vec::new();
             if !act.details.is_empty() {
                 let font = theme::font_semibold(ui.ctx(), 15.0);
@@ -261,38 +239,63 @@ impl View {
                     lines.push((which, line, theme::font_regular(14.0), body_color));
                 }
             }
-            let bar_height = ui.fonts_mut(|f| f.row_height(&theme::font_regular(12.0)));
-            let mut height: f32 = lines
-                .iter()
-                .map(|(_, _, font, _)| ui.fonts_mut(|f| f.row_height(font)) + SPACE_4)
-                .sum();
-            height += if pos_ms.is_some() {
-                bar_height
-            } else {
-                -SPACE_4
+            let note_height = |ui: &Ui, note: &str| {
+                ui.painter()
+                    .layout(
+                        note.to_owned(),
+                        theme::font_regular(12.0),
+                        body_color,
+                        text_width - 2.0 * PART_PAD,
+                    )
+                    .size()
+                    .y
             };
-
-            let mut column = ui.new_child(
-                UiBuilder::new()
-                    .max_rect(text)
-                    .layout(Layout::top_down(Align::Min)),
-            );
-            column.spacing_mut().item_spacing = Vec2::ZERO;
-            column.add_space(((COVER - height) / 2.0).max(0.0));
-            for (index, (which, line, font, color)) in lines.into_iter().enumerate() {
-                if index > 0 {
-                    column.add_space(SPACE_4);
+            let rows = lines.len() + usize::from(pos_ms.is_some());
+            let mut height = rows as f32 * (PART + PART_GAP) - PART_GAP;
+            for (which, ..) in &lines {
+                for note in notes.of(*which) {
+                    height += note_height(ui, note) + PART_GAP;
                 }
-                let shown = reorder_for_display(line);
-                let response = column.add(
-                    egui::Label::new(RichText::new(shown.as_ref()).font(font).color(color))
-                        .truncate(),
+            }
+            let height = height.max(0.0);
+
+            let (body, _) =
+                ui.allocate_exact_size(Vec2::new(inner_width, height.max(COVER)), Sense::hover());
+            let cover_rect = Rect::from_min_size(
+                Pos2::new(body.left(), body.top() + (body.height() - COVER) / 2.0),
+                Vec2::splat(COVER),
+            );
+            self.mark("cover", cover_rect);
+            match cover.as_ref().or(icon.as_ref()) {
+                Some(texture) => paint_picture(ui, texture, cover_rect, tint, p),
+                None => theme::draw_player_icon(ui, cover_rect, &act.player_id, &act.player_name),
+            }
+            self.hot_picture(ui, Part::Cover, cover_rect, p, &mut part);
+            if let (Some(_), Some(icon), true) = (&cover, &icon, show_icon) {
+                let badge = Rect::from_min_size(
+                    cover_rect.max - Vec2::splat(BADGE - 6.0),
+                    Vec2::splat(BADGE),
                 );
-                let rect = Rect::from_x_y_ranges(text.x_range(), response.rect.y_range());
-                self.hot(&mut column, which, rect, p, &mut part)
+                paint_picture(ui, icon, badge, tint, p);
+                self.hot_picture(ui, Part::Icon, badge, p, &mut part);
+            }
+
+            let left = cover_rect.right() + COVER_GAP;
+            let mut top = body.top() + (body.height() - height) / 2.0;
+            for (which, line, font, color) in lines {
+                let rect = Rect::from_min_size(Pos2::new(left, top), Vec2::new(text_width, PART));
+                let shown = reorder_for_display(line);
+                let text = RichText::new(shown.as_ref()).font(font).color(color);
+                self.part_text(ui, which, rect, text, p, &mut part)
                     .on_hover_text(shown.as_ref());
+                top += PART + PART_GAP;
                 for note in notes.of(which) {
-                    column.add(
+                    let height = note_height(ui, note);
+                    let at = Rect::from_min_size(
+                        Pos2::new(left + PART_PAD, top),
+                        Vec2::new(text_width - 2.0 * PART_PAD, height),
+                    );
+                    ui.new_child(UiBuilder::new().max_rect(at)).add(
                         egui::Label::new(
                             RichText::new(*note)
                                 .font(theme::font_regular(12.0))
@@ -300,18 +303,27 @@ impl View {
                         )
                         .wrap(),
                     );
+                    top += height + PART_GAP;
                 }
             }
             if let Some(pos) = pos_ms {
-                column.add_space(SPACE_4);
+                let rect = Rect::from_min_size(Pos2::new(left, top), Vec2::new(text_width, PART));
+                let under = ui.painter().add(egui::Shape::Noop);
                 let duration = act
                     .duration_ms
                     .filter(|&d| d > 0)
                     .filter(|_| act.activity_type.eq_ignore_ascii_case("listening"));
+                let font = theme::font_regular(if duration.is_some() { 12.0 } else { 13.0 });
+                let line = ui.fonts_mut(|f| f.row_height(&font));
+                let inner = Rect::from_center_size(
+                    rect.center(),
+                    Vec2::new(rect.width() - 2.0 * PART_PAD, line),
+                );
+                let mut child = ui.new_child(UiBuilder::new().max_rect(inner));
                 match duration {
                     Some(duration) => {
                         let end = draw_progress_bar(
-                            &mut column,
+                            &mut child,
                             pos,
                             duration,
                             heading_color,
@@ -319,27 +331,20 @@ impl View {
                             p.dc_track,
                         );
                         self.mark("time_end", end);
-                        let rect = Rect::from_x_y_ranges(text.x_range(), end.y_range());
-                        self.hot(&mut column, Part::Time, rect, p, &mut part);
                     }
                     None => {
-                        let response = column.label(
+                        child.label(
                             RichText::new(format!("{} played", format_duration(pos)))
-                                .font(theme::font_regular(13.0))
+                                .font(font)
                                 .color(elapsed_color),
                         );
-                        self.hot(&mut column, Part::Time, response.rect, p, &mut part);
                     }
                 }
-            }
-            // Longer than the cover when lines carry notes.
-            let under = column.min_rect().bottom() - body.bottom();
-            if under > 0.0 {
-                ui.add_space(under);
+                self.hot(ui, Part::Time, rect, under, p, &mut part);
             }
         });
         self.mark("card", frame.response.rect);
-        ui.add_space(SPACE_8);
+        ui.add_space(CARD_GAP);
         self.draw_below_card(ui, card_width, act, p, &mut part);
         if let Some(part) = part {
             self.card.open(part, &act.player_id, &act.player_name);
@@ -395,8 +400,7 @@ impl View {
             Some(path) => self.snapshot.settings.is_some() && !self.forms.is_sending(path),
             None => !self.snapshot.busy_players.contains(&player.id),
         };
-        let enabled =
-            ready && self.snapshot.config.writable && self.snapshot.config.broken.is_none();
+        let enabled = ready && self.snapshot.config.writable && !self.snapshot.config.unreadable();
         let mut slot = ui.new_child(
             UiBuilder::new()
                 .max_rect(row)

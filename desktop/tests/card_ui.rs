@@ -14,7 +14,7 @@ use mprisence::template::{render_preview_lines, sample_context_for_player};
 use mprisence_desktop::app::card::{preview, Part};
 use mprisence_desktop::app::{Tab, View};
 use mprisence_desktop::model::{
-    ActivityInfo, AppSnapshot, PlayerRow, ServiceConnection, ServiceState, UiAction,
+    ActivityInfo, AppSnapshot, BrokenConfig, PlayerRow, ServiceConnection, ServiceState, UiAction,
 };
 use mprisence_desktop::store::{self, read_file, Settings};
 
@@ -257,6 +257,26 @@ fn the_third_line_is_written_from_its_code() {
     page.button("Save");
     assert_eq!(page.template("large_text"), "{{{year}}}");
     page.comments_kept();
+}
+
+#[test]
+fn a_mistake_in_a_file_that_still_reads_can_be_saved_over() {
+    for (editable, expected) in [(true, "{{{title}}}"), (false, "{{#if title}}")] {
+        let file = FILE.replace("{{{title}}}", "{{#if title}}");
+        let mut snap = playing();
+        snap.config.broken = Some(BrokenConfig {
+            message: "config.toml has a mistake in details".into(),
+            line: Some(3),
+            snippet: None,
+            editable,
+        });
+        let mut page = Page::with(snap, &file, Part::First);
+        if editable {
+            page.type_into("First line code", "{{{title}}}");
+            page.button("Save");
+        }
+        assert_eq!(page.template("details"), expected);
+    }
 }
 
 #[test]
@@ -914,14 +934,10 @@ fn the_panel_starts_at_one_left_edge() {
     for width in [480.0, 700.0, 1000.0] {
         for (part, names) in [
             (Part::First, &["Only VLC", "Ready-made"][..]),
-            (Part::Time, &["For every player", "Show the time"][..]),
+            (Part::Time, &["Show the time"][..]),
             (
                 Part::Cover,
-                &[
-                    "For every player",
-                    "Catbox",
-                    "Music folders and saved covers",
-                ][..],
+                &["Catbox", "Music folders and saved covers"][..],
             ),
             (Part::Friends, &["Change it for every player"][..]),
             (
@@ -946,4 +962,50 @@ fn the_panel_starts_at_one_left_edge() {
         }
     }
     std::fs::remove_file(config).unwrap();
+}
+
+#[test]
+fn a_panel_opened_with_the_mouse_shows_no_focus_on_back() {
+    for keyboard in [false, true] {
+        let mut snap = playing();
+        snap.settings = Some(settings_from(FILE).1);
+        let (mut harness, actions) = harness(snap, 700.0);
+        answer(&mut harness, &actions);
+        let label = Part::Time.change_label();
+        let part = harness.get_by_role_and_label(Role::Button, &label);
+        if keyboard {
+            part.focus();
+            harness.run();
+            harness.key_press(Key::Enter);
+        } else {
+            part.click();
+        }
+        answer(&mut harness, &actions);
+        let back = harness.get_by_role_and_label(Role::Button, "Back");
+        assert_eq!(back.is_focused(), keyboard);
+    }
+}
+
+#[test]
+fn the_title_row_says_who_the_panel_is_for_where_it_fits() {
+    for (width, name) in [(1000.0, "VLC"), (480.0, LONG_NAME)] {
+        let mut snap = playing();
+        snap.settings = Some(settings_from(FILE).1);
+        let (mut harness, actions) = harness(snap, width);
+        harness
+            .state_mut()
+            .card
+            .open(Part::Friends, "player:vlc", name);
+        answer(&mut harness, &actions);
+        let layout = &harness.state().layout;
+        let (title, scope) = (layout["card_panel_title"], layout["card_scope"]);
+        if name == LONG_NAME {
+            assert!(scope.top() >= title.bottom(), "{scope:?} {title:?}");
+        } else {
+            assert!(
+                scope.left() > title.right() && scope.right() > width - 25.0,
+                "{scope:?} {title:?}"
+            );
+        }
+    }
 }

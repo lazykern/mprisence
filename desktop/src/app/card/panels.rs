@@ -5,7 +5,7 @@ use egui::{Id, RichText, Sense, Ui, Vec2};
 
 use super::lines::Line;
 use super::{preview, Action, Editor, Panel};
-use crate::bidi::reorder_for_display;
+use crate::app::rows::label_width;
 use crate::catalog;
 use crate::controls::{self, Field, Mark};
 use crate::cover::{is_web_url, CoverCache};
@@ -108,7 +108,8 @@ pub(super) fn section_of(player_id: &str) -> Option<(&'static str, &str)> {
     }
 }
 
-const LABEL_COLUMN: f32 = 210.0;
+/// Where the text of a ticked row starts, past its box.
+const UNDER_NAME: f32 = 16.0 + SPACE_8;
 
 impl Editor<'_> {
     fn path(section: &str, name: &str, field: &str) -> Vec<String> {
@@ -129,18 +130,6 @@ impl Editor<'_> {
         for dotted in dotted {
             self.row(ui, &key(dotted));
         }
-    }
-
-    fn subtitle(&self, ui: &mut Ui, text: &str) {
-        ui.add(
-            egui::Label::new(
-                RichText::new(reorder_for_display(text).as_ref())
-                    .font(theme::font_regular(13.0))
-                    .color(self.rows.p.dim),
-            )
-            .truncate(),
-        );
-        ui.add_space(SPACE_4);
     }
 
     /// The config section of the panel's player, or a way to get one.
@@ -180,7 +169,7 @@ impl Editor<'_> {
                 self.row(ui, &Self::path(section, name, field));
             }
         }
-        self.heading(ui, "Automatic activity, for every player");
+        self.next_heading(ui, "Automatic activity, for every player");
         self.rows(
             ui,
             &["activity_type.use_content_type", "activity_type.default"],
@@ -188,7 +177,6 @@ impl Editor<'_> {
     }
 
     pub(super) fn time_panel(&mut self, ui: &mut Ui) {
-        self.subtitle(ui, "For every player");
         self.rows(ui, &["time.show", "time.as_elapsed"]);
     }
 
@@ -198,7 +186,7 @@ impl Editor<'_> {
             self.row(ui, &Self::path(section, name, "show_icon"));
             self.picture(ui, Self::path(section, name, "icon"), panel, covers);
         }
-        self.heading(ui, "Text when someone points at the icon");
+        self.next_heading(ui, "Text when someone points at the icon");
         self.line_panel(ui, Line::Icon, panel);
     }
 
@@ -226,17 +214,17 @@ impl Editor<'_> {
                 ui.spacing_mut().item_spacing.x = SPACE_8;
                 let height = ui.spacing().interact_size.y;
                 ui.allocate_ui_with_layout(
-                    Vec2::new(LABEL_COLUMN, height),
+                    Vec2::new(label_width(ui), height),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
-                        ui.set_min_width(LABEL_COLUMN);
+                        ui.set_min_width(label_width(ui));
                         ui.label(RichText::new("Player icon").color(p.ink));
                     },
                 );
                 let (icon, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
                 theme::draw_player_icon(ui, icon, &panel.player_id, &panel.player_name);
-                let label = "Add a picture link";
-                if self.button(ui, label, label, writable) {
+                let name = "Add a picture link";
+                if self.button(ui, "+ Add a picture link", name, writable) {
                     self.edit_picture(path.clone(), String::new());
                 }
             });
@@ -380,7 +368,6 @@ impl Editor<'_> {
     /// Returns true when the button leading to the cover files was clicked.
     pub(super) fn cover_panel(&mut self, ui: &mut Ui) -> bool {
         let p = self.rows.p;
-        self.subtitle(ui, "For every player");
         self.heading(ui, "Sources, tried from the top");
         controls::hint(
             ui,
@@ -451,15 +438,18 @@ impl Editor<'_> {
                     }
                 });
             });
-            controls::hint(ui, about, &p);
             let shown: Vec<&str> = keys
                 .iter()
                 .copied()
                 .filter(|dotted| checked || dotted.ends_with("api_key"))
                 .filter(|dotted| !dotted.ends_with("litter_hours") || self.litter())
                 .collect();
-            if !shown.is_empty() {
-                ui.indent(("card_source", id), |ui| {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.add_space(UNDER_NAME);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.x = SPACE_8;
+                    controls::hint(ui, about, &p);
                     for dotted in shown {
                         self.row(ui, &key(dotted));
                     }
@@ -467,7 +457,7 @@ impl Editor<'_> {
                         controls::hint(ui, "ImgBB is skipped until you add a key.", &p);
                     }
                 });
-            }
+            });
             ui.add_space(SPACE_4);
         }
         let filtered: Vec<String> = next_order
@@ -510,17 +500,6 @@ impl Editor<'_> {
         let every = self.card.friends_every;
         let (section, name) = if every { (own.0, "default") } else { own };
         let path = Self::path(section, name, "status_display_type");
-        let scope = if every {
-            let kind = if section == "web_player" {
-                "website"
-            } else {
-                "player"
-            };
-            format!("Every {kind}")
-        } else {
-            format!("Only {}", panel.player_name)
-        };
-        self.subtitle(ui, &scope);
         let Some(settings) = self.settings() else {
             return;
         };
@@ -539,6 +518,8 @@ impl Editor<'_> {
             ("details", "First line", line(&act.details)),
             ("state", "Second line", line(&act.state)),
         ];
+        let gap = ui.spacing().item_spacing.y;
+        ui.spacing_mut().item_spacing.y = 0.0;
         for (value, label, sample) in options {
             let chosen = current == value;
             if self.option(ui, label, &sample, chosen, writable) && !chosen {
@@ -550,6 +531,7 @@ impl Editor<'_> {
                 }
             }
         }
+        ui.spacing_mut().item_spacing.y = gap;
         ui.add_space(SPACE_8);
         if let Some(setting) = catalog::lookup(&path) {
             self.rows.reset_button(ui, setting, &path, setting.label);

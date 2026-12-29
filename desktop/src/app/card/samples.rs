@@ -8,7 +8,7 @@ use mprisence::metadata::MediaMetadata;
 use mprisence::template::{render_preview_lines, sample_context_for_player, RenderContext};
 
 use super::shown::LONG;
-use super::text::normalized;
+use super::text::{normalized, section};
 use super::{CardEditor, Editor, Target};
 use crate::bidi::reorder_for_display;
 use crate::controls;
@@ -116,7 +116,7 @@ impl CardEditor {
             return;
         };
         ui.add_space(SPACE_8);
-        theme::heading(ui, "With other tracks", p);
+        section(ui, "With other tracks", p);
         let now = if self.preview.live {
             "Playing now"
         } else {
