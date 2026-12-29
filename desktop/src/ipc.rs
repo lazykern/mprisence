@@ -13,7 +13,7 @@ use dbus::blocking::Connection;
 use dbus::message::{MatchRule, MessageType};
 use dbus::Path as DbusPath;
 use mprisence::config::{config_error_with_line, edit::config_path, load_config_from_file};
-use mprisence::{autostart, dbus_api, service};
+use mprisence::{dbus_api, service};
 use serde::de::DeserializeOwned;
 
 use crate::app::card::preview as card;
@@ -112,10 +112,6 @@ pub(crate) fn name_has_owner(conn: &Connection) -> Result<bool, CallError> {
         .method_call("org.freedesktop.DBus", "NameHasOwner", (BUS_NAME,))
         .map_err(CallError::from_dbus)?;
     Ok(owned)
-}
-
-pub fn unit_is_active() -> bool {
-    autostart::systemd_active() == Some(true)
 }
 
 #[derive(Debug, Default)]
@@ -486,7 +482,12 @@ impl Worker {
 
     fn refresh(&mut self) -> Option<Duration> {
         let fetched = match &self.conn {
-            Some(c) => fetch(c, &unit_is_active, &mut self.watch, Instant::now()),
+            Some(c) => fetch(
+                c,
+                &service::runs_without_a_name,
+                &mut self.watch,
+                Instant::now(),
+            ),
             None => Fetched {
                 connection: ServiceConnection::NoAnswer,
                 problem: Some("Session D-Bus is unavailable.".to_string()),
