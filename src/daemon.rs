@@ -463,7 +463,8 @@ impl Mprisence {
     async fn run_polling(&mut self) -> Result<(), MprisenceError> {
         let mut interval = tokio::time::interval(Duration::from_millis(self.config.interval()));
         let mut cache_cleanup_interval = tokio::time::interval(Duration::from_secs(6 * 60 * 60));
-        let shutdown = shutdown_signal();
+        let mut shutdown_handle = ShutdownHandle::new();
+        let shutdown = shutdown_handle.wait();
         tokio::pin!(shutdown);
 
         loop {
@@ -531,6 +532,10 @@ impl Mprisence {
             tokio::time::interval(Duration::from_millis(self.config.fallback_poll_interval()));
         let mut cache_cleanup_interval = tokio::time::interval(Duration::from_secs(6 * 60 * 60));
 
+        // Install SIGTERM handler before initial discovery so a stop during startup
+        // still clears Discord activity and exits cleanly.
+        let mut shutdown_handle = ShutdownHandle::new();
+
         // Prime once so listeners attach to whatever is already running.
         debug!("fallback poll (initial)");
         if let Err(e) = self.update().await {
@@ -538,7 +543,7 @@ impl Mprisence {
         }
         self.ensure_listeners(&event_tx);
 
-        let shutdown = shutdown_signal();
+        let shutdown = shutdown_handle.wait();
         tokio::pin!(shutdown);
 
         loop {
@@ -682,17 +687,30 @@ impl Mprisence {
     }
 }
 
-async fn shutdown_signal() {
+struct ShutdownHandle {
     #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        if let Ok(mut term) = signal(SignalKind::terminate()) {
+    term: Option<tokio::signal::unix::Signal>,
+}
+
+impl ShutdownHandle {
+    fn new() -> Self {
+        #[cfg(unix)]
+        let term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        Self {
+            #[cfg(unix)]
+            term,
+        }
+    }
+
+    async fn wait(&mut self) {
+        #[cfg(unix)]
+        if let Some(term) = self.term.as_mut() {
             tokio::select! {
                 _ = term.recv() => {}
                 _ = tokio::signal::ctrl_c() => {}
             }
             return;
         }
+        let _ = tokio::signal::ctrl_c().await;
     }
-    let _ = tokio::signal::ctrl_c().await;
 }
