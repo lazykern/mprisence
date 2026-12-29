@@ -1,53 +1,142 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{mpsc, Arc};
+use std::thread;
+use std::time::{Duration, Instant};
 
+use base64::Engine;
+use dbus::blocking::Connection;
 use egui::{ColorImage, Context, TextureHandle, TextureOptions};
 use image::imageops::FilterType;
+use mprisence::{dbus_api, service};
 use url::Url;
+
+use crate::model::ImageReply;
 
 const MAX_CACHE_ENTRIES: usize = 16;
 const TARGET_SIZE: u32 = 172;
+const RETRY_AFTER: Duration = Duration::from_secs(30);
+const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 
-#[derive(Default)]
+pub type Loader = Arc<dyn Fn(&str) -> Option<ColorImage> + Send + Sync>;
+
+enum Slot {
+    Loading,
+    Ready(TextureHandle),
+    Failed(Instant),
+}
+
 pub struct CoverCache {
-    entries: HashMap<String, Option<TextureHandle>>,
-    order: Vec<String>,
+    slots: HashMap<String, Slot>,
+    finished: Vec<String>,
+    loader: Loader,
+    tx: mpsc::Sender<(String, Option<ColorImage>)>,
+    rx: mpsc::Receiver<(String, Option<ColorImage>)>,
+}
+
+impl Default for CoverCache {
+    fn default() -> Self {
+        Self::with_loader(Arc::new(load_picture))
+    }
 }
 
 impl CoverCache {
-    pub fn get_or_load(&mut self, ctx: &Context, cover_url: &str) -> Option<TextureHandle> {
-        if let Some(cached) = self.entries.get(cover_url) {
-            return cached.clone();
+    pub fn with_loader(loader: Loader) -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            slots: HashMap::new(),
+            finished: Vec::new(),
+            loader,
+            tx,
+            rx,
         }
-        let handle = load_local_cover(cover_url)
-            .map(|img| ctx.load_texture(format!("cover:{cover_url}"), img, TextureOptions::LINEAR));
-        if self.order.len() >= MAX_CACHE_ENTRIES {
-            if let Some(oldest) = self.order.first().cloned() {
-                self.order.remove(0);
-                self.entries.remove(&oldest);
+    }
+
+    pub fn get_or_load(&mut self, ctx: &Context, url: &str) -> Option<TextureHandle> {
+        self.collect(ctx);
+        match self.slots.get(url) {
+            Some(Slot::Ready(texture)) => return Some(texture.clone()),
+            Some(Slot::Loading) => return None,
+            Some(Slot::Failed(at)) if at.elapsed() < RETRY_AFTER => return None,
+            _ => {}
+        }
+        self.finished.retain(|u| u != url);
+        self.slots.insert(url.to_owned(), Slot::Loading);
+        let (tx, loader, ctx, url) = (
+            self.tx.clone(),
+            self.loader.clone(),
+            ctx.clone(),
+            url.to_owned(),
+        );
+        let _ = thread::Builder::new()
+            .name("mprisence-picture".to_string())
+            .spawn(move || {
+                let image = loader(&url);
+                let _ = tx.send((url, image));
+                ctx.request_repaint();
+            });
+        None
+    }
+
+    fn collect(&mut self, ctx: &Context) {
+        while let Ok((url, image)) = self.rx.try_recv() {
+            let slot = match image {
+                Some(image) => Slot::Ready(ctx.load_texture(
+                    format!("picture:{url}"),
+                    image,
+                    TextureOptions::LINEAR,
+                )),
+                None => Slot::Failed(Instant::now()),
+            };
+            self.slots.insert(url.clone(), slot);
+            self.finished.push(url);
+            if self.finished.len() > MAX_CACHE_ENTRIES {
+                let oldest = self.finished.remove(0);
+                self.slots.remove(&oldest);
             }
         }
-        self.order.push(cover_url.to_owned());
-        self.entries.insert(cover_url.to_owned(), handle.clone());
-        handle
     }
 }
 
-fn resolve_local_path(cover_url: &str) -> Option<PathBuf> {
-    if cover_url.starts_with("file://") {
-        let url = Url::parse(cover_url).ok()?;
-        url.to_file_path().ok()
-    } else if cover_url.starts_with('/') {
-        Some(PathBuf::from(cover_url))
+pub fn is_web_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+fn load_picture(url: &str) -> Option<ColorImage> {
+    if is_web_url(url) {
+        let conn = Connection::new_session().ok()?;
+        return load_through_service(&conn, url);
+    }
+    decode_and_downscale(&std::fs::read(local_path(url)?).ok()?)
+}
+
+pub fn load_through_service(conn: &Connection, url: &str) -> Option<ColorImage> {
+    let proxy = conn.with_proxy(service::BUS_NAME, dbus_api::OBJECT_PATH, CHECK_TIMEOUT);
+    let (json,): (String,) = proxy
+        .method_call(dbus_api::INTERFACE_NAME, "CheckImageUrl", (url,))
+        .ok()?;
+    decode_reply(&json)
+}
+
+pub fn decode_reply(json: &str) -> Option<ColorImage> {
+    let reply: ImageReply = serde_json::from_str(json).ok()?;
+    let data = reply.preview_data_url.filter(|_| reply.ok)?;
+    let (_, encoded) = data.strip_prefix("data:")?.split_once(";base64,")?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()?;
+    decode_and_downscale(&bytes)
+}
+
+fn local_path(url: &str) -> Option<PathBuf> {
+    if url.starts_with("file://") {
+        Url::parse(url).ok()?.to_file_path().ok()
+    } else if url.starts_with('/') {
+        Some(PathBuf::from(url))
     } else {
         None
     }
-}
-
-fn load_local_cover(cover_url: &str) -> Option<ColorImage> {
-    let path = resolve_local_path(cover_url)?;
-    let bytes = std::fs::read(&path).ok()?;
-    decode_and_downscale(&bytes)
 }
 
 pub fn decode_and_downscale(bytes: &[u8]) -> Option<ColorImage> {

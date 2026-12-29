@@ -1,3 +1,4 @@
+pub mod activation;
 pub mod app;
 pub mod bidi;
 pub mod cover;

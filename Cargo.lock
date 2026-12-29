@@ -2743,6 +2743,7 @@ dependencies = [
 name = "mprisence-desktop"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "dbus",
  "dbus-crossroads",
  "eframe",
@@ -2752,10 +2753,14 @@ dependencies = [
  "image",
  "log",
  "mprisence",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "unicode-bidi",
  "url",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
 ]
 
 [[package]]

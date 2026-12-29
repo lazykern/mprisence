@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dbus::arg::{RefArg, Variant};
 use dbus::blocking::stdintf::org_freedesktop_dbus::RequestNameReply;
@@ -13,9 +13,9 @@ use dbus::Message;
 use dbus_crossroads::Crossroads;
 use mprisence::{dbus_api, service};
 
-use crate::ipc::{call_get_players, call_get_state, call_set_player_shown};
+use crate::ipc::{self, call_set_player_shown, UnitWatch};
 use crate::model::{PlayerRow, PowerTransition, ServiceConnection, ServiceState};
-use crate::single_instance;
+use crate::single_instance::{self, TRAY_BUS_NAME};
 
 const SNW_DEST: &str = "org.kde.StatusNotifierWatcher";
 const SNW_PATH: &str = "/StatusNotifierWatcher";
@@ -47,9 +47,10 @@ struct TrayModel {
     players: Vec<PlayerRow>,
     transition: Option<PowerTransition>,
     revision: u32,
-    player_ids: HashMap<i32, String>,
+    menu_ids: HashMap<String, i32>,
+    broken: bool,
+    activation_token: Option<String>,
     quit: bool,
-    watcher_host_registered: bool,
 }
 
 impl TrayModel {
@@ -57,17 +58,12 @@ impl TrayModel {
         self.players.iter().filter(|p| p.running).collect()
     }
 
-    fn is_running(&self) -> bool {
-        self.connection == ServiceConnection::Running
+    fn is_on(&self) -> bool {
+        self.connection.is_on()
     }
 
     fn is_broken_stopped(&self) -> bool {
-        !self.is_running()
-            && self
-                .state
-                .as_ref()
-                .and_then(|s| s.config_error.as_deref())
-                .is_some()
+        self.connection == ServiceConnection::Stopped && self.broken
     }
 
     fn power_label(&self) -> &'static str {
@@ -79,8 +75,14 @@ impl TrayModel {
     }
 
     fn tooltip_body(&self) -> String {
-        if !self.is_running() {
-            return "Off".to_string();
+        match self.connection {
+            ServiceConnection::Stopped => return "Off".to_string(),
+            ServiceConnection::Connecting => return "Connecting".to_string(),
+            ServiceConnection::OlderRunning => return "Older version running".to_string(),
+            ServiceConnection::NoAnswer | ServiceConnection::Unreadable => {
+                return "Not answering".to_string()
+            }
+            ServiceConnection::Running => {}
         }
         if let Some(act) = self.active_title() {
             return act;
@@ -104,17 +106,37 @@ impl TrayModel {
         Some(format!("{}: {}", act.player_name, act.details))
     }
 
-    fn rebuild_player_map(&mut self) {
-        self.player_ids.clear();
-        let ids: Vec<String> = self
-            .players
-            .iter()
-            .filter(|p| p.running)
-            .map(|p| p.id.clone())
-            .collect();
-        for (idx, id) in ids.into_iter().enumerate() {
-            self.player_ids.insert(ITEM_PLAYER_BASE + idx as i32, id);
+    /// A player keeps its menu id for the life of the process, so a click on an
+    /// open menu reaches the player it was drawn for.
+    fn assign_menu_ids(&mut self) {
+        for player in &self.players {
+            let next = ITEM_PLAYER_BASE + self.menu_ids.len() as i32;
+            self.menu_ids.entry(player.id.clone()).or_insert(next);
         }
+    }
+
+    fn player_for_menu_id(&self, id: i32) -> Option<&PlayerRow> {
+        let player_id = self
+            .menu_ids
+            .iter()
+            .find_map(|(player, menu)| (*menu == id).then_some(player))?;
+        self.players
+            .iter()
+            .find(|p| &p.id == player_id && p.running)
+    }
+
+    fn player_properties(&self, row: &PlayerRow) -> PropMap {
+        let mut props = PropMap::new();
+        let is_new = !row.shown && row.id.starts_with("new-");
+        let name = menu_text(&row.name);
+        let label = if is_new { format!("{name}  new") } else { name };
+        insert_str(&mut props, "label", label);
+        insert_str(&mut props, "toggle-type", "checkmark");
+        let blocked = row.blocked_option.is_some();
+        insert_i32(&mut props, "toggle-state", i32::from(row.shown && !blocked));
+        let writable = self.state.as_ref().is_none_or(|s| s.config_writable);
+        insert_bool(&mut props, "enabled", !blocked && writable);
+        props
     }
 
     fn build_layout(&self, parent_id: i32) -> (u32, MenuNode) {
@@ -131,7 +153,7 @@ impl TrayModel {
         let mut children: Vec<Variant<Box<dyn RefArg>>> = Vec::new();
         if let Some(title) = self.active_title() {
             let mut props = PropMap::new();
-            insert_str(&mut props, "label", title);
+            insert_str(&mut props, "label", menu_text(&title));
             insert_bool(&mut props, "enabled", false);
             children.push(wrap_node(ITEM_TITLE, props));
         }
@@ -140,7 +162,7 @@ impl TrayModel {
             let mut props = PropMap::new();
             insert_str(&mut props, "label", self.power_label());
             insert_str(&mut props, "toggle-type", "checkmark");
-            insert_i32(&mut props, "toggle-state", i32::from(self.is_running()));
+            insert_i32(&mut props, "toggle-state", i32::from(self.is_on()));
             let enabled = self.transition.is_none() && !self.is_broken_stopped();
             insert_bool(&mut props, "enabled", enabled);
             children.push(wrap_node(ITEM_POWER, props));
@@ -149,28 +171,16 @@ impl TrayModel {
         children.push(separator_node(ITEM_SEP_1));
 
         let open = self.open_players();
-        let writable = self.state.as_ref().is_none_or(|s| s.config_writable);
         if open.is_empty() {
             let mut props = PropMap::new();
             insert_str(&mut props, "label", "No players open");
             insert_bool(&mut props, "enabled", false);
             children.push(wrap_node(ITEM_NO_PLAYERS, props));
         } else {
-            for (idx, row) in open.iter().enumerate() {
-                let mut props = PropMap::new();
-                let is_new = !row.shown && row.id.starts_with("new-");
-                let label = if is_new {
-                    format!("{}  new", row.name)
-                } else {
-                    row.name.clone()
-                };
-                insert_str(&mut props, "label", label);
-                insert_str(&mut props, "toggle-type", "checkmark");
-                let blocked = row.blocked_option.is_some();
-                let checked = row.shown && !blocked;
-                insert_i32(&mut props, "toggle-state", i32::from(checked));
-                insert_bool(&mut props, "enabled", !blocked && writable);
-                children.push(wrap_node(ITEM_PLAYER_BASE + idx as i32, props));
+            for row in open {
+                if let Some(&id) = self.menu_ids.get(&row.id) {
+                    children.push(wrap_node(id, self.player_properties(row)));
+                }
             }
         }
 
@@ -200,14 +210,14 @@ impl TrayModel {
             }
             ITEM_TITLE => {
                 if let Some(t) = self.active_title() {
-                    insert_str(&mut out, "label", t);
+                    insert_str(&mut out, "label", menu_text(&t));
                 }
                 insert_bool(&mut out, "enabled", false);
             }
             ITEM_POWER => {
                 insert_str(&mut out, "label", self.power_label());
                 insert_str(&mut out, "toggle-type", "checkmark");
-                insert_i32(&mut out, "toggle-state", i32::from(self.is_running()));
+                insert_i32(&mut out, "toggle-state", i32::from(self.is_on()));
                 insert_bool(
                     &mut out,
                     "enabled",
@@ -230,21 +240,8 @@ impl TrayModel {
                 insert_bool(&mut out, "enabled", true);
             }
             other => {
-                if let Some(pid) = self.player_ids.get(&other) {
-                    if let Some(row) = self.players.iter().find(|p| &p.id == pid) {
-                        let is_new = !row.shown && row.id.starts_with("new-");
-                        let label = if is_new {
-                            format!("{}  new", row.name)
-                        } else {
-                            row.name.clone()
-                        };
-                        insert_str(&mut out, "label", label);
-                        insert_str(&mut out, "toggle-type", "checkmark");
-                        let blocked = row.blocked_option.is_some();
-                        insert_i32(&mut out, "toggle-state", i32::from(row.shown && !blocked));
-                        let writable = self.state.as_ref().is_none_or(|s| s.config_writable);
-                        insert_bool(&mut out, "enabled", !blocked && writable);
-                    }
+                if let Some(row) = self.player_for_menu_id(other) {
+                    out = self.player_properties(row);
                 }
             }
         }
@@ -257,6 +254,7 @@ enum TrayAction {
     PowerDone,
     TogglePlayer { id: String, shown: bool },
     TogglePower(bool),
+    Failed(String),
     OpenWindow,
     Quit,
 }
@@ -264,6 +262,10 @@ enum TrayAction {
 pub fn run_tray() -> Result<(), String> {
     let conn = Connection::new_session()
         .map_err(|e| format!("Could not connect to session D-Bus: {e}"))?;
+    if !claim_tray_name(&conn)? {
+        log::info!("The tray icon is already running.");
+        return Ok(());
+    }
     let bus_name = format!("org.kde.StatusNotifierItem-{}-1", std::process::id());
     match conn.request_name(&bus_name, false, false, true) {
         Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => {}
@@ -273,12 +275,12 @@ pub fn run_tray() -> Result<(), String> {
 
     let model = Arc::new(Mutex::new(TrayModel {
         revision: 1,
-        watcher_host_registered: read_host_registered(&conn),
         ..Default::default()
     }));
     let (tx, rx) = mpsc::channel::<TrayAction>();
 
-    refresh_from_service(&conn, &model);
+    let mut watch = UnitWatch::default();
+    let (_, mut retry_in) = refresh_from_service(&conn, &model, &mut watch);
 
     let pixmap = vec![build_logo_argb32()];
     let mut cr = Crossroads::new();
@@ -313,7 +315,17 @@ pub fn run_tray() -> Result<(), String> {
             ))
         });
         b.property("Menu").get(|_, _| Ok(DbusPath::from(MENU_PATH)));
-        b.property("ItemIsMenu").get(|_, _| Ok(false));
+        b.property("ItemIsMenu").get(|_, _| Ok(true));
+        let m_token = model_sni.clone();
+        b.method(
+            "ProvideXdgActivationToken",
+            ("token",),
+            (),
+            move |_, _, (token,): (String,)| {
+                m_token.lock().unwrap().activation_token = Some(token);
+                Ok(())
+            },
+        );
 
         let tx_act = tx_sni.clone();
         b.method(
@@ -482,17 +494,12 @@ pub fn run_tray() -> Result<(), String> {
         .with_path("/org/freedesktop/DBus");
     let tx_owner = tx.clone();
     let bus_name_owner = bus_name.clone();
-    let model_owner = model.clone();
     let _ = conn.add_match(owner_rule, move |_: (), c, msg| {
         let (name, _old, new_owner): (Option<&str>, Option<&str>, Option<&str>) = msg.get3();
         if name == Some(service::BUS_NAME) {
             let _ = tx_owner.send(TrayAction::Refresh);
         } else if name == Some(SNW_DEST) && new_owner.is_some_and(|s| !s.is_empty()) {
             register_with_watcher(c, &bus_name_owner);
-            let registered = read_host_registered(c);
-            model_owner.lock().unwrap().watcher_host_registered = registered;
-        } else if name == Some(SNW_DEST) {
-            model_owner.lock().unwrap().watcher_host_registered = false;
         }
         true
     });
@@ -502,22 +509,9 @@ pub fn run_tray() -> Result<(), String> {
         .with_interface(SNW_IFACE)
         .with_member("StatusNotifierHostRegistered")
         .with_path(SNW_PATH);
-    let model_hr = model.clone();
     let bus_name_hr = bus_name.clone();
     let _ = conn.add_match(host_reg_rule, move |_: (), c, _m| {
-        model_hr.lock().unwrap().watcher_host_registered = true;
         register_with_watcher(c, &bus_name_hr);
-        true
-    });
-
-    let host_unreg_rule = MatchRule::new()
-        .with_type(MessageType::Signal)
-        .with_interface(SNW_IFACE)
-        .with_member("StatusNotifierHostUnregistered")
-        .with_path(SNW_PATH);
-    let model_hu = model.clone();
-    let _ = conn.add_match(host_unreg_rule, move |_: (), _c, _m| {
-        model_hu.lock().unwrap().watcher_host_registered = false;
         true
     });
 
@@ -527,12 +521,13 @@ pub fn run_tray() -> Result<(), String> {
         let wait = if model.lock().unwrap().transition.is_some() {
             Duration::from_millis(120)
         } else {
-            Duration::from_secs(10)
+            retry_in.unwrap_or(Duration::from_secs(10))
         };
+        let before = Instant::now();
         if conn.process(wait).is_err() {
             break;
         }
-        let mut needs_refresh = false;
+        let mut needs_refresh = retry_in.is_some_and(|d| before.elapsed() >= d);
         while let Ok(action) = rx.try_recv() {
             match action {
                 TrayAction::Refresh => needs_refresh = true,
@@ -557,21 +552,33 @@ pub fn run_tray() -> Result<(), String> {
                         let _ = thread::Builder::new()
                             .name("mprisence-tray-power".to_string())
                             .spawn(move || {
-                                let _ = if start {
-                                    service::start()
+                                let (verb, result) = if start {
+                                    ("start", service::start())
                                 } else {
-                                    service::stop()
+                                    ("stop", service::stop())
                                 };
+                                if let Err(err) = result {
+                                    let _ = tx_done.send(TrayAction::Failed(format!(
+                                        "Could not {verb}: {err}"
+                                    )));
+                                }
                                 let _ = tx_done.send(TrayAction::PowerDone);
                             });
                     }
                 }
                 TrayAction::TogglePlayer { id, shown } => {
-                    let _ = call_set_player_shown(&conn, &id, shown);
+                    if let Err(err) = call_set_player_shown(&conn, &id, shown) {
+                        let _ = tx.send(TrayAction::Failed(err.message()));
+                    }
                     needs_refresh = true;
                 }
+                TrayAction::Failed(message) => {
+                    let token = model.lock().unwrap().activation_token.take();
+                    single_instance::spawn_or_activate_window(token.as_deref(), Some(&message));
+                }
                 TrayAction::OpenWindow => {
-                    single_instance::spawn_or_activate_window();
+                    let token = model.lock().unwrap().activation_token.take();
+                    single_instance::spawn_or_activate_window(token.as_deref(), None);
                 }
                 TrayAction::Quit => {
                     model.lock().unwrap().quit = true;
@@ -579,7 +586,8 @@ pub fn run_tray() -> Result<(), String> {
             }
         }
         if needs_refresh {
-            let rev = refresh_from_service(&conn, &model);
+            let (rev, next) = refresh_from_service(&conn, &model, &mut watch);
+            retry_in = next;
             emit_layout_updated(&conn, rev);
             emit_tooltip_updated(&conn);
         }
@@ -591,10 +599,24 @@ pub fn run_tray() -> Result<(), String> {
     Ok(())
 }
 
+/// Returns false when another tray process already has the icon.
+fn claim_tray_name(conn: &Connection) -> Result<bool, String> {
+    match conn.request_name(TRAY_BUS_NAME, false, false, true) {
+        Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => Ok(true),
+        Ok(_) => Ok(false),
+        Err(e) => Err(format!("Failed to claim D-Bus name {TRAY_BUS_NAME}: {e}")),
+    }
+}
+
+/// dbusmenu reads a single underscore as a shortcut key.
+fn menu_text(text: &str) -> String {
+    text.replace('_', "__")
+}
+
 fn handle_menu_click(model: &Arc<Mutex<TrayModel>>, tx: &mpsc::Sender<TrayAction>, id: i32) {
     match id {
         ITEM_POWER => {
-            let start = !model.lock().unwrap().is_running();
+            let start = !model.lock().unwrap().is_on();
             let _ = tx.send(TrayAction::TogglePower(start));
         }
         ITEM_OPEN => {
@@ -605,50 +627,42 @@ fn handle_menu_click(model: &Arc<Mutex<TrayModel>>, tx: &mpsc::Sender<TrayAction
         }
         other => {
             let guard = model.lock().unwrap();
-            if let Some(pid) = guard.player_ids.get(&other).cloned() {
-                if let Some(row) = guard.players.iter().find(|p| p.id == pid) {
-                    if row.blocked_option.is_none() {
-                        let _ = tx.send(TrayAction::TogglePlayer {
-                            id: pid,
-                            shown: !row.shown,
-                        });
-                    }
+            if let Some(row) = guard.player_for_menu_id(other) {
+                if row.blocked_option.is_none() {
+                    let _ = tx.send(TrayAction::TogglePlayer {
+                        id: row.id.clone(),
+                        shown: !row.shown,
+                    });
                 }
             }
         }
     }
 }
 
-fn refresh_from_service(conn: &Connection, model: &Arc<Mutex<TrayModel>>) -> u32 {
-    let fetched = match call_get_state(conn) {
-        Ok(st) => {
-            let players = call_get_players(conn).unwrap_or_default();
-            (ServiceConnection::Running, Some(st), players)
-        }
-        Err(_) => (ServiceConnection::Stopped, None, Vec::new()),
-    };
+fn refresh_from_service(
+    conn: &Connection,
+    model: &Arc<Mutex<TrayModel>>,
+    watch: &mut UnitWatch,
+) -> (u32, Option<Duration>) {
+    let fetched = ipc::fetch(conn, &ipc::unit_is_active, watch, Instant::now());
+    let broken = ipc::read_config_file(fetched.state.as_ref())
+        .broken
+        .is_some();
     let mut guard = model.lock().unwrap();
-    guard.connection = fetched.0;
-    guard.state = fetched.1;
-    guard.players = fetched.2;
-    guard.rebuild_player_map();
+    guard.connection = fetched.connection;
+    guard.state = fetched.state;
+    if let Some(players) = fetched.players {
+        guard.players = players;
+    }
+    guard.broken = broken;
+    guard.assign_menu_ids();
     guard.revision = guard.revision.wrapping_add(1);
-    guard.revision
+    (guard.revision, fetched.retry_in)
 }
 
 fn register_with_watcher(conn: &Connection, bus_name: &str) {
     let proxy = conn.with_proxy(SNW_DEST, SNW_PATH, Duration::from_secs(2));
     let _ = proxy.method_call::<(), _, _, _>(SNW_IFACE, "RegisterStatusNotifierItem", (bus_name,));
-}
-
-fn read_host_registered(conn: &Connection) -> bool {
-    let proxy = conn.with_proxy(SNW_DEST, SNW_PATH, Duration::from_secs(2));
-    let res: Result<(Variant<Box<dyn RefArg>>,), _> = proxy.method_call(
-        "org.freedesktop.DBus.Properties",
-        "Get",
-        (SNW_IFACE, "IsStatusNotifierHostRegistered"),
-    );
-    res.is_ok_and(|(v,)| v.0.as_u64().is_some_and(|n| n != 0))
 }
 
 fn emit_layout_updated(conn: &Connection, revision: u32) {
@@ -743,4 +757,86 @@ pub fn build_logo_argb32() -> (i32, i32, Vec<u8>) {
     fill(23, 26, 2, 1, nr, ng, nb);
 
     (SIZE as i32, SIZE as i32, buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn player(id: &str, name: &str) -> PlayerRow {
+        PlayerRow {
+            id: id.into(),
+            name: name.into(),
+            running: true,
+            shown: true,
+            ..Default::default()
+        }
+    }
+
+    fn model(players: Vec<PlayerRow>) -> TrayModel {
+        let mut model = TrayModel {
+            connection: ServiceConnection::Running,
+            players,
+            ..Default::default()
+        };
+        model.assign_menu_ids();
+        model
+    }
+
+    fn label(model: &TrayModel, id: i32) -> Option<String> {
+        model
+            .item_properties(id)
+            .get("label")
+            .and_then(|v| v.0.as_str().map(str::to_owned))
+    }
+
+    #[test]
+    fn a_menu_id_stays_with_its_player_when_the_list_changes() {
+        let mut model = model(vec![player("player:a", "A"), player("player:b", "B")]);
+        let b = model.menu_ids["player:b"];
+
+        model.players = vec![player("player:c", "C"), player("player:b", "B")];
+        model.assign_menu_ids();
+        assert_eq!(label(&model, b).as_deref(), Some("B"));
+
+        model.players = vec![player("player:a", "A")];
+        model.assign_menu_ids();
+        assert_eq!(model.player_for_menu_id(b), None);
+        assert_eq!(model.menu_ids["player:b"], b);
+    }
+
+    #[test]
+    fn underscores_are_doubled_in_menu_labels_only() {
+        let mut model = model(vec![player("player:a", "my_player")]);
+        model.state = Some(ServiceState {
+            discord_connected: true,
+            activities: vec![crate::model::ActivityInfo {
+                player_name: "my_player".into(),
+                details: "a_b".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let id = model.menu_ids["player:a"];
+        assert_eq!(label(&model, id).as_deref(), Some("my__player"));
+        assert_eq!(
+            label(&model, ITEM_TITLE).as_deref(),
+            Some("my__player: a__b")
+        );
+        assert_eq!(model.tooltip_body(), "my_player: a_b");
+    }
+
+    #[test]
+    fn the_switch_is_disabled_when_a_broken_config_keeps_mprisence_off() {
+        let mut model = TrayModel {
+            connection: ServiceConnection::Stopped,
+            broken: true,
+            ..Default::default()
+        };
+        assert!(model.is_broken_stopped());
+        let enabled = |m: &TrayModel| m.item_properties(ITEM_POWER)["enabled"].0.as_u64();
+        assert_eq!(enabled(&model), Some(0));
+        model.broken = false;
+        assert_eq!(enabled(&model), Some(1));
+    }
 }

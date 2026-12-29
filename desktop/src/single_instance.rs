@@ -1,3 +1,4 @@
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
@@ -9,13 +10,17 @@ use dbus::channel::MatchingReceiver;
 use dbus::message::MatchRule;
 use dbus_crossroads::Crossroads;
 
+use crate::ipc::spawn_reaped;
+
 pub const APP_BUS_NAME: &str = "io.github.lazykern.mprisence.Desktop";
 pub const APP_OBJ_PATH: &str = "/io/github/lazykern/mprisence/Desktop";
 pub const APP_IFACE: &str = "io.github.lazykern.mprisence.Desktop1";
+pub const TRAY_BUS_NAME: &str = "io.github.lazykern.mprisence.Tray";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ActivateRequest {
     pub activation_token: Option<String>,
+    pub message: Option<String>,
 }
 
 pub enum InstanceAcquire {
@@ -31,11 +36,7 @@ pub struct InstanceGuard {
 
 impl InstanceGuard {
     pub fn try_recv_activate(&self) -> Option<ActivateRequest> {
-        let mut latest = None;
-        while let Ok(req) = self.rx.try_recv() {
-            latest = Some(req);
-        }
-        latest
+        self.rx.try_recv().ok()
     }
 }
 
@@ -45,30 +46,54 @@ impl Drop for InstanceGuard {
     }
 }
 
-pub fn acquire_or_activate(on_activate: impl Fn() + Send + Sync + 'static) -> InstanceAcquire {
+type OnActivate = Arc<dyn Fn(&ActivateRequest) + Send + Sync>;
+
+pub fn acquire_or_activate(
+    message: Option<&str>,
+    on_activate: impl Fn(&ActivateRequest) + Send + Sync + 'static,
+) -> InstanceAcquire {
     let Ok(conn) = Connection::new_session() else {
         return InstanceAcquire::Unavailable;
     };
+    acquire_on(conn, message, Arc::new(on_activate))
+}
 
+pub fn acquire_on(conn: Connection, message: Option<&str>, wake: OnActivate) -> InstanceAcquire {
     match conn.request_name(APP_BUS_NAME, false, false, true) {
         Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => {
             let (tx, rx) = mpsc::channel();
             let stop = Arc::new(AtomicBool::new(false));
             let stop_bg = stop.clone();
-            let wake = Arc::new(on_activate);
+
+            let deliver = Arc::new(move |token: String, message: String| {
+                let request = ActivateRequest {
+                    activation_token: (!token.is_empty()).then_some(token),
+                    message: (!message.is_empty()).then_some(message),
+                };
+                wake(&request);
+                let _ = tx.send(request);
+                wake(&ActivateRequest::default());
+            });
 
             let mut cr = Crossroads::new();
             let iface = cr.register(APP_IFACE, |b| {
-                let tx_act = tx.clone();
-                let wake_act = wake.clone();
+                let activate = deliver.clone();
                 b.method(
                     "Activate",
                     ("token",),
                     (),
                     move |_, _, (token,): (String,)| {
-                        let activation_token = (!token.is_empty()).then_some(token);
-                        let _ = tx_act.send(ActivateRequest { activation_token });
-                        wake_act();
+                        activate(token, String::new());
+                        Ok(())
+                    },
+                );
+                let report = deliver.clone();
+                b.method(
+                    "Report",
+                    ("token", "message"),
+                    (),
+                    move |_, _, (token, message): (String, String)| {
+                        report(token, message);
                         Ok(())
                     },
                 );
@@ -96,37 +121,40 @@ pub fn acquire_or_activate(on_activate: impl Fn() + Send + Sync + 'static) -> In
         }
         Ok(_) => {
             let token = std::env::var("XDG_ACTIVATION_TOKEN").unwrap_or_default();
-            let _ = send_activate(&conn, &token);
+            send_to_existing(&conn, &token, message);
             InstanceAcquire::ForwardedToExisting
         }
         Err(_) => InstanceAcquire::Unavailable,
     }
 }
 
-pub fn try_activate_existing(token: &str) -> bool {
-    let Ok(conn) = Connection::new_session() else {
-        return false;
-    };
-    send_activate(&conn, token)
-}
-
-fn send_activate(conn: &Connection, token: &str) -> bool {
+pub fn send_to_existing(conn: &Connection, token: &str, message: Option<&str>) -> bool {
     let proxy = conn.with_proxy(APP_BUS_NAME, APP_OBJ_PATH, Duration::from_secs(2));
-    proxy
-        .method_call::<(), _, _, _>(APP_IFACE, "Activate", (token,))
-        .is_ok()
+    let sent: Result<(), dbus::Error> = match message {
+        Some(message) => proxy.method_call(APP_IFACE, "Report", (token, message)),
+        None => proxy.method_call(APP_IFACE, "Activate", (token,)),
+    };
+    sent.is_ok()
 }
 
-pub fn spawn_or_activate_window() {
-    let token = std::env::var("XDG_ACTIVATION_TOKEN").unwrap_or_default();
-    if try_activate_existing(&token) {
+pub fn spawn_or_activate_window(token: Option<&str>, message: Option<&str>) {
+    let token = token.unwrap_or_default();
+    if Connection::new_session().is_ok_and(|c| send_to_existing(&c, token, message)) {
         return;
     }
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut command = Command::new(exe);
+    if token.is_empty() {
+        command.env_remove("XDG_ACTIVATION_TOKEN");
+    } else {
+        command.env("XDG_ACTIVATION_TOKEN", token);
+    }
+    if let Some(message) = message {
+        command.args(["--message", message]);
+    }
+    if let Err(err) = spawn_reaped(command) {
+        log::error!("Could not open the window: {err}");
     }
 }

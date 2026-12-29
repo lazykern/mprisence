@@ -26,6 +26,18 @@ pub enum ServiceConnection {
     Connecting,
     Running,
     Stopped,
+    OlderRunning,
+    NoAnswer,
+    Unreadable,
+}
+
+impl ServiceConnection {
+    pub fn is_on(self) -> bool {
+        matches!(
+            self,
+            Self::Running | Self::OlderRunning | Self::NoAnswer | Self::Unreadable
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,21 +55,20 @@ pub enum DiscordAnswer {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default)]
 pub struct ServiceState {
     pub format: u8,
     pub version: String,
     pub config_path: String,
     pub config_error: Option<String>,
+    pub config_error_line: Option<usize>,
     pub config_writable: bool,
     pub discord_connected: bool,
     pub activities: Vec<ActivityInfo>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default)]
 pub struct ActivityInfo {
-    pub player_id: Option<String>,
+    pub player_id: String,
     pub player_name: String,
     pub activity_type: String,
     pub details: String,
@@ -69,19 +80,16 @@ pub struct ActivityInfo {
     pub duration_ms: Option<u64>,
     pub playback_state: String,
     pub discord_status: Option<DiscordAnswer>,
-    pub discord_reason: Option<String>,
-    pub is_example: Option<bool>,
+    pub discord_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default)]
 pub struct PlayersReply {
     pub format: u8,
     pub players: Vec<PlayerRow>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default)]
 pub struct PlayerRow {
     pub id: String,
     pub name: String,
@@ -93,15 +101,104 @@ pub struct PlayerRow {
     pub blocked_reason: Option<String>,
     pub blocked_option: Option<String>,
     pub built_in: Option<bool>,
-    pub discord_status: Option<DiscordAnswer>,
-    pub discord_reason: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BrokenConfigDetail {
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct SettingsReply {
+    pub format: u8,
+    pub settings: Vec<SettingValue>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct SettingValue {
+    pub path: Vec<String>,
+    pub value: serde_json::Value,
+    pub effective: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ImageReply {
+    pub ok: bool,
+    pub preview_data_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlayerIcon {
+    pub icon: String,
+    pub show_icon: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlayerIcons(pub std::collections::HashMap<(String, String), PlayerIcon>);
+
+impl PlayerIcons {
+    pub fn from_settings(reply: &SettingsReply) -> Self {
+        let mut map = std::collections::HashMap::<(String, String), PlayerIcon>::new();
+        for entry in &reply.settings {
+            let [section, key, field] = entry.path.as_slice() else {
+                continue;
+            };
+            if section != "player" && section != "web_player" {
+                continue;
+            }
+            let value = entry.effective.as_ref().unwrap_or(&entry.value);
+            let slot = map.entry((section.clone(), key.clone())).or_default();
+            match field.as_str() {
+                "icon" => slot.icon = value.as_str().unwrap_or_default().to_owned(),
+                "show_icon" => slot.show_icon = value.as_bool().unwrap_or(false),
+                _ => {}
+            }
+        }
+        Self(map)
+    }
+
+    pub fn for_player(&self, player_id: &str) -> Option<&PlayerIcon> {
+        let found = player_id.split_once(':').and_then(|(kind, key)| {
+            let section = match kind {
+                "player" => "player",
+                "web" => "web_player",
+                _ => return None,
+            };
+            self.0.get(&(section.to_owned(), key.to_owned()))
+        });
+        found
+            .filter(|i| !i.icon.is_empty())
+            .or_else(|| self.0.get(&("player".to_owned(), "default".to_owned())))
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BrokenConfig {
+    pub message: String,
     pub line: Option<usize>,
     pub snippet: Option<String>,
-    pub summary: String,
+}
+
+impl BrokenConfig {
+    pub fn read(message: String, line: Option<usize>, path: &Path) -> Self {
+        let snippet = line.and_then(|n| {
+            let content = std::fs::read_to_string(path).ok()?;
+            let text = content.lines().nth(n.checked_sub(1)?)?;
+            Some(format!("{n}   {text}"))
+        });
+        Self {
+            message: message
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+            line,
+            snippet,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigFile {
+    pub path: String,
+    pub writable: bool,
+    pub broken: Option<BrokenConfig>,
 }
 
 #[derive(Debug, Clone)]
@@ -110,35 +207,40 @@ pub struct AppSnapshot {
     pub state: Option<ServiceState>,
     pub state_fetched_at: Option<Instant>,
     pub players: Vec<PlayerRow>,
-    pub local_config_path: String,
-    pub local_config_error: Option<String>,
-    pub local_config_writable: bool,
-    pub last_error: Option<String>,
+    pub icons: PlayerIcons,
+    pub config: ConfigFile,
+    pub problem: Option<String>,
     pub status_message: Option<String>,
     pub transition: Option<PowerTransition>,
     pub tray: TrayStatus,
+    pub tray_running: bool,
+    pub tray_wanted: bool,
+    pub tray_note_closed: bool,
     pub theme: ColorScheme,
-    pub show_tray_icon: bool,
     pub busy_players: Vec<String>,
 }
 
 impl Default for AppSnapshot {
     fn default() -> Self {
-        let cfg_path = mprisence::config::edit::config_path();
         Self {
             connection: ServiceConnection::Connecting,
             state: None,
             state_fetched_at: None,
             players: Vec::new(),
-            local_config_path: cfg_path.display().to_string(),
-            local_config_error: None,
-            local_config_writable: true,
-            last_error: None,
+            icons: PlayerIcons::default(),
+            config: ConfigFile {
+                path: mprisence::config::edit::config_path().display().to_string(),
+                writable: true,
+                broken: None,
+            },
+            problem: None,
             status_message: None,
             transition: None,
             tray: TrayStatus::Available,
+            tray_running: false,
+            tray_wanted: false,
+            tray_note_closed: false,
             theme: ColorScheme::Light,
-            show_tray_icon: true,
             busy_players: Vec::new(),
         }
     }
@@ -149,26 +251,10 @@ impl AppSnapshot {
         self.connection == ServiceConnection::Running
     }
 
-    pub fn config_path(&self) -> &str {
-        self.state
-            .as_ref()
-            .map(|s| s.config_path.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&self.local_config_path)
-    }
-
-    pub fn config_error(&self) -> Option<&str> {
-        self.state
-            .as_ref()
-            .and_then(|s| s.config_error.as_deref())
-            .or(self.local_config_error.as_deref())
-    }
-
-    pub fn config_writable(&self) -> bool {
-        self.state
-            .as_ref()
-            .map(|s| s.config_writable)
-            .unwrap_or(self.local_config_writable)
+    pub fn show_tray_note(&self) -> bool {
+        self.tray != TrayStatus::Available
+            && (self.tray_running || self.tray_wanted)
+            && !self.tray_note_closed
     }
 
     pub fn discord_connected(&self) -> bool {
@@ -188,15 +274,12 @@ impl AppSnapshot {
     }
 
     pub fn is_broken_stopped(&self) -> bool {
-        !self.is_running() && self.config_error().is_some()
+        self.connection == ServiceConnection::Stopped && self.config.broken.is_some()
     }
 
     pub fn activity_for_player(&self, row: &PlayerRow) -> Option<&ActivityInfo> {
         let state = self.state.as_ref()?;
-        state
-            .activities
-            .iter()
-            .find(|a| a.player_id.as_deref() == Some(row.id.as_str()))
+        state.activities.iter().find(|a| a.player_id == row.id)
     }
 
     pub fn row_status(&self, row: &PlayerRow) -> RowStatus {
@@ -230,16 +313,12 @@ impl AppSnapshot {
             match act.discord_status {
                 Some(DiscordAnswer::Accepted) => return RowStatus::OnDiscord,
                 Some(DiscordAnswer::Refused) => {
-                    return RowStatus::Refused(act.discord_reason.clone());
+                    return RowStatus::Refused(act.discord_error.clone());
                 }
                 Some(DiscordAnswer::Waiting) | None => return RowStatus::None,
             }
         }
-        match row.discord_status {
-            Some(DiscordAnswer::Accepted) => RowStatus::OnDiscord,
-            Some(DiscordAnswer::Refused) => RowStatus::Refused(row.discord_reason.clone()),
-            Some(DiscordAnswer::Waiting) | None => RowStatus::None,
-        }
+        RowStatus::None
     }
 
     pub fn live_position_ms(&self, act: &ActivityInfo, now: Instant) -> Option<u64> {
@@ -284,6 +363,8 @@ pub enum UiAction {
     RecheckConfig,
     BackupAndUseDefaults,
     OpenExtensionUrl,
+    CloseTrayNote,
+    RestartService,
 }
 
 pub fn activity_verb(activity_type: &str) -> &'static str {
@@ -316,40 +397,6 @@ pub fn shorten_home(path: &str) -> String {
     path.to_string()
 }
 
-pub fn parse_broken_config(error: &str, path: &Path) -> BrokenConfigDetail {
-    let line = extract_line_number(error);
-    let snippet = line.and_then(|n| {
-        let content = std::fs::read_to_string(path).ok()?;
-        let text = content.lines().nth(n.checked_sub(1)?)?;
-        Some(format!("{n}   {text}"))
-    });
-    BrokenConfigDetail {
-        line,
-        snippet,
-        summary: error.lines().next().unwrap_or(error).trim().to_string(),
-    }
-}
-
-fn extract_line_number(error: &str) -> Option<usize> {
-    let lower = error.to_ascii_lowercase();
-    for needle in ["line ", "line:"] {
-        if let Some(idx) = lower.find(needle) {
-            let rest = &lower[idx + needle.len()..];
-            let digits: String = rest
-                .trim_start()
-                .chars()
-                .take_while(|c| c.is_ascii_digit())
-                .collect();
-            if let Ok(n) = digits.parse::<usize>() {
-                if n > 0 {
-                    return Some(n);
-                }
-            }
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -369,7 +416,6 @@ mod tests {
             state: Some(ServiceState {
                 discord_connected: true,
                 activities: vec![ActivityInfo {
-                    player_id: None,
                     player_name: "VLC Media Player".into(),
                     playback_state: "playing".into(),
                     discord_status: None,
@@ -390,13 +436,13 @@ mod tests {
         assert_eq!(snap.row_status(&row), RowStatus::None);
 
         let act = &mut snap.state.as_mut().unwrap().activities[0];
-        act.player_id = Some("player:vlc".into());
+        act.player_id = "player:vlc".into();
         act.discord_status = Some(DiscordAnswer::Waiting);
         assert_eq!(snap.row_status(&row), RowStatus::None);
 
         let act = &mut snap.state.as_mut().unwrap().activities[0];
         act.discord_status = Some(DiscordAnswer::Refused);
-        act.discord_reason = Some("it does not know this Application ID".into());
+        act.discord_error = Some("it does not know this Application ID".into());
         assert_eq!(
             snap.row_status(&row),
             RowStatus::Refused(Some("it does not know this Application ID".into()))

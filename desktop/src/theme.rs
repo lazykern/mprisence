@@ -6,6 +6,20 @@ use egui::{
 use crate::fonts::SEMIBOLD_FAMILY;
 use crate::model::ColorScheme;
 
+pub const SPACE_4: f32 = 4.0;
+pub const SPACE_8: f32 = 8.0;
+pub const SPACE_12: f32 = 12.0;
+pub const SPACE_16: f32 = 16.0;
+
+/// Left and right edge shared by the header, headings, cards and rows.
+pub fn edge(window_width: f32) -> f32 {
+    if window_width <= 560.0 {
+        SPACE_12
+    } else {
+        SPACE_16
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
     pub bg: Color32,
@@ -116,6 +130,11 @@ pub fn font_semibold(ctx: &Context, size: f32) -> FontId {
     } else {
         FontId::new(size, FontFamily::Proportional)
     }
+}
+
+pub fn heading(ui: &mut Ui, text: &str, p: &Palette) -> Response {
+    let font = font_semibold(ui.ctx(), 16.0);
+    ui.label(egui::RichText::new(text).font(font).color(p.ink))
 }
 
 pub fn apply_theme(ctx: &Context, scheme: ColorScheme) -> Palette {

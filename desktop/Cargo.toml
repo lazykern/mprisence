@@ -29,6 +29,11 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0"
 unicode-bidi = "0.3.18"
 url = "2.5.8"
+base64 = "0.23.1"
+raw-window-handle = "0.6"
+wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 
 [dev-dependencies]
 egui_kittest = { version = "0.38.1", features = ["eframe"] }

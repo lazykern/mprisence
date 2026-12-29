@@ -8,6 +8,7 @@ use dbus::blocking::Connection;
 use dbus::message::{MatchRule, MessageType};
 
 use crate::model::{ColorScheme, TrayStatus};
+use crate::single_instance::TRAY_BUS_NAME;
 
 const PORTAL_DEST: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
@@ -23,6 +24,7 @@ const SNW_IFACE: &str = "org.kde.StatusNotifierWatcher";
 pub enum PortalEvent {
     Theme(ColorScheme),
     Tray(TrayStatus),
+    TrayRunning(bool),
 }
 
 pub fn is_gnome_desktop() -> bool {
@@ -33,8 +35,8 @@ pub fn is_gnome_desktop() -> bool {
 
 type NestedVariant = Variant<Variant<Box<dyn RefArg>>>;
 
-pub fn read_initial_theme(conn: &Connection) -> Option<ColorScheme> {
-    let proxy = conn.with_proxy(PORTAL_DEST, PORTAL_PATH, Duration::from_secs(2));
+pub fn read_initial_theme(conn: &Connection, timeout: Duration) -> Option<ColorScheme> {
+    let proxy = conn.with_proxy(PORTAL_DEST, PORTAL_PATH, timeout);
     let res: Result<(Variant<Box<dyn RefArg>>,), _> =
         proxy.method_call(PORTAL_IFACE, "ReadOne", (APPEARANCE_NS, COLOR_SCHEME_KEY));
     if let Ok((val,)) = res {
@@ -77,6 +79,17 @@ pub fn read_tray_status(conn: &Connection, is_gnome: bool) -> TrayStatus {
     }
 }
 
+fn tray_is_running(conn: &Connection) -> bool {
+    let proxy = conn.with_proxy(
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        Duration::from_secs(2),
+    );
+    let owned: Result<(bool,), _> =
+        proxy.method_call("org.freedesktop.DBus", "NameHasOwner", (TRAY_BUS_NAME,));
+    owned.is_ok_and(|(o,)| o)
+}
+
 pub struct PortalWatcher {
     stop: Arc<AtomicBool>,
 }
@@ -94,10 +107,12 @@ impl PortalWatcher {
                     return;
                 };
 
-                if let Some(theme) = read_initial_theme(&conn) {
+                if let Some(theme) = read_initial_theme(&conn, Duration::from_secs(2)) {
                     let _ = tx.send(PortalEvent::Theme(theme));
                     on_event();
                 }
+                let _ = tx.send(PortalEvent::TrayRunning(tray_is_running(&conn)));
+                on_event();
                 let tray = read_tray_status(&conn, is_gnome);
                 let _ = tx.send(PortalEvent::Tray(tray));
                 on_event();
@@ -173,7 +188,11 @@ impl PortalWatcher {
                 let _ = conn.add_match(owner_rule, move |_: (), c, msg| {
                     let (name, _old, new_owner): (Option<&str>, Option<&str>, Option<&str>) =
                         msg.get3();
-                    if name == Some(SNW_DEST) {
+                    if name == Some(TRAY_BUS_NAME) {
+                        let running = new_owner.is_some_and(|s| !s.is_empty());
+                        let _ = tx_owner.send(PortalEvent::TrayRunning(running));
+                        wake_owner();
+                    } else if name == Some(SNW_DEST) {
                         let status = if new_owner.is_some_and(|s| !s.is_empty()) {
                             read_tray_status(c, is_gnome)
                         } else if is_gnome {

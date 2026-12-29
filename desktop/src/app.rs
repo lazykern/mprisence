@@ -1,35 +1,94 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
+use dbus::blocking::Connection;
 use egui::{
     Align, Align2, CentralPanel, ComboBox, Context, CornerRadius, Frame, Layout, Margin, Panel,
-    Rect, RichText, Role, ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2,
+    Pos2, Rect, RichText, Role, ScrollArea, Sense, Stroke, StrokeKind, TextureHandle, Ui,
+    UiBuilder, Vec2,
 };
 
 use crate::bidi::reorder_for_display;
-use crate::cover::CoverCache;
+use crate::cover::{is_web_url, CoverCache};
 use crate::ipc::{BackendClient, BackendCommand, BackendEvent};
 use crate::model::{
-    activity_verb, format_duration, parse_broken_config, shorten_home, ActivityInfo, AppSnapshot,
+    activity_verb, format_duration, shorten_home, ActivityInfo, AppSnapshot, ColorScheme,
     PlayerRow, PowerTransition, RowStatus, ServiceConnection, TrayStatus, UiAction, EXTENSION_URL,
 };
-use crate::portal::{PortalEvent, PortalWatcher};
+use crate::portal::{read_initial_theme, PortalEvent, PortalWatcher};
 use crate::single_instance::InstanceGuard;
-use crate::theme::{self, Palette};
+use crate::theme::{self, Palette, SPACE_12, SPACE_4, SPACE_8};
+
+const CARD_MAX: f32 = 440.0;
+const COVER: f32 = 86.0;
+const BADGE: f32 = 28.0;
+const HEADING_ROW: f32 = 28.0;
+const ROW_HEIGHT: f32 = 44.0;
+const ROW_OUTSET: f32 = 8.0;
+const COVER_GAP: f32 = 14.0;
+const WIDE_FROM: f32 = 820.0;
+const STAGE_WIDE: f32 = 350.0;
 
 pub struct StatusView {
     pub snapshot: AppSnapshot,
-    pub selected_activity: usize,
+    pub selected_player: Option<String>,
     pub cover_cache: CoverCache,
+    /// Where the last frame put the things that have to line up.
+    pub layout: BTreeMap<String, Rect>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Idle {
+    Connecting,
+    Off,
+    BrokenStopped,
+    Older,
+    NoAnswer,
+    Unreadable,
+    NoPlayers,
+    NoList,
 }
 
 impl StatusView {
     pub fn new(snapshot: AppSnapshot) -> Self {
         Self {
             snapshot,
-            selected_activity: 0,
+            selected_player: None,
             cover_cache: CoverCache::default(),
+            layout: BTreeMap::new(),
         }
+    }
+
+    fn mark(&mut self, key: impl Into<String>, rect: Rect) {
+        self.layout.insert(key.into(), rect);
+    }
+
+    fn idle(&self) -> Option<Idle> {
+        let snap = &self.snapshot;
+        Some(match snap.connection {
+            ServiceConnection::Connecting => Idle::Connecting,
+            ServiceConnection::Stopped if snap.is_broken_stopped() => Idle::BrokenStopped,
+            ServiceConnection::Stopped => Idle::Off,
+            ServiceConnection::OlderRunning => Idle::Older,
+            ServiceConnection::NoAnswer => Idle::NoAnswer,
+            ServiceConnection::Unreadable => Idle::Unreadable,
+            ServiceConnection::Running => {
+                let showing = snap
+                    .state
+                    .as_ref()
+                    .is_some_and(|s| !s.activities.is_empty());
+                if showing || !snap.open_players().is_empty() {
+                    return None;
+                }
+                if snap.problem.is_some() {
+                    Idle::NoList
+                } else {
+                    Idle::NoPlayers
+                }
+            }
+        })
     }
 
     pub fn show(&mut self, ui: &mut Ui, now: Instant) -> Vec<UiAction> {
@@ -37,20 +96,21 @@ impl StatusView {
         let ctx = ui.ctx().clone();
         let palette = theme::apply_theme(&ctx, self.snapshot.theme);
         let width = ctx.content_rect().width();
-        let narrow = width <= 560.0;
-        let wide = width >= 820.0;
+        let edge = theme::edge(width);
+        let wide = width >= WIDE_FROM;
+        self.layout.clear();
+        self.mark("window", ui.max_rect());
 
         Panel::top("header")
             .frame(
                 Frame::new()
                     .fill(palette.bg)
-                    .inner_margin(Margin::symmetric(if narrow { 8 } else { 12 }, 7)),
+                    .inner_margin(Margin::symmetric(edge as i8, SPACE_8 as i8)),
             )
             .show_separator_line(false)
             .show(ui, |ui| {
                 self.draw_header(ui, &palette, &mut actions);
             });
-        // Header bottom divider
         Panel::top("header_line")
             .exact_size(1.0)
             .frame(Frame::new().fill(palette.line))
@@ -59,14 +119,20 @@ impl StatusView {
                 ui.set_min_width(ui.available_width());
             });
 
-        self.draw_notices(ui, &palette, &mut actions);
+        self.draw_notices(ui, edge, &palette, &mut actions);
 
-        if let Some(msg) = self.snapshot.status_message.clone() {
+        let idle = self.idle();
+        let footer = self.snapshot.status_message.clone().or_else(|| {
+            (idle != Some(Idle::NoList))
+                .then(|| self.snapshot.problem.clone())
+                .flatten()
+        });
+        if let Some(msg) = footer {
             Panel::bottom("footer")
                 .frame(
                     Frame::new()
                         .fill(palette.bg)
-                        .inner_margin(Margin::symmetric(16, 8)),
+                        .inner_margin(Margin::symmetric(edge as i8, SPACE_8 as i8)),
                 )
                 .show_separator_line(true)
                 .show(ui, |ui| {
@@ -81,72 +147,68 @@ impl StatusView {
         CentralPanel::default()
             .frame(Frame::new().fill(palette.bg))
             .show(ui, |ui| {
-                if wide {
-                    let avail = ui.available_size();
-                    let stage_width = 350.0_f32.min(avail.x * 0.42);
-                    ui.spacing_mut().item_spacing = Vec2::ZERO;
-                    ui.horizontal_top(|ui| {
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(stage_width, avail.y),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                Frame::new().inner_margin(Margin::symmetric(16, 12)).show(
-                                    ui,
-                                    |ui| {
-                                        ui.set_min_width((stage_width - 32.0).max(0.0));
-                                        self.draw_stage(ui, true, now, &palette);
-                                    },
-                                );
-                            },
-                        );
-                        let div_rect =
-                            Rect::from_min_size(ui.cursor().min, Vec2::new(1.0, avail.y));
-                        ui.painter()
-                            .rect_filled(div_rect, CornerRadius::ZERO, palette.line);
-                        ui.advance_cursor_after_rect(div_rect);
-
-                        let right_w = (avail.x - stage_width - 1.0).max(0.0);
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(right_w, avail.y),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                ScrollArea::vertical()
-                                    .id_salt("open_now_scroll_wide")
-                                    .auto_shrink([false, false])
-                                    .show(ui, |ui| {
-                                        Frame::new().inner_margin(Margin::symmetric(22, 12)).show(
-                                            ui,
-                                            |ui| {
-                                                ui.set_min_width((right_w - 44.0).max(0.0));
-                                                self.draw_open_now(ui, &palette, &mut actions);
-                                            },
-                                        );
-                                    });
-                            },
-                        );
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                if let Some(idle) = idle {
+                    draw_idle(ui, idle, edge, &palette, &mut actions);
+                    return;
+                }
+                let area = ui.available_rect_before_wrap();
+                let margin = Margin::symmetric(edge as i8, SPACE_12 as i8);
+                // With Discord closed the service publishes nothing, so there is no card to show.
+                let stage = self.snapshot.discord_connected()
+                    || self
+                        .snapshot
+                        .state
+                        .as_ref()
+                        .is_some_and(|s| !s.activities.is_empty());
+                if wide && stage {
+                    let (left, right) = area.split_left_right_at_x(area.left() + STAGE_WIDE);
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(right.min, Vec2::new(1.0, right.height())),
+                        CornerRadius::ZERO,
+                        palette.line,
+                    );
+                    let right = Rect::from_min_max(right.min + Vec2::new(1.0, 0.0), right.max);
+                    ui.scope_builder(UiBuilder::new().max_rect(left), |ui| {
+                        ScrollArea::vertical()
+                            .id_salt("stage_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                Frame::new().inner_margin(margin).show(ui, |ui| {
+                                    self.draw_stage(ui, true, now, &palette);
+                                });
+                            });
+                    });
+                    ui.scope_builder(UiBuilder::new().max_rect(right), |ui| {
+                        ScrollArea::vertical()
+                            .id_salt("open_now_scroll_wide")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                Frame::new().inner_margin(margin).show(ui, |ui| {
+                                    self.draw_open_now(ui, &palette, &mut actions);
+                                });
+                            });
                     });
                 } else {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    Frame::new()
-                        .inner_margin(Margin::symmetric(if narrow { 12 } else { 16 }, 12))
-                        .show(ui, |ui| {
-                            self.draw_stage(ui, false, now, &palette);
-                        });
-                    let div_rect =
-                        Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), 1.0));
-                    ui.painter()
-                        .rect_filled(div_rect, CornerRadius::ZERO, palette.line);
-                    ui.advance_cursor_after_rect(div_rect);
-
                     ScrollArea::vertical()
                         .id_salt("open_now_scroll_narrow")
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            Frame::new()
-                                .inner_margin(Margin::symmetric(if narrow { 12 } else { 16 }, 12))
-                                .show(ui, |ui| {
-                                    self.draw_open_now(ui, &palette, &mut actions);
+                            ui.spacing_mut().item_spacing = Vec2::ZERO;
+                            if stage {
+                                Frame::new().inner_margin(margin).show(ui, |ui| {
+                                    self.draw_stage(ui, false, now, &palette);
                                 });
+                                let (line, _) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), 1.0),
+                                    Sense::hover(),
+                                );
+                                ui.painter()
+                                    .rect_filled(line, CornerRadius::ZERO, palette.line);
+                            }
+                            Frame::new().inner_margin(margin).show(ui, |ui| {
+                                self.draw_open_now(ui, &palette, &mut actions);
+                            });
                         });
                 }
             });
@@ -154,18 +216,19 @@ impl StatusView {
         actions
     }
 
-    fn draw_header(&self, ui: &mut Ui, p: &Palette, actions: &mut Vec<UiAction>) {
+    fn draw_header(&mut self, ui: &mut Ui, p: &Palette, actions: &mut Vec<UiAction>) {
         ui.horizontal(|ui| {
-            ui.set_min_height(28.0);
+            ui.set_min_height(HEADING_ROW);
             ui.set_width(ui.available_width());
 
-            // Active Status tab pill (Players and Settings come later)
+            // Players and Settings tabs come later.
             let tab_font = theme::font_regular(14.0);
             let galley = ui
                 .painter()
                 .layout_no_wrap("Status".to_owned(), tab_font.clone(), p.ink);
-            let tab_size = Vec2::new(galley.size().x + 22.0, 28.0);
+            let tab_size = Vec2::new(galley.size().x + 2.0 * SPACE_12, HEADING_ROW);
             let (tab_rect, tab_resp) = ui.allocate_exact_size(tab_size, Sense::hover());
+            self.mark("tab", tab_rect);
             ui.painter()
                 .rect_filled(tab_rect, CornerRadius::same(4), p.sel);
             ui.painter().text(
@@ -180,14 +243,14 @@ impl StatusView {
                 node.set_label("Status");
             });
 
-            // Right-aligned Show on Discord switch
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 9.0;
-                let on = self.snapshot.is_running();
+                ui.spacing_mut().item_spacing.x = SPACE_8;
+                let on = self.snapshot.connection.is_on();
                 let enabled =
                     self.snapshot.transition.is_none() && !self.snapshot.is_broken_stopped();
                 let label = self.snapshot.power_label();
                 let resp = theme::switch(ui, on, enabled, "Show on Discord", p);
+                self.mark("switch", resp.rect);
                 if resp.changed() {
                     actions.push(UiAction::TogglePower(!on));
                 }
@@ -200,166 +263,120 @@ impl StatusView {
         });
     }
 
-    fn draw_notices(&self, root_ui: &mut Ui, p: &Palette, actions: &mut Vec<UiAction>) {
-        let mut any_notice = false;
+    fn draw_notices(
+        &mut self,
+        root_ui: &mut Ui,
+        edge: f32,
+        p: &Palette,
+        actions: &mut Vec<UiAction>,
+    ) {
+        let mut any = false;
+        let mut band = |root_ui: &mut Ui, id: &str, fill, content: &mut dyn FnMut(&mut Ui)| {
+            notice_band(root_ui, id, any, fill, edge, p, content);
+            any = true;
+        };
 
-        if let Some(err) = self.snapshot.config_error() {
-            any_notice = true;
-            let cfg_path = self.snapshot.config_path();
-            let detail = parse_broken_config(err, std::path::Path::new(cfg_path));
-            let line_part = detail
+        if let Some(broken) = self.snapshot.config.broken.clone() {
+            let line = broken
                 .line
                 .map(|n| format!(" on line {n}"))
                 .unwrap_or_default();
             let text = if self.snapshot.is_broken_stopped() {
-                format!("mprisence cannot start because config.toml has a mistake{line_part}.")
+                format!("mprisence cannot start because config.toml has a mistake{line}.")
             } else {
                 format!(
-                    "config.toml has a mistake{line_part}, so your last working settings stay in use."
+                    "config.toml has a mistake{line}, so your last working settings stay in use."
                 )
             };
-            Panel::top("notice_broken")
-                .frame(
-                    Frame::new()
-                        .fill(p.bad_bg)
-                        .inner_margin(Margin::symmetric(16, 9)),
-                )
-                .show_separator_line(false)
-                .show(root_ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        ui.label(
-                            RichText::new(text)
-                                .font(theme::font_regular(14.0))
-                                .color(p.ink),
-                        );
-                        if let Some(snippet) = detail.snippet {
-                            ui.label(
-                                RichText::new(snippet)
-                                    .font(egui::FontId::new(13.0, egui::FontFamily::Monospace))
-                                    .color(p.ink),
-                            );
-                        } else if !detail.summary.is_empty() {
-                            ui.label(
-                                RichText::new(detail.summary)
-                                    .font(egui::FontId::new(13.0, egui::FontFamily::Monospace))
-                                    .color(p.ink),
-                            );
-                        }
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-                            if theme::action_button(ui, "Open file", true, true, true, p).clicked()
-                            {
-                                actions.push(UiAction::OpenConfigFile);
-                            }
-                            if theme::action_button(ui, "Check again", false, true, true, p)
-                                .clicked()
-                            {
-                                actions.push(UiAction::RecheckConfig);
-                            }
-                            if theme::action_button(
-                                ui,
-                                "Back up and use defaults",
-                                false,
-                                true,
-                                self.snapshot.config_writable(),
-                                p,
-                            )
-                            .clicked()
-                            {
-                                actions.push(UiAction::BackupAndUseDefaults);
-                            }
-                        });
-                    });
-                });
-        }
-
-        if !self.snapshot.config_writable() {
-            let need_sep = any_notice;
-            any_notice = true;
-            let short = shorten_home(self.snapshot.config_path());
-            notice_band(root_ui, "notice_readonly", need_sep, p, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(12.0, 6.0);
+            let writable = self.snapshot.config.writable;
+            band(root_ui, "notice_broken", p.bad_bg, &mut |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = SPACE_4;
                     ui.label(
-                        RichText::new(format!(
-                            "mprisence cannot write to {short}, so the greyed settings are changed in that file."
-                        ))
-                        .font(theme::font_regular(14.0))
-                        .color(p.ink),
+                        RichText::new(&text)
+                            .font(theme::font_regular(14.0))
+                            .color(p.ink),
                     );
-                    if theme::action_button(ui, "Open file", false, true, true, p).clicked() {
-                        actions.push(UiAction::OpenConfigFile);
+                    let detail = broken.snippet.as_ref().unwrap_or(&broken.message);
+                    if !detail.is_empty() {
+                        ui.label(
+                            RichText::new(detail)
+                                .font(egui::FontId::new(13.0, egui::FontFamily::Monospace))
+                                .color(p.ink),
+                        );
                     }
+                    ui.add_space(SPACE_4);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::splat(SPACE_8);
+                        if theme::action_button(ui, "Open file", true, true, true, p).clicked() {
+                            actions.push(UiAction::OpenConfigFile);
+                        }
+                        if theme::action_button(ui, "Check again", false, true, true, p).clicked() {
+                            actions.push(UiAction::RecheckConfig);
+                        }
+                        let label = "Back up and use defaults";
+                        if theme::action_button(ui, label, false, true, writable, p).clicked() {
+                            actions.push(UiAction::BackupAndUseDefaults);
+                        }
+                    });
                 });
             });
         }
 
-        if self.snapshot.connection == ServiceConnection::Stopped
-            && !self.snapshot.is_broken_stopped()
-        {
-            let need_sep = any_notice;
-            any_notice = true;
-            notice_band(root_ui, "notice_off", need_sep, p, |ui| {
-                ui.label(
-                    RichText::new("Off. Nothing shows on Discord.")
-                        .font(theme::font_regular(14.0))
-                        .color(p.ink),
-                );
-            });
-        } else if self.snapshot.is_running() && !self.snapshot.discord_connected() {
-            let need_sep = any_notice;
-            any_notice = true;
-            notice_band(root_ui, "notice_nodiscord", need_sep, p, |ui| {
-                ui.label(
-                    RichText::new("Cannot connect to Discord. Is it open?")
-                        .font(theme::font_regular(14.0))
-                        .color(p.ink),
+        if !self.snapshot.config.writable {
+            let short = shorten_home(&self.snapshot.config.path);
+            band(root_ui, "notice_readonly", p.fill, &mut |ui| {
+                notice_with_buttons(
+                    ui,
+                    &format!(
+                        "mprisence cannot write to {short}, so the greyed settings are changed in that file."
+                    ),
+                    &[("Open file", UiAction::OpenConfigFile)],
+                    p,
+                    actions,
                 );
             });
         }
 
-        if self.snapshot.show_tray_icon {
-            match self.snapshot.tray {
-                TrayStatus::Available => {}
-                TrayStatus::UnavailableGnome => {
-                    let need_sep = any_notice;
-                    notice_band(root_ui, "notice_notray_gnome", need_sep, p, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(12.0, 6.0);
-                            ui.label(
-                                RichText::new(
-                                    "This desktop needs an extension to show tray icons.",
-                                )
-                                .font(theme::font_regular(14.0))
-                                .color(p.ink),
-                            );
-                            if theme::action_button(ui, "Get the extension", false, true, true, p)
-                                .clicked()
-                            {
-                                actions.push(UiAction::OpenExtensionUrl);
-                            }
-                        });
-                    });
+        if self.snapshot.is_running() && !self.snapshot.discord_connected() {
+            band(root_ui, "notice_nodiscord", p.fill, &mut |ui| {
+                notice_with_buttons(
+                    ui,
+                    "Cannot connect to Discord. Is it open?",
+                    &[],
+                    p,
+                    actions,
+                );
+            });
+        }
+
+        if self.snapshot.show_tray_note() {
+            let gnome = self.snapshot.tray == TrayStatus::UnavailableGnome;
+            band(root_ui, "notice_notray", p.fill, &mut |ui| {
+                let close = ("Close", UiAction::CloseTrayNote);
+                if gnome {
+                    notice_with_buttons(
+                        ui,
+                        "This desktop needs an extension to show tray icons.",
+                        &[("Get the extension", UiAction::OpenExtensionUrl), close],
+                        p,
+                        actions,
+                    );
+                } else {
+                    notice_with_buttons(
+                        ui,
+                        "This desktop does not show tray icons.",
+                        &[close],
+                        p,
+                        actions,
+                    );
                 }
-                TrayStatus::UnavailableOther => {
-                    let need_sep = any_notice;
-                    let _ = any_notice;
-                    notice_band(root_ui, "notice_notray_other", need_sep, p, |ui| {
-                        ui.label(
-                            RichText::new("This desktop does not show tray icons.")
-                                .font(theme::font_regular(14.0))
-                                .color(p.ink),
-                        );
-                    });
-                }
-            }
+            });
         }
     }
 
-    fn draw_stage(&mut self, ui: &mut Ui, stacked_header: bool, now: Instant, p: &Palette) {
+    fn draw_stage(&mut self, ui: &mut Ui, wide: bool, now: Instant, p: &Palette) {
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
         let activities: Vec<ActivityInfo> = self
             .snapshot
             .state
@@ -367,81 +384,108 @@ impl StatusView {
             .map(|s| s.activities.clone())
             .unwrap_or_default();
 
-        if !activities.is_empty() && self.selected_activity >= activities.len() {
-            self.selected_activity = 0;
+        let selected = activities
+            .iter()
+            .position(|a| Some(&a.player_id) == self.selected_player.as_ref())
+            .unwrap_or(0);
+        if let Some(act) = activities.get(selected) {
+            self.selected_player = Some(act.player_id.clone());
         }
 
-        if stacked_header {
-            ui.label(
-                RichText::new("Preview")
-                    .font(theme::font_regular(14.0))
-                    .color(p.dim),
+        let narrow = ui.ctx().content_rect().width() <= 560.0;
+        let card_width = if narrow {
+            ui.available_width()
+        } else {
+            CARD_MAX.min(ui.available_width())
+        };
+        let picker = activities.len() > 1;
+        let (row, _) = ui.allocate_exact_size(Vec2::new(card_width, HEADING_ROW), Sense::hover());
+        let mut heading_ui = ui.new_child(
+            UiBuilder::new()
+                .max_rect(row)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        let heading = theme::heading(&mut heading_ui, "Preview", p);
+        self.mark("preview_heading", heading.rect);
+        if picker && !wide {
+            let slot = Rect::from_min_max(
+                Pos2::new(heading.rect.right() + SPACE_12, row.top()),
+                row.max,
             );
-            ui.add_space(4.0);
-            if !activities.is_empty() {
-                self.draw_preview_combo(ui, &activities, ui.available_width(), p);
-            }
-            ui.add_space(10.0);
-        } else {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Preview")
-                        .font(theme::font_regular(14.0))
-                        .color(p.dim),
-                );
-                if !activities.is_empty() {
-                    let combo_w = (ui.available_width()).min(300.0);
-                    self.draw_preview_combo(ui, &activities, combo_w, p);
-                }
-            });
-            ui.add_space(10.0);
+            self.draw_preview_picker(ui, slot, &activities, selected, p);
         }
+        if picker && wide {
+            ui.add_space(SPACE_4);
+            let (slot, _) =
+                ui.allocate_exact_size(Vec2::new(card_width, HEADING_ROW), Sense::hover());
+            self.draw_preview_picker(ui, slot, &activities, selected, p);
+        }
+        ui.add_space(SPACE_8);
 
-        if let Some(act) = activities.get(self.selected_activity) {
-            let dimmed = !self.snapshot.is_running()
-                || !self.snapshot.discord_connected()
-                || act.playback_state == "paused";
-            let pos_ms = self.snapshot.live_position_ms(act, now);
-            self.draw_discord_card(ui, act, pos_ms, dimmed, p);
-        } else {
-            draw_empty_card(ui, &self.snapshot, p);
+        match activities.get(selected) {
+            Some(act) => {
+                let dimmed = !self.snapshot.discord_connected() || act.playback_state == "paused";
+                let pos_ms = self.snapshot.live_position_ms(act, now);
+                self.draw_discord_card(ui, card_width, act, pos_ms, dimmed, p);
+            }
+            None => draw_empty_card(ui, card_width, p),
         }
     }
 
-    fn draw_preview_combo(
+    fn draw_preview_picker(
         &mut self,
         ui: &mut Ui,
+        slot: Rect,
         activities: &[ActivityInfo],
-        width: f32,
+        selected: usize,
         p: &Palette,
     ) {
-        let selected_label = activities
-            .get(self.selected_activity)
-            .map(|a| reorder_for_display(&a.player_name).into_owned())
-            .unwrap_or_default();
-
-        ui.scope(|ui| {
-            ui.visuals_mut().widgets.inactive.bg_fill = p.field;
-            ui.visuals_mut().widgets.inactive.weak_bg_fill = p.field;
-            ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0, p.edge);
-            let resp = ComboBox::from_id_salt("preview_player")
-                .width(width.max(120.0))
-                .selected_text(RichText::new(selected_label).color(p.ink))
-                .show_ui(ui, |ui| {
-                    for (idx, act) in activities.iter().enumerate() {
-                        let label = reorder_for_display(&act.player_name).into_owned();
-                        ui.selectable_value(&mut self.selected_activity, idx, label);
+        let selected_label = reorder_for_display(&activities[selected].player_name).into_owned();
+        let mut child = ui.new_child(
+            UiBuilder::new()
+                .max_rect(slot)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        child.visuals_mut().widgets.inactive.bg_fill = p.field;
+        child.visuals_mut().widgets.inactive.weak_bg_fill = p.field;
+        child.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0, p.edge);
+        let resp = ComboBox::from_id_salt("preview_player")
+            .width(slot.width())
+            .truncate()
+            .selected_text(RichText::new(selected_label).color(p.ink))
+            .show_ui(&mut child, |ui| {
+                for act in activities {
+                    let label = reorder_for_display(&act.player_name).into_owned();
+                    let chosen = self.selected_player.as_ref() == Some(&act.player_id);
+                    if ui.selectable_label(chosen, label).clicked() {
+                        self.selected_player = Some(act.player_id.clone());
                     }
-                });
-            ui.ctx().accesskit_node_builder(resp.response.id, |node| {
+                }
+            });
+        self.mark("picker", resp.response.rect);
+        child
+            .ctx()
+            .accesskit_node_builder(resp.response.id, |node| {
                 node.set_label("Preview player");
             });
-        });
+    }
+
+    fn icon_texture(&mut self, ctx: &Context, player_id: &str) -> (Option<TextureHandle>, bool) {
+        let Some(icon) = self.snapshot.icons.for_player(player_id) else {
+            return (None, false);
+        };
+        let (url, show) = (icon.icon.clone(), icon.show_icon);
+        // Discord asset names cannot be fetched, so they keep the drawn stand-in.
+        let texture = is_web_url(&url)
+            .then(|| self.cover_cache.get_or_load(ctx, &url))
+            .flatten();
+        (texture, show)
     }
 
     fn draw_discord_card(
         &mut self,
         ui: &mut Ui,
+        card_width: f32,
         act: &ActivityInfo,
         pos_ms: Option<u64>,
         dimmed: bool,
@@ -450,184 +494,140 @@ impl StatusView {
         let heading_color = if dimmed { p.dc_dimmed_ink } else { p.dc_ink };
         let body_color = if dimmed { p.dc_dimmed_ink } else { p.dc_dim };
         let elapsed_color = if dimmed { p.dc_dim } else { p.dc_elapsed };
-        let max_w = 440.0_f32.min(ui.available_width());
+        let tint = if dimmed {
+            egui::Color32::from_rgba_unmultiplied(200, 200, 200, 155)
+        } else {
+            egui::Color32::WHITE
+        };
 
-        let cover_tex = act
+        let cover = act
             .cover_url
             .as_deref()
             .and_then(|u| self.cover_cache.get_or_load(ui.ctx(), u));
+        let (icon, show_icon) = self.icon_texture(ui.ctx(), &act.player_id);
+        let inner_width = card_width - 2.0 * (SPACE_12 + 1.0);
 
-        Frame::new()
-            .fill(p.dc_bg)
-            .stroke(Stroke::new(1.0, p.dc_border))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::same(12))
-            .show(ui, |ui| {
-                ui.set_max_width((max_w - 24.0).max(160.0));
-                ui.set_min_width((max_w - 24.0).max(160.0));
+        let frame = card_frame(p).show(ui, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            ui.set_width(inner_width);
 
-                ui.horizontal(|ui| {
-                    let verb = activity_verb(&act.activity_type);
-                    let raw_header = format!("{verb} {}", act.player_name);
-                    let header_text = reorder_for_display(&raw_header);
-                    ui.label(
-                        RichText::new(header_text.as_ref())
-                            .font(theme::font_regular(13.0))
-                            .color(heading_color),
-                    );
-                    if act.is_example == Some(true) {
-                        ui.label(
-                            RichText::new("Example")
+            let header = format!("{} {}", activity_verb(&act.activity_type), act.player_name);
+            let header = ui.add(
+                egui::Label::new(
+                    RichText::new(reorder_for_display(&header).as_ref())
+                        .font(theme::font_regular(13.0))
+                        .color(heading_color),
+                )
+                .truncate(),
+            );
+            self.mark("card_header", header.rect);
+            ui.add_space(SPACE_8);
+
+            let (body, _) = ui.allocate_exact_size(Vec2::new(inner_width, COVER), Sense::hover());
+            let cover_rect = Rect::from_min_size(body.min, Vec2::splat(COVER));
+            self.mark("cover", cover_rect);
+            match cover.as_ref().or(icon.as_ref()) {
+                Some(texture) => paint_picture(ui, texture, cover_rect, tint, p),
+                None => theme::draw_player_icon(ui, cover_rect, &act.player_id, &act.player_name),
+            }
+            if let (Some(_), Some(icon), true) = (&cover, &icon, show_icon) {
+                let badge = Rect::from_min_size(
+                    cover_rect.max - Vec2::splat(BADGE - 6.0),
+                    Vec2::splat(BADGE),
+                );
+                paint_picture(ui, icon, badge, tint, p);
+            }
+
+            let text = Rect::from_min_max(
+                Pos2::new(cover_rect.right() + COVER_GAP, body.top()),
+                body.max,
+            );
+            let mut lines = Vec::new();
+            if !act.details.is_empty() {
+                let font = theme::font_semibold(ui.ctx(), 15.0);
+                lines.push((&act.details, font, heading_color));
+            }
+            for line in [&act.state, &act.large_text] {
+                if !line.is_empty() {
+                    lines.push((line, theme::font_regular(14.0), body_color));
+                }
+            }
+            let bar_height = ui.fonts_mut(|f| f.row_height(&theme::font_regular(12.0)));
+            let mut height: f32 = lines
+                .iter()
+                .map(|(_, font, _)| ui.fonts_mut(|f| f.row_height(font)) + SPACE_4)
+                .sum();
+            height += if pos_ms.is_some() {
+                bar_height
+            } else {
+                -SPACE_4
+            };
+
+            let mut column = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(text)
+                    .layout(Layout::top_down(Align::Min)),
+            );
+            column.spacing_mut().item_spacing = Vec2::ZERO;
+            column.add_space(((COVER - height) / 2.0).max(0.0));
+            for (index, (line, font, color)) in lines.into_iter().enumerate() {
+                if index > 0 {
+                    column.add_space(SPACE_4);
+                }
+                let shown = reorder_for_display(line);
+                column
+                    .add(
+                        egui::Label::new(RichText::new(shown.as_ref()).font(font).color(color))
+                            .truncate(),
+                    )
+                    .on_hover_text(shown.as_ref());
+            }
+            if let Some(pos) = pos_ms {
+                column.add_space(SPACE_4);
+                let duration = act
+                    .duration_ms
+                    .filter(|&d| d > 0)
+                    .filter(|_| act.activity_type.eq_ignore_ascii_case("listening"));
+                match duration {
+                    Some(duration) => {
+                        let end = draw_progress_bar(
+                            &mut column,
+                            pos,
+                            duration,
+                            heading_color,
+                            body_color,
+                            p.dc_track,
+                        );
+                        self.mark("time_end", end);
+                    }
+                    None => {
+                        column.label(
+                            RichText::new(format!("{} played", format_duration(pos)))
                                 .font(theme::font_regular(13.0))
-                                .color(body_color),
+                                .color(elapsed_color),
                         );
                     }
-                });
-                ui.add_space(9.0);
-
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 14.0;
-                    let (cov_rect, _) = ui.allocate_exact_size(Vec2::splat(86.0), Sense::hover());
-                    if let Some(tex) = cover_tex {
-                        let tint = if dimmed {
-                            egui::Color32::from_rgba_unmultiplied(200, 200, 200, 155)
-                        } else {
-                            egui::Color32::WHITE
-                        };
-                        ui.painter().image(
-                            tex.id(),
-                            cov_rect,
-                            Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
-                            tint,
-                        );
-                        ui.painter().rect_stroke(
-                            cov_rect,
-                            CornerRadius::same(4),
-                            Stroke::new(1.0, p.dc_border),
-                            StrokeKind::Inside,
-                        );
-                    } else {
-                        let id = act
-                            .player_id
-                            .as_deref()
-                            .or_else(|| {
-                                self.snapshot
-                                    .players
-                                    .iter()
-                                    .find(|p| p.name.eq_ignore_ascii_case(&act.player_name))
-                                    .map(|p| p.id.as_str())
-                            })
-                            .unwrap_or(act.player_name.as_str());
-                        theme::draw_player_icon(ui, cov_rect, id, &act.player_name);
-                    }
-
-                    let text_w = ui.available_width().max(80.0);
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(text_w, 86.0),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.spacing_mut().item_spacing.y = 3.0;
-                            if !act.details.is_empty() {
-                                let txt = reorder_for_display(&act.details);
-                                let lbl = ui.add(
-                                    egui::Label::new(
-                                        RichText::new(txt.as_ref())
-                                            .font(theme::font_semibold(ui.ctx(), 15.0))
-                                            .color(heading_color),
-                                    )
-                                    .truncate(),
-                                );
-                                lbl.on_hover_text(txt.as_ref());
-                            }
-                            if !act.state.is_empty() {
-                                let txt = reorder_for_display(&act.state);
-                                let lbl = ui.add(
-                                    egui::Label::new(
-                                        RichText::new(txt.as_ref())
-                                            .font(theme::font_regular(14.0))
-                                            .color(body_color),
-                                    )
-                                    .truncate(),
-                                );
-                                lbl.on_hover_text(txt.as_ref());
-                            }
-                            if !act.large_text.is_empty() {
-                                let txt = reorder_for_display(&act.large_text);
-                                let lbl = ui.add(
-                                    egui::Label::new(
-                                        RichText::new(txt.as_ref())
-                                            .font(theme::font_regular(14.0))
-                                            .color(body_color),
-                                    )
-                                    .truncate(),
-                                );
-                                lbl.on_hover_text(txt.as_ref());
-                            }
-
-                            if let Some(pos) = pos_ms {
-                                ui.add_space(2.0);
-                                if act.activity_type.eq_ignore_ascii_case("listening") {
-                                    if let Some(dur) = act.duration_ms.filter(|&d| d > 0) {
-                                        draw_progress_bar(
-                                            ui,
-                                            pos,
-                                            dur,
-                                            heading_color,
-                                            body_color,
-                                            p.dc_track,
-                                        );
-                                    } else {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{} played",
-                                                format_duration(pos)
-                                            ))
-                                            .font(theme::font_regular(13.0))
-                                            .color(elapsed_color),
-                                        );
-                                    }
-                                } else {
-                                    ui.label(
-                                        RichText::new(format!("{} played", format_duration(pos)))
-                                            .font(theme::font_regular(13.0))
-                                            .color(elapsed_color),
-                                    );
-                                }
-                            }
-                        },
-                    );
-                });
-            });
+                }
+            }
+        });
+        self.mark("card", frame.response.rect);
     }
 
     fn draw_open_now(&mut self, ui: &mut Ui, p: &Palette, actions: &mut Vec<UiAction>) {
-        ui.label(
-            RichText::new("Open now")
-                .font(theme::font_semibold(ui.ctx(), 16.0))
-                .color(p.ink),
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        let (row, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), HEADING_ROW), Sense::hover());
+        let mut heading_ui = ui.new_child(
+            UiBuilder::new()
+                .max_rect(row)
+                .layout(Layout::left_to_right(Align::Center)),
         );
-        ui.add_space(8.0);
-
-        if self.snapshot.connection == ServiceConnection::Connecting {
-            ui.label(
-                RichText::new("Connecting to mprisence…")
-                    .font(theme::font_regular(14.0))
-                    .color(p.dim),
-            );
-            return;
-        }
-
-        if self.snapshot.connection == ServiceConnection::Stopped {
-            ui.label(
-                RichText::new("Start Show on Discord to see open players.")
-                    .font(theme::font_regular(14.0))
-                    .color(p.dim),
-            );
-            return;
-        }
+        let heading = theme::heading(&mut heading_ui, "Open now", p);
+        self.mark("open_heading", heading.rect);
 
         let open: Vec<PlayerRow> = self.snapshot.open_players().into_iter().cloned().collect();
         if open.is_empty() {
+            ui.add_space(SPACE_8);
             ui.label(
                 RichText::new("No players are open.")
                     .font(theme::font_regular(14.0))
@@ -635,157 +635,156 @@ impl StatusView {
             );
             return;
         }
+        ui.label(
+            RichText::new("Ticked players show on Discord.")
+                .font(theme::font_regular(13.0))
+                .color(p.dim),
+        );
+        ui.add_space(SPACE_8);
 
-        let selected_id = self
+        for player in open {
+            self.draw_player_row(ui, &player, p, actions);
+            ui.add_space(SPACE_4);
+        }
+    }
+
+    fn draw_player_row(
+        &mut self,
+        ui: &mut Ui,
+        player: &PlayerRow,
+        p: &Palette,
+        actions: &mut Vec<UiAction>,
+    ) {
+        let status = self.snapshot.row_status(player);
+        let blocked = matches!(status, RowStatus::NotAllowed | RowStatus::WebDisabled);
+        let is_busy = self.snapshot.busy_players.iter().any(|b| b == &player.id);
+        let can_toggle = !blocked && self.snapshot.config.writable && !is_busy;
+        let previewable = self
             .snapshot
             .state
             .as_ref()
-            .and_then(|s| s.activities.get(self.selected_activity))
-            .and_then(|a| a.player_id.as_deref())
-            .map(str::to_owned);
+            .is_some_and(|s| s.activities.iter().any(|a| a.player_id == player.id));
+        let is_selected = previewable && self.selected_player.as_ref() == Some(&player.id);
 
-        let activities = self
-            .snapshot
-            .state
-            .as_ref()
-            .map(|s| s.activities.as_slice())
-            .unwrap_or(&[]);
+        let (row, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_HEIGHT), Sense::hover());
+        let highlight = row.expand2(Vec2::new(ROW_OUTSET, 0.0));
+        if is_selected {
+            ui.painter()
+                .rect_filled(highlight, CornerRadius::same(4), p.fill);
+        }
+        self.mark(format!("row_highlight:{}", player.id), highlight);
+        let middle = row.center().y;
+        let square = |left: f32, size: f32| {
+            Rect::from_min_size(Pos2::new(left, middle - size / 2.0), Vec2::splat(size))
+        };
 
-        for row in open {
-            let status = self.snapshot.row_status(&row);
-            let blocked = matches!(status, RowStatus::NotAllowed | RowStatus::WebDisabled);
-            let is_busy = self.snapshot.busy_players.iter().any(|b| b == &row.id);
-            let can_toggle = !blocked && self.snapshot.config_writable() && !is_busy;
-            let checked = row.shown && !blocked;
-            let is_selected = selected_id.as_deref() == Some(row.id.as_str());
-            let matching_activity_idx = activities
-                .iter()
-                .position(|a| a.player_id.as_deref() == Some(row.id.as_str()));
+        let check = square(row.left(), 16.0);
+        let mut check_ui = ui.new_child(UiBuilder::new().max_rect(check));
+        let label = format!("Show {} on Discord", player.name);
+        let checked = player.shown && !blocked;
+        let resp = theme::checkbox(&mut check_ui, checked, can_toggle, &label, p);
+        self.mark(format!("row_check:{}", player.id), resp.rect);
+        if resp.changed() {
+            actions.push(UiAction::TogglePlayer {
+                id: player.id.clone(),
+                shown: !player.shown,
+            });
+        }
 
-            let frame_fill = if is_selected {
-                p.fill
-            } else {
-                egui::Color32::TRANSPARENT
+        let icon = square(check.right() + SPACE_12, 26.0);
+        theme::draw_player_icon(ui, icon, &player.id, &player.name);
+        self.mark(format!("row_icon:{}", player.id), icon);
+
+        let status_text = match &status {
+            RowStatus::None => "",
+            RowStatus::New => "New",
+            RowStatus::Paused => "Paused",
+            RowStatus::OnDiscord => "On Discord",
+            RowStatus::Refused(_) => "Discord refused it",
+            RowStatus::NotAllowed => "Not on your allowed list",
+            RowStatus::WebDisabled => "Website detection is off",
+        };
+        let mut text_right = row.right();
+        if !status_text.is_empty() {
+            let (color, font) = match &status {
+                RowStatus::New => (p.ink, theme::font_semibold(ui.ctx(), 13.0)),
+                RowStatus::Refused(_) => (p.bad, theme::font_regular(13.0)),
+                _ => (p.dim, theme::font_regular(13.0)),
             };
-            Frame::new()
-                .fill(frame_fill)
-                .corner_radius(CornerRadius::same(4))
-                .inner_margin(Margin::symmetric(8, 5))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
+            let galley = ui
+                .painter()
+                .layout_no_wrap(status_text.to_owned(), font.clone(), color);
+            let slot = Rect::from_min_size(
+                Pos2::new(
+                    row.right() - galley.size().x,
+                    middle - galley.size().y / 2.0,
+                ),
+                galley.size(),
+            );
+            let resp = ui.put(
+                slot,
+                egui::Label::new(RichText::new(status_text).font(font).color(color)).extend(),
+            );
+            self.mark(format!("row_status:{}", player.id), resp.rect);
+            if let RowStatus::Refused(Some(reason)) = &status {
+                resp.on_hover_text(reason);
+            }
+            text_right = slot.left() - SPACE_12;
+        }
 
-                        let ck_label = format!("Show {} on Discord", row.name);
-                        let ck = theme::checkbox(ui, checked, can_toggle, &ck_label, p);
-                        if ck.changed() {
-                            actions.push(UiAction::TogglePlayer {
-                                id: row.id.clone(),
-                                shown: !row.shown,
-                            });
-                        }
+        let name_font = theme::font_regular(14.0);
+        let title_font = theme::font_regular(13.0);
+        let title = player.title.as_deref().filter(|t| !t.trim().is_empty());
+        let mut height = ui.fonts_mut(|f| f.row_height(&name_font));
+        if title.is_some() {
+            height += ui.fonts_mut(|f| f.row_height(&title_font));
+        }
+        let text = Rect::from_min_max(
+            Pos2::new(icon.right() + SPACE_12, middle - height / 2.0),
+            Pos2::new(text_right, middle + height / 2.0),
+        );
+        self.mark(format!("row_text:{}", player.id), text);
+        let mut column = ui.new_child(
+            UiBuilder::new()
+                .max_rect(text)
+                .layout(Layout::top_down(Align::Min)),
+        );
+        column.spacing_mut().item_spacing = Vec2::ZERO;
+        column.add(
+            egui::Label::new(
+                RichText::new(reorder_for_display(&player.name).as_ref())
+                    .font(name_font)
+                    .color(p.ink),
+            )
+            .truncate(),
+        );
+        if let Some(title) = title {
+            let shown = reorder_for_display(title);
+            column
+                .add(
+                    egui::Label::new(RichText::new(shown.as_ref()).font(title_font).color(p.dim))
+                        .truncate(),
+                )
+                .on_hover_text(shown.as_ref());
+        }
 
-                        let (ic_rect, _) =
-                            ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
-                        theme::draw_player_icon(ui, ic_rect, &row.id, &row.name);
-
-                        let status_text = match &status {
-                            RowStatus::None => "",
-                            RowStatus::New => "New",
-                            RowStatus::Paused => "Paused",
-                            RowStatus::OnDiscord => "On Discord",
-                            RowStatus::Refused(_) => "Discord refused it",
-                            RowStatus::NotAllowed => "Not on your allowed list",
-                            RowStatus::WebDisabled => "Website detection is off",
-                        };
-                        let status_w = if status_text.is_empty() {
-                            0.0
-                        } else {
-                            let st_font = match status {
-                                RowStatus::New => theme::font_semibold(ui.ctx(), 13.0),
-                                _ => theme::font_regular(13.0),
-                            };
-                            ui.painter()
-                                .layout_no_wrap(status_text.to_owned(), st_font, p.dim)
-                                .size()
-                                .x
-                                + 12.0
-                        };
-
-                        let mid_w = (ui.available_width() - status_w).max(60.0);
-                        let row_sense = if matching_activity_idx.is_some() {
-                            Sense::click()
-                        } else {
-                            Sense::hover()
-                        };
-                        let row_resp = ui
-                            .allocate_ui_with_layout(
-                                Vec2::new(mid_w, 34.0),
-                                Layout::top_down(Align::Min),
-                                |ui| {
-                                    ui.spacing_mut().item_spacing.y = 1.0;
-                                    let nm = reorder_for_display(&row.name);
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(nm.as_ref())
-                                                .font(theme::font_regular(14.0))
-                                                .color(p.ink),
-                                        )
-                                        .truncate(),
-                                    );
-                                    if let Some(title) =
-                                        row.title.as_deref().filter(|t| !t.trim().is_empty())
-                                    {
-                                        let t = reorder_for_display(title);
-                                        let t_lbl = ui.add(
-                                            egui::Label::new(
-                                                RichText::new(t.as_ref())
-                                                    .font(theme::font_regular(13.0))
-                                                    .color(p.dim),
-                                            )
-                                            .truncate(),
-                                        );
-                                        t_lbl.on_hover_text(t.as_ref());
-                                    }
-                                },
-                            )
-                            .response;
-                        let click_resp = ui.interact(
-                            row_resp.rect,
-                            ui.scope_id().with(("preview_row", &row.id)),
-                            row_sense,
-                        );
-                        if matching_activity_idx.is_some() {
-                            ui.ctx().accesskit_node_builder(click_resp.id, |node| {
-                                node.set_role(egui::accesskit::Role::Button);
-                                node.set_label(format!("Preview {}", row.name));
-                            });
-                            if click_resp.has_focus() {
-                                theme::draw_focus_ring(ui, click_resp.rect, 4.0, p);
-                            }
-                            if click_resp.clicked() {
-                                if let Some(idx) = matching_activity_idx {
-                                    self.selected_activity = idx;
-                                }
-                            }
-                        }
-
-                        if !status_text.is_empty() {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let (color, font) = match &status {
-                                    RowStatus::New => (p.ink, theme::font_semibold(ui.ctx(), 13.0)),
-                                    RowStatus::Refused(_) => (p.bad, theme::font_regular(13.0)),
-                                    _ => (p.dim, theme::font_regular(13.0)),
-                                };
-                                let lbl =
-                                    ui.label(RichText::new(status_text).font(font).color(color));
-                                if let RowStatus::Refused(Some(reason)) = &status {
-                                    lbl.on_hover_text(reason);
-                                }
-                            });
-                        }
-                    });
-                });
+        if previewable {
+            let click = ui.interact(
+                text,
+                ui.scope_id().with(("preview_row", &player.id)),
+                Sense::click(),
+            );
+            ui.ctx().accesskit_node_builder(click.id, |node| {
+                node.set_role(egui::accesskit::Role::Button);
+                node.set_label(format!("Preview {}", player.name));
+            });
+            if click.has_focus() {
+                theme::draw_focus_ring(ui, click.rect, 4.0, p);
+            }
+            if click.clicked() {
+                self.selected_player = Some(player.id.clone());
+            }
         }
     }
 }
@@ -794,8 +793,10 @@ fn notice_band(
     root_ui: &mut Ui,
     id: &str,
     top_border: bool,
+    fill: egui::Color32,
+    edge: f32,
     p: &Palette,
-    content: impl FnOnce(&mut Ui),
+    content: &mut dyn FnMut(&mut Ui),
 ) {
     if top_border {
         Panel::top(format!("{id}_line"))
@@ -804,11 +805,11 @@ fn notice_band(
             .show_separator_line(false)
             .show(root_ui, |_ui| {});
     }
-    Panel::top(id)
+    Panel::top(id.to_owned())
         .frame(
             Frame::new()
-                .fill(p.fill)
-                .inner_margin(Margin::symmetric(16, 9)),
+                .fill(fill)
+                .inner_margin(Margin::symmetric(edge as i8, SPACE_8 as i8)),
         )
         .show_separator_line(false)
         .show(root_ui, |ui| {
@@ -817,54 +818,126 @@ fn notice_band(
         });
 }
 
-fn draw_empty_card(ui: &mut Ui, snap: &AppSnapshot, p: &Palette) {
-    let max_w = 440.0_f32.min(ui.available_width());
-    let (title, body) = if snap.is_broken_stopped() {
-        (
-            "config.toml needs a fix",
-            "Fix the mistake above to start mprisence.",
-        )
-    } else if snap.connection == ServiceConnection::Stopped {
-        (
-            "Nothing showing on Discord",
-            "Turn on Show on Discord to start sharing what is playing.",
-        )
-    } else if !snap.discord_connected() {
-        (
-            "Waiting for Discord",
-            "Open Discord to start showing your activity.",
-        )
-    } else {
-        (
-            "Nothing playing",
-            "Play something in a supported player to see it here.",
-        )
-    };
+fn notice_with_buttons(
+    ui: &mut Ui,
+    text: &str,
+    buttons: &[(&str, UiAction)],
+    p: &Palette,
+    actions: &mut Vec<UiAction>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(SPACE_12, SPACE_8);
+        ui.label(
+            RichText::new(text)
+                .font(theme::font_regular(14.0))
+                .color(p.ink),
+        );
+        for (label, action) in buttons {
+            if theme::action_button(ui, label, false, true, true, p).clicked() {
+                actions.push(action.clone());
+            }
+        }
+    });
+}
 
+fn draw_idle(ui: &mut Ui, idle: Idle, edge: f32, p: &Palette, actions: &mut Vec<UiAction>) {
+    let (title, body, button) = match idle {
+        Idle::BrokenStopped => return,
+        Idle::Connecting => ("Connecting to mprisence…", "", None),
+        Idle::Off => ("Off. Nothing shows on Discord.", "", None),
+        Idle::Older => (
+            "An older version of mprisence is still running.",
+            "",
+            Some(("Restart mprisence", UiAction::RestartService)),
+        ),
+        Idle::NoAnswer => (
+            "mprisence is not answering.",
+            "",
+            Some(("Try again", UiAction::RecheckConfig)),
+        ),
+        Idle::Unreadable => (
+            "This window cannot read what mprisence sends.",
+            "After an update, restart mprisence and open this window again.",
+            Some(("Try again", UiAction::RecheckConfig)),
+        ),
+        Idle::NoList => (
+            "Could not list the open players.",
+            "",
+            Some(("Try again", UiAction::RecheckConfig)),
+        ),
+        Idle::NoPlayers => (
+            "No players are open.",
+            "Play something and it shows up here.",
+            None,
+        ),
+    };
+    let area = ui
+        .available_rect_before_wrap()
+        .shrink2(Vec2::new(edge, 0.0));
+    let top = area.top() + area.height() * 0.3;
+    let mut column = ui.new_child(
+        UiBuilder::new()
+            .max_rect(Rect::from_min_max(Pos2::new(area.left(), top), area.max))
+            .layout(Layout::top_down(Align::Center)),
+    );
+    column.spacing_mut().item_spacing = Vec2::new(0.0, SPACE_8);
+    let font = theme::font_semibold(column.ctx(), 16.0);
+    column.label(RichText::new(title).font(font).color(p.ink));
+    if !body.is_empty() {
+        column.label(
+            RichText::new(body)
+                .font(theme::font_regular(14.0))
+                .color(p.dim),
+        );
+    }
+    if let Some((label, action)) = button {
+        column.add_space(SPACE_4);
+        if theme::action_button(&mut column, label, true, false, true, p).clicked() {
+            actions.push(action);
+        }
+    }
+}
+
+fn card_frame(p: &Palette) -> Frame {
     Frame::new()
         .fill(p.dc_bg)
         .stroke(Stroke::new(1.0, p.dc_border))
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(16))
-        .show(ui, |ui| {
-            ui.set_max_width((max_w - 32.0).max(160.0));
-            ui.set_min_width((max_w - 32.0).max(160.0));
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 4.0;
-                ui.label(
-                    RichText::new(title)
-                        .font(theme::font_semibold(ui.ctx(), 15.0))
-                        .color(p.dc_dimmed_ink),
-                );
-                ui.label(
-                    RichText::new(body)
-                        .font(theme::font_regular(14.0))
-                        .color(p.dc_dim),
-                );
-            });
-        });
+        .inner_margin(Margin::same(SPACE_12 as i8))
 }
 
+fn paint_picture(ui: &Ui, texture: &TextureHandle, rect: Rect, tint: egui::Color32, p: &Palette) {
+    let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+    ui.painter().add(
+        egui::epaint::RectShape::filled(rect, CornerRadius::same(4), tint)
+            .with_texture(texture.id(), uv),
+    );
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0, p.dc_border),
+        StrokeKind::Inside,
+    );
+}
+
+fn draw_empty_card(ui: &mut Ui, card_width: f32, p: &Palette) {
+    card_frame(p).show(ui, |ui| {
+        ui.set_width(card_width - 2.0 * (SPACE_12 + 1.0));
+        ui.spacing_mut().item_spacing = Vec2::new(0.0, SPACE_4);
+        ui.label(
+            RichText::new("Nothing playing")
+                .font(theme::font_semibold(ui.ctx(), 15.0))
+                .color(p.dc_dimmed_ink),
+        );
+        ui.label(
+            RichText::new("Play something in a ticked player to see it here.")
+                .font(theme::font_regular(14.0))
+                .color(p.dc_dim),
+        );
+    });
+}
+
+/// Returns the rectangle of the end time.
 fn draw_progress_bar(
     ui: &mut Ui,
     pos_ms: u64,
@@ -872,23 +945,47 @@ fn draw_progress_bar(
     fill_color: egui::Color32,
     text_color: egui::Color32,
     track_color: egui::Color32,
-) {
-    let frac = (pos_ms as f32 / dur_ms as f32).clamp(0.0, 1.0);
-    let left_txt = format_duration(pos_ms);
-    let right_txt = format_duration(dur_ms);
+) -> Rect {
     let font = theme::font_regular(12.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        ui.label(RichText::new(left_txt).font(font.clone()).color(text_color));
-        let bar_w = (ui.available_width() - 40.0).max(40.0);
-        let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 4.0), Sense::hover());
+    let layout = |ms| {
         ui.painter()
-            .rect_filled(bar_rect, CornerRadius::same(4), track_color);
-        let filled = Rect::from_min_size(bar_rect.min, Vec2::new(bar_rect.width() * frac, 4.0));
-        ui.painter()
-            .rect_filled(filled, CornerRadius::same(4), fill_color);
-        ui.label(RichText::new(right_txt).font(font).color(text_color));
-    });
+            .layout_no_wrap(format_duration(ms), font.clone(), text_color)
+    };
+    let (left, right) = (layout(pos_ms), layout(dur_ms));
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), left.size().y),
+        Sense::hover(),
+    );
+    let label = format!("{} of {}", format_duration(pos_ms), format_duration(dur_ms));
+    resp.widget_info(|| egui::WidgetInfo::labeled(Role::Label, true, &label));
+
+    let end = Rect::from_min_size(
+        Pos2::new(rect.right() - right.size().x, rect.top()),
+        right.size(),
+    );
+    let track = Rect::from_min_max(
+        Pos2::new(rect.left() + left.size().x + SPACE_8, rect.center().y - 2.0),
+        Pos2::new(end.left() - SPACE_8, rect.center().y + 2.0),
+    );
+    let frac = (pos_ms as f32 / dur_ms as f32).clamp(0.0, 1.0);
+    let painter = ui.painter();
+    painter.galley(rect.min, left, text_color);
+    painter.galley(end.min, right, text_color);
+    painter.rect_filled(track, CornerRadius::same(4), track_color);
+    painter.rect_filled(
+        Rect::from_min_size(track.min, Vec2::new(track.width() * frac, track.height())),
+        CornerRadius::same(4),
+        fill_color,
+    );
+    end
+}
+
+fn tray_note_marker() -> Option<PathBuf> {
+    let state = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
+    Some(state.join("mprisence-desktop").join("tray-note-closed"))
 }
 
 pub struct DesktopApp {
@@ -899,10 +996,11 @@ pub struct DesktopApp {
     portal_rx: mpsc::Receiver<PortalEvent>,
     instance: Option<InstanceGuard>,
     last_tick: Instant,
+    close: Option<Box<dyn FnMut()>>,
 }
 
 impl DesktopApp {
-    pub fn new(ctx: &Context, instance: Option<InstanceGuard>) -> Self {
+    pub fn new(ctx: &Context, instance: Option<InstanceGuard>, message: Option<String>) -> Self {
         crate::fonts::install_fonts(ctx);
 
         let (backend_tx, backend_rx) = mpsc::channel();
@@ -919,8 +1017,19 @@ impl DesktopApp {
         };
         let portal = PortalWatcher::spawn(portal_tx, wake_p);
 
+        let mut snapshot = AppSnapshot {
+            status_message: message,
+            tray_note_closed: tray_note_marker().is_some_and(|p| p.exists()),
+            ..Default::default()
+        };
+        snapshot.theme = Connection::new_session()
+            .ok()
+            .and_then(|c| read_initial_theme(&c, Duration::from_millis(300)))
+            .unwrap_or(ColorScheme::Light);
+
         Self {
-            view: StatusView::new(AppSnapshot::default()),
+            close: None,
+            view: StatusView::new(snapshot),
             backend,
             backend_rx,
             _portal: portal,
@@ -930,10 +1039,16 @@ impl DesktopApp {
         }
     }
 
-    fn drain_events(&mut self, ctx: &Context) {
+    pub fn on_close(&mut self, close: impl FnMut() + 'static) {
+        self.close = Some(Box::new(close));
+    }
+
+    fn drain_events(&mut self) {
         if let Some(guard) = self.instance.as_ref() {
-            if guard.try_recv_activate().is_some() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            while let Some(request) = guard.try_recv_activate() {
+                if let Some(message) = request.message {
+                    self.view.snapshot.status_message = Some(message);
+                }
             }
         }
 
@@ -941,42 +1056,44 @@ impl DesktopApp {
             match ev {
                 PortalEvent::Theme(scheme) => self.view.snapshot.theme = scheme,
                 PortalEvent::Tray(tray) => self.view.snapshot.tray = tray,
+                PortalEvent::TrayRunning(running) => self.view.snapshot.tray_running = running,
             }
         }
 
         while let Ok(ev) = self.backend_rx.try_recv() {
             match ev {
                 BackendEvent::Snapshot {
-                    connection,
-                    state,
+                    fetched,
+                    config,
                     fetched_at,
-                    players,
-                    local_config_path,
-                    local_config_error,
-                    local_config_writable,
                 } => {
+                    let fetched = *fetched;
                     let s = &mut self.view.snapshot;
-                    s.connection = connection;
-                    s.state = state;
+                    s.connection = fetched.connection;
+                    s.state = fetched.state;
                     s.state_fetched_at = Some(fetched_at);
-                    s.players = players;
-                    s.local_config_path = local_config_path;
-                    s.local_config_error = local_config_error;
-                    s.local_config_writable = local_config_writable;
+                    if let Some(players) = fetched.players {
+                        s.players = players;
+                    }
+                    if let Some(icons) = fetched.icons {
+                        s.icons = icons;
+                    }
+                    s.problem = fetched.problem;
+                    s.config = config;
                     if let Some(tr) = s.transition {
-                        if (tr == PowerTransition::Starting
-                            && connection == ServiceConnection::Running)
-                            || (tr == PowerTransition::Stopping
-                                && connection == ServiceConnection::Stopped)
-                        {
+                        let done = match tr {
+                            PowerTransition::Starting => s.connection == ServiceConnection::Running,
+                            PowerTransition::Stopping => s.connection == ServiceConnection::Stopped,
+                        };
+                        if done {
                             s.transition = None;
                         }
                     }
                 }
-                BackendEvent::PlayerUpdated { id, ok, message } => {
+                BackendEvent::PlayerUpdated { id, error } => {
                     self.view.snapshot.busy_players.retain(|b| b != &id);
-                    if !ok {
-                        self.view.snapshot.status_message = message;
+                    if error.is_some() {
+                        self.view.snapshot.status_message = error;
                     }
                 }
                 BackendEvent::PowerDone { starting, result } => {
@@ -1034,7 +1151,7 @@ impl DesktopApp {
                         .send(BackendCommand::SetPlayerShown { id, shown });
                 }
                 UiAction::OpenConfigFile => {
-                    let path = self.view.snapshot.config_path().to_string();
+                    let path = self.view.snapshot.config.path.clone();
                     self.backend.send(BackendCommand::OpenPath(path));
                 }
                 UiAction::RecheckConfig => {
@@ -1043,6 +1160,23 @@ impl DesktopApp {
                 }
                 UiAction::BackupAndUseDefaults => {
                     self.backend.send(BackendCommand::BackupAndReset);
+                }
+                UiAction::RestartService => {
+                    self.view.snapshot.status_message = None;
+                    self.view.snapshot.transition = Some(PowerTransition::Starting);
+                    self.backend.send(BackendCommand::RestartService);
+                }
+                UiAction::CloseTrayNote => {
+                    self.view.snapshot.tray_note_closed = true;
+                    if let Some(marker) = tray_note_marker() {
+                        let written = marker
+                            .parent()
+                            .map_or(Ok(()), std::fs::create_dir_all)
+                            .and_then(|()| std::fs::write(&marker, ""));
+                        if let Err(err) = written {
+                            log::warn!("Could not remember the closed note: {err}");
+                        }
+                    }
                 }
                 UiAction::OpenExtensionUrl => {
                     self.backend
@@ -1056,7 +1190,7 @@ impl DesktopApp {
 impl eframe::App for DesktopApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.drain_events(&ctx);
+        self.drain_events();
         let now = Instant::now();
         let actions = self.view.show(ui, now);
         self.handle_actions(actions);
@@ -1069,6 +1203,12 @@ impl eframe::App for DesktopApp {
             }
             let wait = Duration::from_secs(1).saturating_sub(elapsed);
             ctx.request_repaint_after(wait.max(Duration::from_millis(50)));
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(close) = self.close.as_mut() {
+            close();
         }
     }
 }

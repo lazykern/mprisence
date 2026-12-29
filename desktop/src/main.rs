@@ -1,7 +1,8 @@
 use std::sync::{Arc, Mutex};
 
 use eframe::egui;
-use mprisence_desktop::{app, single_instance, tray};
+use mprisence_desktop::{activation, app, single_instance, tray};
+use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 fn main() -> eframe::Result<()> {
     env_logger::init();
@@ -14,11 +15,29 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    let message = args
+        .iter()
+        .position(|a| a == "--message")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
+
+    let raiser: Arc<Mutex<Option<activation::Raiser>>> = Arc::new(Mutex::new(None));
     let wake_slot: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
     let wake_cb = {
         let slot = wake_slot.clone();
-        move || {
+        let raiser = raiser.clone();
+        move |request: &single_instance::ActivateRequest| {
+            if let (Some(token), Some(raiser)) = (
+                request.activation_token.as_deref(),
+                raiser.lock().unwrap().as_ref(),
+            ) {
+                raiser.raise(token);
+            }
             if let Some(ctx) = slot.lock().unwrap().as_ref() {
+                if request.activation_token.is_some() || request.message.is_some() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
                 ctx.request_repaint();
             }
         }
@@ -30,7 +49,7 @@ fn main() -> eframe::Result<()> {
         std::env::set_var("LP_NUM_THREADS", "1");
     }
 
-    let instance_guard = match single_instance::acquire_or_activate(wake_cb) {
+    let instance_guard = match single_instance::acquire_or_activate(message.as_deref(), wake_cb) {
         single_instance::InstanceAcquire::Primary(guard) => Some(guard),
         single_instance::InstanceAcquire::ForwardedToExisting => return Ok(()),
         single_instance::InstanceAcquire::Unavailable => None,
@@ -57,14 +76,23 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let result = eframe::run_native(
         "mprisence",
         options,
         Box::new(move |cc| {
             *wake_slot.lock().unwrap() = Some(cc.egui_ctx.clone());
-            Ok(Box::new(app::DesktopApp::new(&cc.egui_ctx, instance_guard)))
+            if let (Ok(display), Ok(window)) = (cc.display_handle(), cc.window_handle()) {
+                // The slot is emptied in `DesktopApp::on_exit`, while the window still exists.
+                *raiser.lock().unwrap() =
+                    unsafe { activation::Raiser::new(display.as_raw(), window.as_raw()) };
+            }
+            let mut desktop = app::DesktopApp::new(&cc.egui_ctx, instance_guard, message);
+            let raiser = raiser.clone();
+            desktop.on_close(move || *raiser.lock().unwrap() = None);
+            Ok(Box::new(desktop))
         }),
-    )
+    );
+    result
 }
 
 fn parse_window_size(args: &[String]) -> Option<(f32, f32)> {

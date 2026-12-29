@@ -1,35 +1,283 @@
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use dbus::arg::{AppendAll, ReadAll};
 use dbus::blocking::Connection;
 use dbus::message::{MatchRule, MessageType};
-use mprisence::{config::edit::config_path, dbus_api, service};
+use mprisence::config::{backup, config_error_with_line, edit::config_path, load_config_from_file};
+use mprisence::{autostart, dbus_api, service};
+use serde::de::DeserializeOwned;
 
-use crate::model::{PlayersReply, ServiceConnection, ServiceState};
+use crate::model::{
+    BrokenConfig, ConfigFile, PlayerIcons, PlayerRow, PlayersReply, ServiceConnection,
+    ServiceState, SettingsReply,
+};
 
 const BUS_NAME: &str = service::BUS_NAME;
+const STATE_TIMEOUT: Duration = Duration::from_secs(2);
+const LIST_TIMEOUT: Duration = Duration::from_secs(3);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const OLDER_GRACE: Duration = Duration::from_secs(5);
+const RECHECK: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallError {
+    Gone,
+    NoAnswer,
+    Unreadable(String),
+    Failed(String),
+}
+
+impl CallError {
+    fn from_dbus(err: dbus::Error) -> Self {
+        match err.name() {
+            Some(
+                "org.freedesktop.DBus.Error.ServiceUnknown"
+                | "org.freedesktop.DBus.Error.NameHasNoOwner",
+            ) => Self::Gone,
+            Some(
+                "org.freedesktop.DBus.Error.NoReply"
+                | "org.freedesktop.DBus.Error.Timeout"
+                | "org.freedesktop.DBus.Error.TimedOut",
+            ) => Self::NoAnswer,
+            _ => Self::Failed(err.message().unwrap_or("D-Bus call failed").to_string()),
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            Self::Gone => "mprisence is not running.".to_string(),
+            Self::NoAnswer => "mprisence did not answer in time.".to_string(),
+            Self::Unreadable(_) => "mprisence sent a reply this app cannot read.".to_string(),
+            Self::Failed(msg) => msg.clone(),
+        }
+    }
+}
+
+fn call_text<A: AppendAll>(
+    conn: &Connection,
+    method: &str,
+    args: A,
+    timeout: Duration,
+) -> Result<String, CallError>
+where
+    (String,): ReadAll,
+{
+    let proxy = conn.with_proxy(BUS_NAME, dbus_api::OBJECT_PATH, timeout);
+    let (json,): (String,) = proxy
+        .method_call(dbus_api::INTERFACE_NAME, method, args)
+        .map_err(CallError::from_dbus)?;
+    Ok(json)
+}
+
+fn parse<T: DeserializeOwned>(json: &str) -> Result<T, CallError> {
+    serde_json::from_str(json).map_err(|e| CallError::Unreadable(e.to_string()))
+}
+
+pub fn call_get_state(conn: &Connection) -> Result<ServiceState, CallError> {
+    let state: ServiceState = parse(&call_text(conn, "GetState", (), STATE_TIMEOUT)?)?;
+    if state.format != 1 {
+        return Err(CallError::Unreadable(format!("format {}", state.format)));
+    }
+    Ok(state)
+}
+
+pub fn call_get_players(conn: &Connection) -> Result<Vec<PlayerRow>, CallError> {
+    let reply: PlayersReply = parse(&call_text(conn, "GetPlayers", (), LIST_TIMEOUT)?)?;
+    Ok(reply.players)
+}
+
+pub fn call_get_icons(conn: &Connection) -> Result<PlayerIcons, CallError> {
+    let reply: SettingsReply = parse(&call_text(conn, "GetSettings", (), LIST_TIMEOUT)?)?;
+    Ok(PlayerIcons::from_settings(&reply))
+}
+
+pub fn call_set_player_shown(conn: &Connection, id: &str, shown: bool) -> Result<(), CallError> {
+    call_text(conn, "SetPlayerShown", (id, shown), WRITE_TIMEOUT).map(|_| ())
+}
+
+fn name_has_owner(conn: &Connection) -> Result<bool, CallError> {
+    let proxy = conn.with_proxy(
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        STATE_TIMEOUT,
+    );
+    let (owned,): (bool,) = proxy
+        .method_call("org.freedesktop.DBus", "NameHasOwner", (BUS_NAME,))
+        .map_err(CallError::from_dbus)?;
+    Ok(owned)
+}
+
+pub fn unit_is_active() -> bool {
+    autostart::systemd_active() == Some(true)
+}
+
+#[derive(Debug, Default)]
+pub struct UnitWatch {
+    unowned_since: Option<Instant>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Fetched {
+    pub connection: ServiceConnection,
+    pub state: Option<ServiceState>,
+    pub players: Option<Vec<PlayerRow>>,
+    pub icons: Option<PlayerIcons>,
+    pub problem: Option<String>,
+    pub retry_in: Option<Duration>,
+}
+
+pub fn fetch(
+    conn: &Connection,
+    unit_active: &dyn Fn() -> bool,
+    watch: &mut UnitWatch,
+    now: Instant,
+) -> Fetched {
+    let error = match name_has_owner(conn) {
+        Ok(false) => CallError::Gone,
+        Ok(true) => match call_get_state(conn) {
+            Ok(state) => {
+                watch.unowned_since = None;
+                return fetch_running(conn, state);
+            }
+            Err(CallError::Gone) => CallError::Gone,
+            Err(_) if name_has_owner(conn) == Ok(false) => CallError::Gone,
+            Err(err) => err,
+        },
+        Err(err) => err,
+    };
+
+    let mut out = Fetched::default();
+    if error != CallError::Gone {
+        watch.unowned_since = None;
+        out.connection = match error {
+            CallError::NoAnswer => ServiceConnection::NoAnswer,
+            _ => ServiceConnection::Unreadable,
+        };
+        out.retry_in = Some(RECHECK);
+        return out;
+    }
+
+    out.players = Some(Vec::new());
+    if !unit_active() {
+        watch.unowned_since = None;
+        out.connection = ServiceConnection::Stopped;
+        return out;
+    }
+    let waited = now.saturating_duration_since(*watch.unowned_since.get_or_insert(now));
+    if waited >= OLDER_GRACE {
+        out.connection = ServiceConnection::OlderRunning;
+        out.retry_in = Some(RECHECK);
+    } else {
+        out.connection = ServiceConnection::Connecting;
+        out.retry_in = Some(OLDER_GRACE - waited);
+    }
+    out
+}
+
+fn fetch_running(conn: &Connection, state: ServiceState) -> Fetched {
+    let (players, problem) = match call_get_players(conn) {
+        Ok(list) => (Some(list), None),
+        Err(err) => (
+            None,
+            Some(format!(
+                "Could not list the open players. {}",
+                err.message()
+            )),
+        ),
+    };
+    Fetched {
+        connection: ServiceConnection::Running,
+        state: Some(state),
+        players,
+        icons: call_get_icons(conn).ok(),
+        problem,
+        retry_in: None,
+    }
+}
+
+pub fn read_config_file(state: Option<&ServiceState>) -> ConfigFile {
+    let path = state
+        .map(|s| std::path::PathBuf::from(&s.config_path))
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(config_path);
+    let broken = match state {
+        Some(s) => s
+            .config_error
+            .clone()
+            .map(|msg| BrokenConfig::read(msg, s.config_error_line, &path)),
+        None => path
+            .exists()
+            .then(|| load_config_from_file(&path).err())
+            .flatten()
+            .map(|err| {
+                let (msg, line) = config_error_with_line(&path, &err);
+                BrokenConfig::read(msg, line, &path)
+            }),
+    };
+    ConfigFile {
+        writable: state
+            .map(|s| s.config_writable)
+            .unwrap_or_else(|| dbus_api::config_is_writable(&path)),
+        path: path.display().to_string(),
+        broken,
+    }
+}
+
+pub fn restore_defaults(conn: &Connection, path: &std::path::Path) -> Result<String, String> {
+    let backup_path = if name_has_owner(conn).map_err(|e| e.message())? {
+        #[derive(serde::Deserialize)]
+        struct Reply {
+            backup_path: Option<String>,
+        }
+        let reply: Reply = call_text(conn, "RestoreDefaults", (), WRITE_TIMEOUT)
+            .and_then(|json| parse(&json))
+            .map_err(|e| e.message())?;
+        reply.backup_path.map(std::path::PathBuf::from)
+    } else {
+        backup::restore_defaults(path)?.backup_path
+    };
+    Ok(match backup_path.as_deref().and_then(|p| p.file_name()) {
+        Some(name) => format!(
+            "Backed up to {} and using defaults.",
+            name.to_string_lossy()
+        ),
+        None => "Using defaults.".to_string(),
+    })
+}
+
+pub fn spawn_reaped(mut command: Command) -> std::io::Result<()> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    thread::Builder::new()
+        .name("mprisence-reap".to_string())
+        .spawn(move || {
+            let _ = child.wait();
+        })?;
+    Ok(())
+}
+
+pub fn restart_service() -> Result<String, String> {
+    service::stop()?;
+    service::start()
+}
 
 #[derive(Debug, Clone)]
 pub enum BackendEvent {
     Snapshot {
-        connection: ServiceConnection,
-        state: Option<ServiceState>,
+        fetched: Box<Fetched>,
+        config: ConfigFile,
         fetched_at: Instant,
-        players: Vec<crate::model::PlayerRow>,
-        local_config_path: String,
-        local_config_error: Option<String>,
-        local_config_writable: bool,
     },
     PlayerUpdated {
         id: String,
-        ok: bool,
-        message: Option<String>,
+        error: Option<String>,
     },
     PowerDone {
         starting: bool,
@@ -39,14 +287,28 @@ pub enum BackendEvent {
     Error(String),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackendCommand {
     Refresh,
     SetPlayerShown { id: String, shown: bool },
     StartService,
     StopService,
+    RestartService,
     OpenPath(String),
     BackupAndReset,
+}
+
+pub fn merge_refreshes(queued: Vec<BackendCommand>) -> (Vec<BackendCommand>, bool) {
+    let total = queued.len();
+    let rest: Vec<_> = queued
+        .into_iter()
+        .filter(|c| *c != BackendCommand::Refresh)
+        .collect();
+    let refresh = rest.len() < total
+        || rest
+            .iter()
+            .any(|c| !matches!(c, BackendCommand::OpenPath(_)));
+    (rest, refresh)
 }
 
 pub struct BackendClient {
@@ -54,74 +316,118 @@ pub struct BackendClient {
     stop: Arc<AtomicBool>,
 }
 
+struct Worker {
+    conn: Option<Connection>,
+    events: mpsc::Sender<BackendEvent>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    watch: UnitWatch,
+}
+
+impl Worker {
+    fn send(&self, event: BackendEvent) {
+        let _ = self.events.send(event);
+        (self.wake)();
+    }
+
+    fn refresh(&mut self) -> Option<Duration> {
+        let fetched = match &self.conn {
+            Some(c) => fetch(c, &unit_is_active, &mut self.watch, Instant::now()),
+            None => Fetched {
+                connection: ServiceConnection::NoAnswer,
+                problem: Some("Session D-Bus is unavailable.".to_string()),
+                ..Default::default()
+            },
+        };
+        let retry_in = fetched.retry_in;
+        let config = read_config_file(fetched.state.as_ref());
+        self.send(BackendEvent::Snapshot {
+            fetched: Box::new(fetched),
+            config,
+            fetched_at: Instant::now(),
+        });
+        retry_in
+    }
+
+    fn run(&mut self, command: BackendCommand) {
+        let no_bus = || "Session D-Bus is unavailable.".to_string();
+        match command {
+            BackendCommand::Refresh => {}
+            BackendCommand::SetPlayerShown { id, shown } => {
+                let error = match &self.conn {
+                    Some(c) => call_set_player_shown(c, &id, shown)
+                        .err()
+                        .map(|e| e.message()),
+                    None => Some(no_bus()),
+                };
+                self.send(BackendEvent::PlayerUpdated { id, error });
+            }
+            BackendCommand::StartService => self.send(BackendEvent::PowerDone {
+                starting: true,
+                result: service::start(),
+            }),
+            BackendCommand::StopService => self.send(BackendEvent::PowerDone {
+                starting: false,
+                result: service::stop(),
+            }),
+            BackendCommand::RestartService => self.send(BackendEvent::PowerDone {
+                starting: true,
+                result: restart_service(),
+            }),
+            BackendCommand::OpenPath(target) => {
+                let mut open = Command::new("xdg-open");
+                open.arg(&target);
+                if let Err(err) = spawn_reaped(open) {
+                    self.send(BackendEvent::Error(format!(
+                        "Could not open {target}: {err}"
+                    )));
+                }
+            }
+            BackendCommand::BackupAndReset => {
+                let result = match &self.conn {
+                    Some(c) => restore_defaults(c, &config_path()),
+                    None => Err(no_bus()),
+                };
+                self.send(BackendEvent::BackupDone(result));
+            }
+        }
+    }
+}
+
 impl BackendClient {
-    pub fn spawn(ev_tx: mpsc::Sender<BackendEvent>, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+    pub fn spawn(events: mpsc::Sender<BackendEvent>, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<BackendCommand>();
         let stop = Arc::new(AtomicBool::new(false));
 
-        let ev_worker = ev_tx.clone();
-        let wake_worker = wake.clone();
         let cmd_tx_sig = cmd_tx.clone();
         let _ = thread::Builder::new()
             .name("mprisence-ipc-worker".to_string())
             .spawn(move || {
-                let conn = Connection::new_session().ok();
-                emit_refresh(conn.as_ref(), &ev_worker, &wake_worker);
-                while let Ok(cmd) = cmd_rx.recv() {
-                    match cmd {
-                        BackendCommand::Refresh => {
-                            emit_refresh(conn.as_ref(), &ev_worker, &wake_worker);
-                        }
-                        BackendCommand::SetPlayerShown { id, shown } => {
-                            let res = match conn.as_ref() {
-                                Some(c) => call_set_player_shown(c, &id, shown),
-                                None => Err("Session D-Bus is unavailable.".to_string()),
-                            };
-                            match res {
-                                Ok(msg) => {
-                                    let _ = ev_worker.send(BackendEvent::PlayerUpdated {
-                                        id,
-                                        ok: true,
-                                        message: Some(msg),
-                                    });
-                                }
-                                Err(err) => {
-                                    let _ = ev_worker.send(BackendEvent::PlayerUpdated {
-                                        id,
-                                        ok: false,
-                                        message: Some(err),
-                                    });
-                                }
-                            }
-                            emit_refresh(conn.as_ref(), &ev_worker, &wake_worker);
-                        }
-                        BackendCommand::StartService => {
-                            let res = service::start();
-                            let _ = ev_worker.send(BackendEvent::PowerDone {
-                                starting: true,
-                                result: res,
-                            });
-                            emit_refresh(conn.as_ref(), &ev_worker, &wake_worker);
-                        }
-                        BackendCommand::StopService => {
-                            let res = service::stop();
-                            let _ = ev_worker.send(BackendEvent::PowerDone {
-                                starting: false,
-                                result: res,
-                            });
-                            emit_refresh(conn.as_ref(), &ev_worker, &wake_worker);
-                        }
-                        BackendCommand::OpenPath(target) => {
-                            if let Err(err) = open_with_system(&target) {
-                                let _ = ev_worker.send(BackendEvent::Error(err));
-                                wake_worker();
-                            }
-                        }
-                        BackendCommand::BackupAndReset => {
-                            let res = backup_and_reset_config(&config_path());
-                            let _ = ev_worker.send(BackendEvent::BackupDone(res));
-                            emit_refresh(conn.as_ref(), &ev_worker, &wake_worker);
-                        }
+                let mut worker = Worker {
+                    conn: Connection::new_session().ok(),
+                    events,
+                    wake,
+                    watch: UnitWatch::default(),
+                };
+                let mut retry_in = worker.refresh();
+                loop {
+                    let first = match retry_in {
+                        Some(wait) => match cmd_rx.recv_timeout(wait) {
+                            Ok(cmd) => cmd,
+                            Err(mpsc::RecvTimeoutError::Timeout) => BackendCommand::Refresh,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        },
+                        None => match cmd_rx.recv() {
+                            Ok(cmd) => cmd,
+                            Err(_) => break,
+                        },
+                    };
+                    let queued = std::iter::once(first).chain(cmd_rx.try_iter()).collect();
+                    let (commands, refresh) = merge_refreshes(queued);
+                    for command in commands {
+                        worker.run(command);
+                    }
+                    if refresh {
+                        retry_in = worker.refresh();
                     }
                 }
             });
@@ -180,186 +486,41 @@ impl Drop for BackendClient {
     }
 }
 
-fn emit_refresh(
-    conn: Option<&Connection>,
-    ev_tx: &mpsc::Sender<BackendEvent>,
-    wake: &Arc<dyn Fn() + Send + Sync>,
-) {
-    let path = config_path();
-    let local_config_path = path.display().to_string();
-    let local_config_writable = dbus_api::config_is_writable(&path);
-    let local_config_error = if path.exists() {
-        mprisence::config::edit::load_config_fresh(&path).err()
-    } else {
-        None
-    };
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let (connection, state, players) = match conn {
-        Some(c) => match call_get_state(c) {
-            Ok(st) => {
-                let list = call_get_players(c).unwrap_or_default();
-                (ServiceConnection::Running, Some(st), list)
-            }
-            Err(_) => (ServiceConnection::Stopped, None, Vec::new()),
-        },
-        None => (ServiceConnection::Stopped, None, Vec::new()),
-    };
-
-    let _ = ev_tx.send(BackendEvent::Snapshot {
-        connection,
-        state,
-        fetched_at: Instant::now(),
-        players,
-        local_config_path,
-        local_config_error,
-        local_config_writable,
-    });
-    wake();
-}
-
-pub fn call_get_state(conn: &Connection) -> Result<ServiceState, String> {
-    let proxy = conn.with_proxy(BUS_NAME, dbus_api::OBJECT_PATH, Duration::from_secs(2));
-    let (json,): (String,) = proxy
-        .method_call(dbus_api::INTERFACE_NAME, "GetState", ())
-        .map_err(|e| e.to_string())?;
-    serde_json::from_str(&json).map_err(|e| e.to_string())
-}
-
-pub fn call_get_players(conn: &Connection) -> Result<Vec<crate::model::PlayerRow>, String> {
-    let proxy = conn.with_proxy(BUS_NAME, dbus_api::OBJECT_PATH, Duration::from_secs(3));
-    let (json,): (String,) = proxy
-        .method_call(dbus_api::INTERFACE_NAME, "GetPlayers", ())
-        .map_err(|e| e.to_string())?;
-    let reply: PlayersReply = serde_json::from_str(&json).map_err(|e| e.to_string())?;
-    Ok(reply.players)
-}
-
-pub fn call_set_player_shown(conn: &Connection, id: &str, shown: bool) -> Result<String, String> {
-    let proxy = conn.with_proxy(BUS_NAME, dbus_api::OBJECT_PATH, Duration::from_secs(3));
-    let (json,): (String,) = proxy
-        .method_call(dbus_api::INTERFACE_NAME, "SetPlayerShown", (id, shown))
-        .map_err(|e| e.to_string())?;
-    #[derive(serde::Deserialize)]
-    struct MsgReply {
-        message: Option<String>,
-    }
-    let parsed: MsgReply = serde_json::from_str(&json).unwrap_or(MsgReply { message: None });
-    Ok(parsed.message.unwrap_or_default())
-}
-
-fn open_with_system(target: &str) -> Result<(), String> {
-    Command::new("xdg-open")
-        .arg(target)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("Could not open {target}: {e}"))
-}
-
-pub fn backup_and_reset_config(path: &Path) -> Result<String, String> {
-    let target = if fs::symlink_metadata(path).is_ok() {
-        fs::canonicalize(path).map_err(|e| format!("Could not resolve config.toml link: {e}"))?
-    } else {
-        path.to_path_buf()
-    };
-    if !target.exists() {
-        return Err("config.toml does not exist.".to_string());
-    }
-    let original = fs::read(&target).map_err(|e| format!("Could not read config.toml: {e}"))?;
-    let perms = fs::metadata(&target)
-        .map_err(|e| format!("Could not read config.toml permissions: {e}"))?
-        .permissions();
-    if perms.readonly() {
-        return Err("config.toml is read-only and cannot be replaced.".to_string());
+    #[test]
+    fn waiting_refreshes_become_one_and_commands_keep_their_order() {
+        use BackendCommand::{OpenPath, Refresh, StartService, StopService};
+        let (commands, refresh) = merge_refreshes(vec![
+            Refresh,
+            StopService,
+            Refresh,
+            Refresh,
+            StartService,
+            Refresh,
+        ]);
+        assert_eq!(commands, [StopService, StartService]);
+        assert!(refresh);
+        let (commands, refresh) = merge_refreshes(vec![OpenPath("a".into())]);
+        assert_eq!(commands.len(), 1);
+        assert!(!refresh);
     }
 
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    let date = today_stamp();
-    let backup_path = next_backup_path(parent, &target, &date);
-    {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts
-            .open(&backup_path)
-            .map_err(|e| format!("Could not create backup file: {e}"))?;
-        file.write_all(&original)
-            .map_err(|e| format!("Could not write backup file: {e}"))?;
-        file.sync_all()
-            .map_err(|e| format!("Could not flush backup file: {e}"))?;
+    #[test]
+    fn a_finished_child_is_waited_for() {
+        spawn_reaped(Command::new("true")).unwrap();
+        thread::sleep(Duration::from_millis(500));
+        let me = std::process::id();
+        let zombies = std::fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(|e| std::fs::read_to_string(e.ok()?.path().join("stat")).ok())
+            .filter(|stat| {
+                let mut rest = stat.rsplit(") ").next().unwrap().split(' ');
+                rest.next() == Some("Z") && rest.next() == Some(me.to_string().as_str())
+            })
+            .count();
+        assert_eq!(zombies, 0);
     }
-
-    let tmp_path = parent.join(format!(".config.toml.reset.{}.tmp", std::process::id()));
-    let default_text = b"# Default settings restored after backing up config.toml\n";
-    let write_res = (|| {
-        #[cfg(unix)]
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            opts.mode(perms.mode() & 0o777);
-        }
-        let mut file = opts
-            .open(&tmp_path)
-            .map_err(|e| format!("Could not write default config.toml: {e}"))?;
-        file.write_all(default_text)
-            .map_err(|e| format!("Could not write default config.toml: {e}"))?;
-        file.sync_all()
-            .map_err(|e| format!("Could not flush default config.toml: {e}"))?;
-        drop(file);
-        mprisence::config::edit::load_config_fresh(&tmp_path)
-            .map_err(|e| format!("Default config validation failed: {e}"))?;
-        fs::set_permissions(&tmp_path, perms)
-            .map_err(|e| format!("Could not keep config.toml permissions: {e}"))?;
-        fs::rename(&tmp_path, &target).map_err(|e| format!("Could not replace config.toml: {e}"))
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-
-    let backup_name = backup_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("backup");
-    Ok(format!("Backed up to {backup_name} and using defaults."))
-}
-
-fn next_backup_path(parent: &Path, target: &Path, date: &str) -> std::path::PathBuf {
-    let base = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("config.toml");
-    let first = parent.join(format!("{base}.bak-{date}"));
-    if !first.exists() {
-        return first;
-    }
-    let mut n = 2usize;
-    loop {
-        let candidate = parent.join(format!("{base}.bak-{date}-{n}"));
-        if !candidate.exists() {
-            return candidate;
-        }
-        n += 1;
-    }
-}
-
-fn today_stamp() -> String {
-    let output = Command::new("date").arg("+%Y-%m-%d").output();
-    if let Ok(out) = output {
-        if out.status.success() {
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !s.is_empty() {
-                return s;
-            }
-        }
-    }
-    "backup".to_string()
 }
