@@ -1253,4 +1253,108 @@ icon = "user-icon"
             assert_eq!(resolved.ignore, expect_ignore, "url {url}");
         }
     }
+
+    fn load_user(user: &str) -> (PathBuf, Config) {
+        let path = temp_config_dir().join("config.toml");
+        fs::write(&path, user).unwrap();
+        let config = load_config_from_file(&path).unwrap();
+        (path, config)
+    }
+
+    fn site(config: &Config, url: &str) -> Option<String> {
+        config.matched_web_player_for_url(Some(url)).map(|m| m.0)
+    }
+
+    #[test]
+    fn a_user_address_replaces_the_bundled_one() {
+        for (key, url) in [
+            ("youtube_music", "https://music.youtube.com/watch"),
+            ("apple_music", "https://music.apple.com/album"),
+            ("bandcamp", "https://bandcamp.com/track"),
+            ("deezer", "https://deezer.com/track"),
+            ("soundcloud", "https://soundcloud.com/a"),
+        ] {
+            for field in [
+                "match_patterns = [\"own.example\"]",
+                "match_pattern = \"own.example\"",
+            ] {
+                let (_, config) = load_user(&format!("[web_player.{key}]\n{field}\n"));
+                assert_eq!(site(&config, "https://own.example/x").as_deref(), Some(key));
+                assert_ne!(site(&config, url).as_deref(), Some(key), "{key} {field}");
+                assert_eq!(
+                    config.effective_web_player_configs()[key].match_patterns,
+                    ["own.example"]
+                );
+            }
+            let (path, config) = load_user(&format!("[web_player.{key}]\nmatch_patterns = []\n"));
+            assert_ne!(site(&config, url).as_deref(), Some(key), "{key} []");
+            assert!(config.effective_web_player_configs()[key]
+                .match_patterns
+                .is_empty());
+            let settings = crate::config::settings::get_settings(&path)
+                .unwrap()
+                .settings;
+            let entry = settings
+                .iter()
+                .find(|s| s.path == ["web_player", key, "match_patterns"])
+                .unwrap();
+            assert!(entry.modified);
+            assert_eq!(entry.effective, Some(serde_json::json!([])));
+        }
+    }
+
+    #[test]
+    fn an_empty_player_list_matches_nothing() {
+        let (_, config) =
+            load_user("[player.vlc]\nmatch_patterns = []\n[player.mine]\nname = \"M\"\n");
+        assert!(config.effective_player_patterns()["vlc"].is_empty());
+        for (identity, bus) in [("vlc", "vlc"), ("VLC media player", "vlc")] {
+            let matches = config.resolve_player_config(identity, bus).matches;
+            assert!(
+                matches.iter().all(|m| m.config_key != "vlc"),
+                "{identity} {bus}"
+            );
+        }
+        assert_eq!(config.effective_player_patterns()["mine"], ["mine"]);
+        assert_eq!(
+            config.resolve_player_config("mine", "mine").matches[0].config_key,
+            "mine"
+        );
+    }
+
+    #[test]
+    fn a_singular_address_is_the_effective_list() {
+        let (path, _) = load_user("[web_player.deezer]\nmatch_pattern = \"own.example\"\n");
+        let settings = crate::config::settings::get_settings(&path)
+            .unwrap()
+            .settings;
+        let entry = |field: &str| {
+            settings
+                .iter()
+                .find(|s| s.path == ["web_player", "deezer", field])
+                .unwrap()
+        };
+        assert_eq!(
+            entry("match_patterns").effective,
+            Some(serde_json::json!(["own.example"]))
+        );
+        assert!(entry("match_pattern").modified);
+        assert!(!entry("match_patterns").modified);
+    }
+
+    #[test]
+    fn player_patterns_replace_too_and_add_up_within_one_layer() {
+        let (_, config) = load_user("[player.vlc]\nmatch_pattern = \"own_vlc\"\n");
+        assert_eq!(config.effective_player_patterns()["vlc"], ["own_vlc"]);
+
+        for user in [
+            "[web_player.deezer]\nmatch_pattern = \"a.example\"\nmatch_patterns = [\"b.example\"]\n",
+            "[web_player.Deezer]\nmatch_pattern = \"a.example\"\n[web_player.deezer]\nmatch_patterns = [\"b.example\"]\n",
+        ] {
+            let (_, config) = load_user(user);
+            for url in ["https://a.example/", "https://b.example/"] {
+                assert_eq!(site(&config, url).as_deref(), Some("deezer"), "{user}");
+            }
+        }
+    }
 }

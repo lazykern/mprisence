@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Your own `match_pattern` or `match_patterns` now replaces the built-in ones
+  instead of adding to them. If you added an address to YouTube Music, Apple
+  Music, Bandcamp or Deezer, add the old address to your list to keep it.
+- `match_patterns = []` now matches no address on a website and no name on a
+  player.
+
 ### Added
 
 - Add `mprisence start`, `mprisence stop`, and `mprisence status [--json]` to

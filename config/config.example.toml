@@ -247,6 +247,7 @@
 # Fields:
 #   match_pattern / match_patterns: Match normalized MPRIS identity or canonical bus name.
 #       Prefix with identity: or bus: to restrict a pattern to one field.
+#       Setting either key replaces the bundled patterns of that entry.
 #   name: Discord activity name and {{{player}}} template value
 #   use_app_name: Omit the activity name so Discord uses the name registered for app_id
 #   ignore: Don't show rich presence for this player
@@ -328,6 +329,8 @@
 # Precedence: bundled default < bundled site < user default < user site.
 # User site entries inherit unset bundled fields, including match patterns,
 # so changing one field on a bundled site only takes one line.
+# Setting match_pattern or match_patterns replaces every bundled address of that
+# site, and match_patterns = [] matches no address.
 #
 # Most bundled web players are enabled (`ignore = false`). YouTube is ignored
 # by default, and unmatched web-routed http/https URLs are ignored.

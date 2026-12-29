@@ -247,7 +247,9 @@ Reference files:
 
 Player preset keys are stable names. `match_patterns` selects the MPRIS
 sources they apply to. Unscoped patterns match either normalized identity or
-canonical bus name; `identity:` and `bus:` restrict the target:
+canonical bus name; `identity:` and `bus:` restrict the target. A `[player.*]`
+or `[web_player.*]` entry that sets `match_pattern` or `match_patterns` replaces
+the bundled patterns of that entry:
 
 ```toml
 [player.vlc]

@@ -340,7 +340,7 @@ impl Config {
         for key in keys {
             let mut layer = self.bundled_player.get(&key).cloned().unwrap_or_default();
             if let Some(user_layer) = self.user_player.get(&key) {
-                layer.merge_from(user_layer.clone());
+                layer.layer_over(user_layer.clone());
             }
             self.merged_player.insert(key, layer);
         }
@@ -643,7 +643,7 @@ impl Config {
                 .cloned()
                 .unwrap_or_default();
             if let Some(user_layer) = self.user_web_player.get(&key) {
-                layer.merge_from(user_layer.clone());
+                layer.layer_over(user_layer.clone());
             }
             merged.insert(key, layer);
         }
@@ -663,7 +663,7 @@ impl Config {
                 continue;
             }
             let patterns = layer.effective_patterns();
-            let compiled = if patterns.is_empty() {
+            let compiled = if layer.matches_by_key() {
                 vec![Self::compile_player_pattern(key, true)]
             } else {
                 patterns
@@ -853,11 +853,14 @@ impl Config {
             .iter()
             .filter(|(key, _)| key.as_str() != "default")
             .map(|(key, layer)| {
-                let patterns = layer.effective_patterns();
-                let patterns = if patterns.is_empty() {
+                let patterns = if layer.matches_by_key() {
                     vec![key.clone()]
                 } else {
-                    patterns.into_iter().map(str::to_string).collect()
+                    layer
+                        .effective_patterns()
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect()
                 };
                 (key.clone(), patterns)
             })
@@ -913,20 +916,13 @@ impl Config {
                 .compiled_player_patterns
                 .get(key)
                 .cloned()
-                .unwrap_or_else(|| {
-                    let effective = self
-                        .merged_player
-                        .get(key)
-                        .map(PlayerConfigLayer::effective_patterns)
-                        .unwrap_or_default();
-                    if effective.is_empty() {
-                        vec![Config::compile_player_pattern(key, true)]
-                    } else {
-                        effective
-                            .iter()
-                            .map(|pattern| Config::compile_player_pattern(pattern, false))
-                            .collect()
-                    }
+                .unwrap_or_else(|| match self.merged_player.get(key) {
+                    Some(layer) if !layer.matches_by_key() => layer
+                        .effective_patterns()
+                        .iter()
+                        .map(|pattern| Config::compile_player_pattern(pattern, false))
+                        .collect(),
+                    _ => vec![Config::compile_player_pattern(key, true)],
                 });
 
             let best = patterns
@@ -2008,6 +2004,15 @@ pub struct PlayerConfigLayer {
 }
 
 impl PlayerConfigLayer {
+    fn sets_patterns(&self) -> bool {
+        self.match_pattern.is_some() || self.match_patterns.is_some()
+    }
+
+    /// Only an entry that sets neither pattern key matches by its table key.
+    fn matches_by_key(&self) -> bool {
+        !self.sets_patterns()
+    }
+
     pub fn effective_patterns(&self) -> Vec<&str> {
         let mut patterns = Vec::new();
         if let Some(pattern) = self.match_pattern.as_deref().filter(|p| !p.is_empty()) {
@@ -2051,6 +2056,16 @@ impl PlayerConfigLayer {
         base
     }
 
+    /// Applies a higher layer. Either pattern key there replaces both of this one's.
+    pub fn layer_over(&mut self, upper: PlayerConfigLayer) {
+        if upper.sets_patterns() {
+            self.match_pattern = None;
+            self.match_patterns = None;
+        }
+        self.merge_from(upper);
+    }
+
+    /// Combines two tables of the same layer.
     pub fn merge_from(&mut self, other: PlayerConfigLayer) {
         self.match_pattern = other.match_pattern.or(self.match_pattern.take());
         self.match_patterns = other.match_patterns.or(self.match_patterns.take());
@@ -2197,6 +2212,8 @@ impl WebPlayerConfigLayer {
     pub(crate) fn default_base(&self) -> Self {
         Self {
             ignore: None,
+            match_pattern: None,
+            match_patterns: None,
             ..self.clone()
         }
     }
@@ -2220,6 +2237,16 @@ impl WebPlayerConfigLayer {
         out
     }
 
+    /// Applies a higher layer. Either pattern key there replaces both of this one's.
+    pub fn layer_over(&mut self, upper: WebPlayerConfigLayer) {
+        if upper.match_pattern.is_some() || upper.match_patterns.is_some() {
+            self.match_pattern = None;
+            self.match_patterns = None;
+        }
+        self.merge_from(upper);
+    }
+
+    /// Combines two tables of the same layer.
     pub fn merge_from(&mut self, other: WebPlayerConfigLayer) {
         self.match_pattern = other.match_pattern.or(self.match_pattern.take());
         self.match_patterns = other.match_patterns.or(self.match_patterns.take());
@@ -2234,8 +2261,8 @@ impl WebPlayerConfigLayer {
     }
 
     fn apply_into_web_player(&self, mut base: WebPlayerConfig) -> WebPlayerConfig {
-        let patterns = self.effective_patterns();
-        if !patterns.is_empty() {
+        if self.match_pattern.is_some() || self.match_patterns.is_some() {
+            let patterns = self.effective_patterns();
             base.match_patterns = patterns.into_iter().map(|s| s.to_string()).collect();
         }
         if let Some(value) = &self.title_suffix {
