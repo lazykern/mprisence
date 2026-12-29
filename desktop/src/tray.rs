@@ -284,7 +284,9 @@ pub fn run_tray() -> Result<(), String> {
     let (tx, rx) = mpsc::channel::<TrayAction>();
 
     let mut watch = UnitWatch::default();
-    let (_, mut retry_in) = refresh_from_service(&conn, &model, &mut watch);
+    let (_, retry_in) = refresh_from_service(&conn, &model, &mut watch);
+    // A deadline, because every message ends the wait below early.
+    let mut retry_at = retry_in.map(|d| Instant::now() + d);
 
     let pixmap = vec![build_logo_argb32()];
     let mut cr = Crossroads::new();
@@ -534,13 +536,14 @@ pub fn run_tray() -> Result<(), String> {
         let wait = if model.lock().unwrap().transition.is_some() {
             Duration::from_millis(120)
         } else {
-            retry_in.unwrap_or(Duration::from_secs(10))
+            retry_at.map_or(Duration::from_secs(10), |at| {
+                at.saturating_duration_since(Instant::now())
+            })
         };
-        let before = Instant::now();
         if conn.process(wait).is_err() {
             break;
         }
-        let mut needs_refresh = retry_in.is_some_and(|d| before.elapsed() >= d);
+        let mut needs_refresh = retry_at.is_some_and(|at| Instant::now() >= at);
         while let Ok(action) = rx.try_recv() {
             match action {
                 TrayAction::Refresh => needs_refresh = true,
@@ -603,7 +606,7 @@ pub fn run_tray() -> Result<(), String> {
         }
         if needs_refresh {
             let (rev, next) = refresh_from_service(&conn, &model, &mut watch);
-            retry_in = next;
+            retry_at = next.map(|d| Instant::now() + d);
             emit_layout_updated(&conn, rev);
             emit_tooltip_updated(&conn);
         }
