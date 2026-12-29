@@ -22,6 +22,9 @@ PROPERTIES = "org.freedesktop.DBus.Properties"
 PLAYER = "org.mpris.MediaPlayer2.Player"
 ROOT = "org.mpris.MediaPlayer2"
 _GLIB_ML = None
+# A closed connection still has messages queued on the GLib loop, and dbus-python
+# crashes if its Python object is gone when they are dispatched.
+_CLOSED_PLAYERS = []
 
 
 def _run_on_glib(fn):
@@ -80,6 +83,7 @@ class FakePlayer(dbus.service.Object):
             self.conn.close()
 
         _run_on_glib(teardown)
+        _CLOSED_PLAYERS.append(self)
 
     @dbus.service.method(PROPERTIES, in_signature="ss", out_signature="v")
     def Get(self, interface, name):
