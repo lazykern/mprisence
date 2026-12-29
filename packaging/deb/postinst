@@ -31,7 +31,7 @@ if [ "$1" = configure ]; then
         for_each_user_manager restart
     else
         echo ">>> To start mprisence and keep it running, run as your user:"
-        echo ">>> systemctl --user enable --now mprisence.service"
+        echo ">>> mprisence autostart enable"
     fi
 fi
 
