@@ -133,6 +133,19 @@ pub fn restart() -> Result<Status, Error> {
     Ok(status())
 }
 
+pub fn start_systemd() -> Result<(), Error> {
+    checked_systemctl(&["start", SERVICE_NAME])
+}
+
+pub fn stop_systemd() -> Result<(), Error> {
+    checked_systemctl(&["stop", SERVICE_NAME])
+}
+
+pub fn systemd_active() -> Option<bool> {
+    systemctl_text(&["is-active", SERVICE_NAME])
+        .map(|state| matches!(state.as_str(), "active" | "reloading" | "refreshing"))
+}
+
 pub fn print_status(current: &Status) {
     println!("mprisence autostart\n");
 

@@ -33,6 +33,7 @@ mod error;
 mod metadata;
 mod player;
 mod presence;
+mod service;
 mod template;
 mod utils;
 mod web_bridge;
@@ -66,6 +67,7 @@ async fn main() -> Result<(), error::Error> {
         None => {
             info!("Starting mprisence");
             config::initialize()?;
+            let _bus_guard = service::claim_bus_name();
             let mut mprisence = Mprisence::new()?;
             mprisence.run().await?;
         }
@@ -568,6 +570,11 @@ impl Mprisence {
 
         loop {
             tokio::select! {
+                _ = shutdown_signal() => {
+                    info!("Shutting down mprisence");
+                    self.destroy_discord_clients();
+                    break;
+                }
                 _ = self.artwork_ready.notified() => self.publish_ready_artwork().await,
                 _ = interval.tick() => {
                     trace!("Running periodic presence update");
@@ -593,6 +600,8 @@ impl Mprisence {
 
                             if let Err(e) = self.handle_config_change().await {
                                 error!("Failed to handle configuration change: {}", e);
+                            } else if let Err(e) = self.update().await {
+                                error!("Failed to refresh players after config reload: {}", e);
                             }
                         },
                         config::ConfigChange::Error(e) => {
@@ -626,6 +635,11 @@ impl Mprisence {
 
         loop {
             tokio::select! {
+                _ = shutdown_signal() => {
+                    info!("Shutting down mprisence");
+                    self.destroy_discord_clients();
+                    break;
+                }
                 _ = self.artwork_ready.notified() => self.publish_ready_artwork().await,
                 Some(evt) = event_rx.recv() => {
                     // Collapse bursts from one listener before re-reading MPRIS state.
@@ -670,6 +684,8 @@ impl Mprisence {
                             );
                             if let Err(e) = self.handle_config_change().await {
                                 error!("Failed to handle configuration change: {}", e);
+                            } else if let Err(e) = self.update().await {
+                                error!("Failed to refresh players after config reload: {}", e);
                             }
                             self.ensure_listeners(&event_tx);
                         },
@@ -748,4 +764,19 @@ impl Mprisence {
             self.ensure_listeners(tx);
         }
     }
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }

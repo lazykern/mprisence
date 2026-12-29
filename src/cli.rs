@@ -5,6 +5,7 @@ use crate::{
     },
     error::Error,
     player::listing::{discover_players, ListedPlayer},
+    service,
     utils::{format_playback_status_icon, normalize_player_identity},
 };
 use clap::{Parser, Subcommand};
@@ -22,6 +23,10 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// Start mprisence in the background
+    Start,
+    /// Stop the running mprisence process
+    Stop,
     Players {
         #[command(subcommand)]
         command: PlayersCommand,
@@ -107,11 +112,19 @@ impl Command {
 
     pub async fn execute(self) -> Result<(), Error> {
         match self {
+            Command::Start => {
+                let message = service::start().map_err(Error::Settings)?;
+                println!("{message}");
+            }
+            Command::Stop => {
+                let message = service::stop().map_err(Error::Settings)?;
+                println!("{message}");
+            }
             Command::Players { command } => match command {
                 PlayersCommand::List { detailed } => {
                     let config = get_config();
                     let cfg = config.snapshot();
-                    let (entries, warnings) = discover_players(&cfg).map_err(Error::Autostart)?;
+                    let (entries, warnings) = discover_players(&cfg).map_err(Error::Settings)?;
                     for warning in warnings {
                         eprintln!("Warning: {}", warning);
                     }

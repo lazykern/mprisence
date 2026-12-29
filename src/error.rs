@@ -22,6 +22,9 @@ pub enum Error {
 
     #[error("Autostart error: {0}")]
     Autostart(String),
+
+    #[error("Settings error: {0}")]
+    Settings(String),
 }
 
 #[derive(Error, Debug)]
