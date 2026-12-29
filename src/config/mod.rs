@@ -13,6 +13,7 @@ use tokio::sync::broadcast;
 const CONFIG_READY_TIMEOUT: Duration = Duration::from_millis(500);
 const CONFIG_READY_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
+pub mod edit;
 mod error;
 pub mod schema;
 
