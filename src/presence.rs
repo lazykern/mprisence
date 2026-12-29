@@ -1,7 +1,8 @@
 use std::{
+    collections::HashSet,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     thread::JoinHandle,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -27,8 +28,8 @@ use crate::{
         },
         ConfigManager,
     },
-    cover::{sources::ArtSource, CoverManager},
-    discord::{DiscordClient, IpcSocket},
+    cover::{sources::ArtSource, CoverManager, MAX_DISCORD_ASSET_URL_LEN},
+    discord::{DiscordActivityStatus, DiscordClient, IpcSocket},
     error::DiscordError,
     metadata::{self, MediaMetadata},
     player::{
@@ -42,6 +43,179 @@ use crate::{
 };
 
 use health::TrackFingerprint;
+
+const DISCORD_TEXT_MAX_UTF16: usize = 128;
+const DISCORD_TRUNCATION_ELLIPSIS: char = '…';
+const DISCORD_SINGLE_CHAR_PAD: char = '\u{200B}';
+const MAX_WARNED_ICONS: usize = 256;
+
+fn is_combining_or_join_char(ch: char) -> bool {
+    matches!(
+        ch,
+        // Thai combining vowels, tone marks, and signs
+        '\u{0E31}'
+            | '\u{0E34}'..='\u{0E3A}'
+            | '\u{0E47}'..='\u{0E4E}'
+            // General combining diacritical marks
+            | '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+            // Variation selectors, ZWJ, and skin tone modifiers
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{200D}'
+            | '\u{1F3FB}'..='\u{1F3FF}'
+    )
+}
+
+fn is_regional_indicator(ch: char) -> bool {
+    matches!(ch, '\u{1F1E6}'..='\u{1F1FF}')
+}
+
+/// Normalizes a Discord activity line or hover text to satisfy Discord's
+/// 2..=128 UTF-16 code unit limits and omit whitespace-only strings.
+fn normalize_discord_text(text: &str) -> String {
+    if text.trim().is_empty() {
+        return String::new();
+    }
+    let utf16_len = text.encode_utf16().count();
+    if utf16_len == 1 {
+        let mut padded = String::with_capacity(text.len() + DISCORD_SINGLE_CHAR_PAD.len_utf8());
+        padded.push_str(text);
+        padded.push(DISCORD_SINGLE_CHAR_PAD);
+        return padded;
+    }
+    if utf16_len <= DISCORD_TEXT_MAX_UTF16 {
+        return text.to_string();
+    }
+
+    let budget = DISCORD_TEXT_MAX_UTF16 - DISCORD_TRUNCATION_ELLIPSIS.len_utf16();
+    let mut used = 0usize;
+    let mut safe_end = 0usize;
+    let mut chars_iter = text.char_indices().peekable();
+    while let Some((idx, ch)) = chars_iter.peek().copied() {
+        let width = ch.len_utf16();
+        if used + width > budget {
+            break;
+        }
+        used += width;
+        safe_end = idx + ch.len_utf8();
+        chars_iter.next();
+    }
+
+    let next_ch = chars_iter.peek().map(|&(_, ch)| ch);
+    let mut trimmed_end = safe_end;
+    if next_ch.is_some_and(is_combining_or_join_char) || text[..trimmed_end].ends_with('\u{200D}') {
+        while let Some((prev_idx, prev_ch)) = text[..trimmed_end].char_indices().next_back() {
+            trimmed_end = prev_idx;
+            if !is_combining_or_join_char(prev_ch) {
+                if text[..trimmed_end].ends_with('\u{200D}') {
+                    continue;
+                }
+                break;
+            }
+        }
+        if trimmed_end > 0 {
+            safe_end = trimmed_end;
+        }
+    } else if next_ch.is_some_and(is_regional_indicator) {
+        let trailing_ri = text[..trimmed_end]
+            .chars()
+            .rev()
+            .take_while(|&ch| is_regional_indicator(ch))
+            .count();
+        if trailing_ri % 2 == 1 {
+            if let Some((prev_idx, _)) = text[..trimmed_end].char_indices().next_back() {
+                if prev_idx > 0 {
+                    safe_end = prev_idx;
+                }
+            }
+        }
+    }
+
+    let mut out = String::with_capacity(safe_end + DISCORD_TRUNCATION_ELLIPSIS.len_utf8());
+    out.push_str(&text[..safe_end]);
+    out.push(DISCORD_TRUNCATION_ELLIPSIS);
+    out
+}
+
+fn normalize_activity_texts(texts: &ActivityTexts) -> ActivityTexts {
+    ActivityTexts {
+        details: normalize_discord_text(&texts.details),
+        state: normalize_discord_text(&texts.state),
+        large_text: normalize_discord_text(&texts.large_text),
+        small_text: normalize_discord_text(&texts.small_text),
+    }
+}
+
+fn invalid_icon_reason(icon: &str) -> Option<&'static str> {
+    let trimmed = icon.trim();
+    if trimmed.is_empty() {
+        return Some("icon is empty");
+    }
+    if icon.encode_utf16().count() > MAX_DISCORD_ASSET_URL_LEN {
+        return Some("icon exceeds Discord's 300-character limit");
+    }
+    let lower = icon.to_ascii_lowercase();
+    if lower.starts_with("file://")
+        || icon.starts_with('/')
+        || icon
+            .as_bytes()
+            .get(1)
+            .is_some_and(|b| *b == b':' && icon.as_bytes()[0].is_ascii_alphabetic())
+    {
+        return Some("local file paths cannot be used by Discord");
+    }
+    if lower.starts_with("data:") {
+        return Some("data URIs cannot be used by Discord");
+    }
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let Ok(parsed) = url::Url::parse(icon) else {
+            return Some("icon URL is invalid");
+        };
+        if CoverManager::is_local_or_private_url(icon) {
+            return Some("local or private hosts cannot be reached by Discord");
+        }
+        let path = parsed.path().to_ascii_lowercase();
+        for ext in [".svg", ".svgz", ".bmp", ".tif", ".tiff", ".ico", ".heic"] {
+            if path.ends_with(ext) {
+                return Some("image format is not listed as supported by Discord");
+            }
+        }
+        return None;
+    }
+    if icon.contains("://") {
+        return Some("unsupported URL scheme");
+    }
+    if icon
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch == '/' || ch == '\\')
+    {
+        return Some("icon is neither a valid web URL nor a Discord asset key");
+    }
+    None
+}
+
+fn warn_if_invalid_icon(icon: &str, player_identity: &str) {
+    let Some(reason) = invalid_icon_reason(icon) else {
+        return;
+    };
+    static WARNED_ICONS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let warned = WARNED_ICONS.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut set = warned.lock();
+    if set.contains(icon) {
+        return;
+    }
+    if set.len() < MAX_WARNED_ICONS {
+        set.insert(icon.to_string());
+    }
+    drop(set);
+    warn!(
+        "Player icon for {} may not display in Discord ({}): {}",
+        player_identity, reason, icon
+    );
+}
 
 /// Bundled inputs to `Presence::build_activity`. Borrows everywhere
 /// except the small `Copy` enums to avoid clones on the hot path.
@@ -621,6 +795,15 @@ impl Presence {
         None
     }
 
+    /// Returns Discord's latest response to `SET_ACTIVITY` for this player's
+    /// active IPC connection, if connected.
+    #[allow(dead_code)]
+    pub fn discord_activity_status(&self) -> Option<DiscordActivityStatus> {
+        self.discord_client
+            .as_ref()
+            .map(|client| client.lock().activity_status())
+    }
+
     pub fn destroy_discord_client(&mut self) -> Result<(), DiscordError> {
         self.artwork.clear();
         self.artwork_art_source = None;
@@ -646,7 +829,7 @@ impl Presence {
             );
             {
                 let mut discord_client = client.lock();
-                if let Err(err) = discord_client.clear_activity() {
+                if let Err(err) = discord_client.clear_activity_tracked() {
                     debug!(
                         "Failed to clear Discord activity before closing connection: {}",
                         err
@@ -1020,13 +1203,16 @@ impl Presence {
             info!("{}", reason);
         }
         if let Some(discord_client) = self.discord_client.clone() {
-            discord_client.lock().clear_activity().map_err(|err| {
-                if !self.error_logged.load(Ordering::Relaxed) {
-                    error!("Failed to clear Discord activity: {}", err);
-                    self.error_logged.store(true, Ordering::Relaxed);
-                }
-                DiscordError::ActivityError(err.to_string())
-            })?;
+            discord_client
+                .lock()
+                .clear_activity_tracked()
+                .map_err(|err| {
+                    if !self.error_logged.load(Ordering::Relaxed) {
+                        error!("Failed to clear Discord activity: {}", err);
+                        self.error_logged.store(true, Ordering::Relaxed);
+                    }
+                    DiscordError::ActivityError(err.to_string())
+                })?;
             self.discord_activity_is_set.store(false, Ordering::Relaxed);
             self.last_published = None;
         }
@@ -1288,6 +1474,7 @@ impl Presence {
 
         if !player_config.allow_streaming && track_url_ref.is_some_and(utils::is_streaming_url) {
             self.artwork.job = None;
+            discord_client.lock().clear_pending();
             info!(
                 "Skipping Discord activity - streaming source blocked for player {}",
                 self.player.identity()
@@ -1446,6 +1633,7 @@ impl Presence {
             }
         }
 
+        let player_identity = self.player.identity().to_string();
         if !self.error_logged.load(Ordering::Relaxed) {
             debug!("Updating Discord activity");
             debug!(
@@ -1475,8 +1663,12 @@ impl Presence {
             playback_state: format!("{playback_status:?}").to_lowercase(),
         };
         tokio::task::spawn_blocking(move || {
+            if cover_for_push.is_none() || player_config.show_icon {
+                warn_if_invalid_icon(&player_config.icon, &player_identity);
+            }
+            let normalized_texts = normalize_activity_texts(&activity_texts);
             let activity = Self::build_activity(&ActivityFraming {
-                texts: &activity_texts,
+                texts: &normalized_texts,
                 timing: show_time.then_some(start_s).flatten().map(|s| (s, end_s)),
                 cover_art_url: cover_for_push.as_deref(),
                 player_config: &player_config,
@@ -1485,7 +1677,7 @@ impl Presence {
             });
             discord_client
                 .lock()
-                .set_activity(activity)
+                .set_activity_tracked(activity)
                 .map_err(|err| DiscordError::ActivityError(err.to_string()))
         })
         .await
@@ -2470,5 +2662,87 @@ mod tests {
         current.art_url = Some("https://example.com/new-cover.jpg".into());
 
         assert!(!track_identity_changed(&previous, &current));
+    }
+
+    #[test]
+    fn normalizes_discord_text_whitespace_single_char_and_limits() {
+        assert_eq!(normalize_discord_text(""), "");
+        assert_eq!(normalize_discord_text("   "), "");
+        assert_eq!(normalize_discord_text("\t\n\r"), "");
+        assert_eq!(normalize_discord_text("\u{00A0}\u{3000}"), "");
+
+        // 1 UTF-16 code unit gets padded to 2.
+        for single in ["4", "A", "愛", "ก"] {
+            let normalized = normalize_discord_text(single);
+            assert!(normalized.starts_with(single), "{normalized:?}");
+            assert_eq!(normalized.encode_utf16().count(), 2, "{normalized:?}");
+        }
+
+        // Single emoji is already 2 UTF-16 code units.
+        assert_eq!(normalize_discord_text("🎵"), "🎵");
+
+        // Exact 128 UTF-16 code units are kept intact.
+        let exact = "a".repeat(128);
+        assert_eq!(normalize_discord_text(&exact), exact);
+        let exact_emoji = "🎵".repeat(64);
+        assert_eq!(normalize_discord_text(&exact_emoji), exact_emoji);
+        let exact_thai = "ก้".repeat(64);
+        assert_eq!(normalize_discord_text(&exact_thai), exact_thai);
+
+        // Over 128 ASCII chars truncates to 127 + ellipsis = 128 UTF-16 units.
+        let over_ascii = normalize_discord_text(&"x".repeat(129));
+        assert_eq!(over_ascii, format!("{}…", "x".repeat(127)));
+        assert_eq!(over_ascii.encode_utf16().count(), 128);
+
+        let way_over = normalize_discord_text(&"y".repeat(500));
+        assert_eq!(way_over.encode_utf16().count(), 128);
+        assert!(way_over.ends_with('…'));
+
+        // Emoji surrogate boundary never splits a code point.
+        let over_emoji = normalize_discord_text(&"🎵".repeat(65));
+        assert!(over_emoji.ends_with('…'));
+        assert!(over_emoji.encode_utf16().count() <= 128);
+        assert_eq!(over_emoji, format!("{}…", "🎵".repeat(63)));
+
+        // ZWJ emoji sequence stays intact.
+        let zwj_family = "👨\u{200D}👩\u{200D}👧";
+        let over_zwj = normalize_discord_text(&format!("{}{}", "a".repeat(125), zwj_family));
+        assert_eq!(over_zwj, format!("{}…", "a".repeat(125)));
+
+        // Thai combining mark is not detached from its base consonant.
+        let over_thai = normalize_discord_text(&format!("{}ก้x", "a".repeat(126)));
+        assert_eq!(over_thai, format!("{}…", "a".repeat(126)));
+        let over_thai_repeat = normalize_discord_text(&"ก้".repeat(65));
+        assert_eq!(over_thai_repeat, format!("{}…", "ก้".repeat(63)));
+    }
+
+    #[test]
+    fn validates_discord_icons() {
+        assert!(invalid_icon_reason("").is_some());
+        assert!(invalid_icon_reason("   ").is_some());
+        assert!(invalid_icon_reason("file:///tmp/icon.png").is_some());
+        assert!(invalid_icon_reason("/usr/share/icons/app.png").is_some());
+        assert!(invalid_icon_reason("data:image/png;base64,AAAA").is_some());
+        assert!(invalid_icon_reason("http://localhost:8080/icon.png").is_some());
+        assert!(invalid_icon_reason("https://example.com/icon.svg").is_some());
+        assert!(invalid_icon_reason("ftp://example.com/icon.png").is_some());
+        assert!(invalid_icon_reason("relative/path.png").is_some());
+        assert!(
+            invalid_icon_reason(&format!("https://example.com/{}.png", "a".repeat(300))).is_some()
+        );
+
+        // Valid URLs (including Wikimedia PNG thumbnails of SVGs and extensionless URLs)
+        // and Discord developer portal asset keys pass.
+        assert_eq!(
+            invalid_icon_reason(
+                "https://upload.wikimedia.org/wikipedia/commons/thumb/e/e6/VLC_Icon.svg/1200px-VLC_Icon.svg.png"
+            ),
+            None
+        );
+        assert_eq!(
+            invalid_icon_reason("https://store-images.s-microsoft.com/image/apps.47778"),
+            None
+        );
+        assert_eq!(invalid_icon_reason("my_app_icon"), None);
     }
 }
