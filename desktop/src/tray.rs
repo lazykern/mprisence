@@ -15,7 +15,7 @@ use mprisence::{dbus_api, service};
 
 use crate::ipc::{self, call_set_player_shown, UnitWatch};
 use crate::model::{PlayerRow, PowerTransition, ServiceConnection, ServiceState};
-use crate::single_instance::{self, TRAY_BUS_NAME};
+use crate::single_instance::{self, TRAY_BUS_NAME, TRAY_IFACE, TRAY_OBJ_PATH};
 
 const SNW_DEST: &str = "org.kde.StatusNotifierWatcher";
 const SNW_PATH: &str = "/StatusNotifierWatcher";
@@ -467,6 +467,15 @@ pub fn run_tray() -> Result<(), String> {
     });
     cr.insert(MENU_PATH, &[menu_iface], ());
 
+    let tx_quit = tx_menu.clone();
+    let own_iface = cr.register(TRAY_IFACE, |b| {
+        b.method("Quit", (), (), move |_, _, (): ()| {
+            let _ = tx_quit.send(TrayAction::Quit);
+            Ok(())
+        });
+    });
+    cr.insert(TRAY_OBJ_PATH, &[own_iface], ());
+
     conn.start_receive(
         MatchRule::new_method_call(),
         Box::new(move |msg, c| {
@@ -581,6 +590,9 @@ pub fn run_tray() -> Result<(), String> {
                     single_instance::spawn_or_activate_window(token.as_deref(), None);
                 }
                 TrayAction::Quit => {
+                    if let Err(err) = crate::system::remove_tray_entry() {
+                        log::warn!("{err}");
+                    }
                     model.lock().unwrap().quit = true;
                 }
             }

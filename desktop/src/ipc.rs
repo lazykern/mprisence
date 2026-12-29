@@ -1,25 +1,27 @@
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use dbus::arg::{AppendAll, ReadAll};
 use dbus::blocking::Connection;
 use dbus::message::{MatchRule, MessageType};
-use mprisence::config::{backup, config_error_with_line, edit::config_path, load_config_from_file};
+use mprisence::config::{config_error_with_line, edit::config_path, load_config_from_file};
 use mprisence::{autostart, dbus_api, service};
 use serde::de::DeserializeOwned;
 
 use crate::model::{
-    BrokenConfig, ConfigFile, PlayerIcons, PlayerRow, PlayersReply, ServiceConnection,
-    ServiceState, SettingsReply,
+    BrokenConfig, ConfigFile, PlayerIcons, PlayerRow, PlayersReply, ServiceConnection, ServiceState,
 };
+use crate::store::{self, Change, Settings, UndoRestore};
+use crate::system;
 
 const BUS_NAME: &str = service::BUS_NAME;
 const STATE_TIMEOUT: Duration = Duration::from_secs(2);
-const LIST_TIMEOUT: Duration = Duration::from_secs(3);
-const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const LIST_TIMEOUT: Duration = Duration::from_secs(3);
+pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const OLDER_GRACE: Duration = Duration::from_secs(5);
 const RECHECK: Duration = Duration::from_secs(5);
 
@@ -57,7 +59,7 @@ impl CallError {
     }
 }
 
-fn call_text<A: AppendAll>(
+pub(crate) fn call_text<A: AppendAll>(
     conn: &Connection,
     method: &str,
     args: A,
@@ -90,16 +92,11 @@ pub fn call_get_players(conn: &Connection) -> Result<Vec<PlayerRow>, CallError> 
     Ok(reply.players)
 }
 
-pub fn call_get_icons(conn: &Connection) -> Result<PlayerIcons, CallError> {
-    let reply: SettingsReply = parse(&call_text(conn, "GetSettings", (), LIST_TIMEOUT)?)?;
-    Ok(PlayerIcons::from_settings(&reply))
-}
-
 pub fn call_set_player_shown(conn: &Connection, id: &str, shown: bool) -> Result<(), CallError> {
     call_text(conn, "SetPlayerShown", (id, shown), WRITE_TIMEOUT).map(|_| ())
 }
 
-fn name_has_owner(conn: &Connection) -> Result<bool, CallError> {
+pub(crate) fn name_has_owner(conn: &Connection) -> Result<bool, CallError> {
     let proxy = conn.with_proxy(
         "org.freedesktop.DBus",
         "/org/freedesktop/DBus",
@@ -126,6 +123,7 @@ pub struct Fetched {
     pub state: Option<ServiceState>,
     pub players: Option<Vec<PlayerRow>>,
     pub icons: Option<PlayerIcons>,
+    pub settings: Option<Settings>,
     pub problem: Option<String>,
     pub retry_in: Option<Duration>,
 }
@@ -189,12 +187,16 @@ fn fetch_running(conn: &Connection, state: ServiceState) -> Fetched {
             )),
         ),
     };
+    let settings = store::read_service(conn).ok();
     Fetched {
         retry_in: problem.is_some().then_some(RECHECK),
         connection: ServiceConnection::Running,
         state: Some(state),
         players,
-        icons: call_get_icons(conn).ok(),
+        icons: settings
+            .as_ref()
+            .map(|s| PlayerIcons::from_entries(s.entries())),
+        settings,
         problem,
     }
 }
@@ -227,26 +229,11 @@ pub fn read_config_file(state: Option<&ServiceState>) -> ConfigFile {
     }
 }
 
-pub fn restore_defaults(conn: &Connection, path: &std::path::Path) -> Result<String, String> {
-    let backup_path = if name_has_owner(conn).map_err(|e| e.message())? {
-        #[derive(serde::Deserialize)]
-        struct Reply {
-            backup_path: Option<String>,
-        }
-        let reply: Reply = call_text(conn, "RestoreDefaults", (), WRITE_TIMEOUT)
-            .and_then(|json| parse(&json))
-            .map_err(|e| e.message())?;
-        reply.backup_path.map(std::path::PathBuf::from)
-    } else {
-        backup::restore_defaults(path)?.backup_path
-    };
-    Ok(match backup_path.as_deref().and_then(|p| p.file_name()) {
-        Some(name) => format!(
-            "Backed up to {} and using defaults.",
-            name.to_string_lossy()
-        ),
-        None => "Using defaults.".to_string(),
-    })
+const FILE_CHECK: Duration = Duration::from_secs(2);
+
+fn file_stamp(path: &std::path::Path) -> Option<(SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
 }
 
 pub fn spawn_reaped(mut command: Command) -> std::io::Result<()> {
@@ -283,7 +270,21 @@ pub enum BackendEvent {
         starting: bool,
         result: Result<String, String>,
     },
-    BackupDone(Result<String, String>),
+    /// `ticket` is the one sent with the write.
+    Written {
+        ticket: u64,
+        result: Result<(), String>,
+    },
+    Restored {
+        result: Result<String, String>,
+        can_undo: bool,
+    },
+    RestoreUndone(Result<(), String>),
+    Startup {
+        login: bool,
+        tray: bool,
+        error: Option<(&'static str, String)>,
+    },
     Error(String),
 }
 
@@ -295,7 +296,12 @@ pub enum BackendCommand {
     StopService,
     RestartService,
     OpenPath(String),
-    BackupAndReset,
+    Write { ticket: u64, changes: Vec<Change> },
+    RestoreDefaults,
+    UndoRestore,
+    ReadStartup,
+    SetLogin(bool),
+    SetTray(bool),
 }
 
 pub fn merge_refreshes(queued: Vec<BackendCommand>) -> (Vec<BackendCommand>, bool) {
@@ -321,6 +327,11 @@ struct Worker {
     events: mpsc::Sender<BackendEvent>,
     wake: Arc<dyn Fn() + Send + Sync>,
     watch: UnitWatch,
+    /// Follows the service's own path, which may differ from this process's.
+    config_path: PathBuf,
+    undo: Option<UndoRestore>,
+    /// What the file looked like at the last read without a service.
+    stamp: Option<(SystemTime, u64)>,
 }
 
 impl Worker {
@@ -338,8 +349,23 @@ impl Worker {
                 ..Default::default()
             },
         };
+        let mut fetched = fetched;
         let retry_in = fetched.retry_in;
         let config = read_config_file(fetched.state.as_ref());
+        self.config_path = PathBuf::from(&config.path);
+        self.stamp = file_stamp(&self.config_path);
+        let unowned = matches!(
+            fetched.connection,
+            ServiceConnection::Stopped
+                | ServiceConnection::Connecting
+                | ServiceConnection::OlderRunning
+        );
+        if unowned {
+            if let Ok(settings) = store::read_file(&self.config_path) {
+                fetched.icons = Some(PlayerIcons::from_entries(settings.entries()));
+                fetched.settings = Some(settings);
+            }
+        }
         self.send(BackendEvent::Snapshot {
             fetched: Box::new(fetched),
             config,
@@ -382,14 +408,51 @@ impl Worker {
                     )));
                 }
             }
-            BackendCommand::BackupAndReset => {
-                let result = match &self.conn {
-                    Some(c) => restore_defaults(c, &config_path()),
+            BackendCommand::Write { ticket, changes } => {
+                let result = store::write(self.conn.as_ref(), &self.config_path, &changes);
+                self.send(BackendEvent::Written { ticket, result });
+            }
+            BackendCommand::RestoreDefaults => {
+                let done = match &self.conn {
+                    Some(c) => store::restore_defaults(c, &self.config_path),
                     None => Err(no_bus()),
                 };
-                self.send(BackendEvent::BackupDone(result));
+                let (result, undo) = match done {
+                    Ok(done) => (Ok(done.message), done.undo),
+                    Err(err) => (Err(err), None),
+                };
+                let can_undo = undo.is_some();
+                self.undo = undo;
+                self.send(BackendEvent::Restored { result, can_undo });
+            }
+            BackendCommand::UndoRestore => {
+                let result = match (&self.conn, self.undo.take()) {
+                    (Some(c), Some(undo)) => store::undo_restore(c, &self.config_path, &undo),
+                    (None, _) => Err(no_bus()),
+                    (_, None) => Err("There is nothing to undo.".to_string()),
+                };
+                self.send(BackendEvent::RestoreUndone(result));
+            }
+            BackendCommand::ReadStartup => self.send_startup(None),
+            BackendCommand::SetLogin(on) => {
+                let error = system::set_login(on).err().map(|e| ("app.login", e));
+                self.send_startup(error);
+            }
+            BackendCommand::SetTray(on) => {
+                let error = system::set_tray(self.conn.as_ref(), on)
+                    .err()
+                    .map(|e| ("app.tray", e));
+                self.send_startup(error);
             }
         }
+    }
+
+    fn send_startup(&self, error: Option<(&'static str, String)>) {
+        self.send(BackendEvent::Startup {
+            login: system::login_enabled(),
+            tray: system::tray_at_login(),
+            error,
+        });
     }
 }
 
@@ -407,19 +470,24 @@ impl BackendClient {
                     events,
                     wake,
                     watch: UnitWatch::default(),
+                    config_path: config_path(),
+                    undo: None,
+                    stamp: None,
                 };
                 let mut retry_in = worker.refresh();
                 loop {
-                    let first = match retry_in {
-                        Some(wait) => match cmd_rx.recv_timeout(wait) {
-                            Ok(cmd) => cmd,
-                            Err(mpsc::RecvTimeoutError::Timeout) => BackendCommand::Refresh,
-                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                        },
-                        None => match cmd_rx.recv() {
-                            Ok(cmd) => cmd,
-                            Err(_) => break,
-                        },
+                    let wait = retry_in.unwrap_or(FILE_CHECK);
+                    let first = match cmd_rx.recv_timeout(wait) {
+                        Ok(cmd) => cmd,
+                        // A hand edit sends no signal while the service is off.
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                            if retry_in.is_none()
+                                && file_stamp(&worker.config_path) == worker.stamp =>
+                        {
+                            continue
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => BackendCommand::Refresh,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     };
                     let queued = std::iter::once(first).chain(cmd_rx.try_iter()).collect();
                     let (commands, refresh) = merge_refreshes(queued);

@@ -37,3 +37,5 @@ wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 
 [dev-dependencies]
 egui_kittest = { version = "0.38.1", features = ["eframe"] }
+tokio = { version = "1.53.1", features = ["rt-multi-thread"] }
+toml = "1.1.6"

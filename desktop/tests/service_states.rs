@@ -1,67 +1,21 @@
 //! Service states over a bus of its own.
 
-use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use dbus::blocking::Connection;
-use dbus::channel::{Channel, MatchingReceiver, Sender};
+use dbus::channel::{MatchingReceiver, Sender};
 use dbus::message::MatchRule;
 use mprisence::service;
+mod common;
+
+use common::Bus;
 use mprisence_desktop::ipc::{self, UnitWatch, OLDER_GRACE};
 use mprisence_desktop::model::ServiceConnection;
 use mprisence_desktop::single_instance::{self, InstanceAcquire};
-
-struct Bus {
-    daemon: Child,
-    address: String,
-    dir: PathBuf,
-}
-
-impl Bus {
-    fn start() -> Self {
-        static BUSES: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "mprisence-bus-{}-{}",
-            std::process::id(),
-            BUSES.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut daemon = Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--print-address"])
-            .arg(format!("--address=unix:path={}/bus", dir.display()))
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("dbus-daemon");
-        let mut address = String::new();
-        BufReader::new(daemon.stdout.take().unwrap())
-            .read_line(&mut address)
-            .unwrap();
-        Self {
-            daemon,
-            address: address.trim().to_owned(),
-            dir,
-        }
-    }
-
-    fn connect(&self) -> Connection {
-        let mut channel = Channel::open_private(&self.address).unwrap();
-        channel.register().unwrap();
-        channel.into()
-    }
-}
-
-impl Drop for Bus {
-    fn drop(&mut self) {
-        let _ = self.daemon.kill();
-        let _ = self.daemon.wait();
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
+use mprisence_desktop::store;
 
 struct Stub(Arc<AtomicBool>, Option<thread::JoinHandle<()>>);
 
@@ -210,7 +164,7 @@ fn defaults_are_restored_by_the_library_only_when_no_service_owns_the_name() {
     std::fs::write(&path, "interval = 1234\n").unwrap();
 
     let stub = Stub::start(&bus, |_| Some("unreadable".into()));
-    assert!(ipc::restore_defaults(&bus.connect(), &path).is_err());
+    assert!(store::restore_defaults(&bus.connect(), &path).is_err());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "interval = 1234\n");
     drop(stub);
 
@@ -220,10 +174,7 @@ fn defaults_are_restored_by_the_library_only_when_no_service_owns_the_name() {
     {
         thread::sleep(Duration::from_millis(20));
     }
-    let message = ipc::restore_defaults(&conn, &path).unwrap();
-    assert!(
-        message.starts_with("Backed up to config.toml.bak-"),
-        "{message}"
-    );
+    let message = store::restore_defaults(&conn, &path).unwrap().message;
+    assert!(message.contains("saved as config.toml.bak-"), "{message}");
     assert!(!std::fs::read_to_string(&path).unwrap().contains("1234"));
 }

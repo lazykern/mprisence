@@ -153,10 +153,13 @@ impl DesktopApp {
                         }
                     }
                 }
-                BackendEvent::BackupDone(res) => match res {
+                BackendEvent::Restored { result, .. } => match result {
                     Ok(msg) => self.view.snapshot.status_message = Some(msg),
                     Err(err) => self.view.snapshot.status_message = Some(err),
                 },
+                BackendEvent::Written { .. }
+                | BackendEvent::RestoreUndone(_)
+                | BackendEvent::Startup { .. } => {}
                 BackendEvent::Error(err) => {
                     self.view.snapshot.status_message = Some(err);
                 }
@@ -196,7 +199,7 @@ impl DesktopApp {
                     self.backend.send(BackendCommand::Refresh);
                 }
                 UiAction::BackupAndUseDefaults => {
-                    self.backend.send(BackendCommand::BackupAndReset);
+                    self.backend.send(BackendCommand::RestoreDefaults);
                 }
                 UiAction::RestartService => {
                     self.view.snapshot.status_message = None;

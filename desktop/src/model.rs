@@ -140,6 +140,14 @@ pub struct SettingValue {
     pub path: Vec<String>,
     pub value: serde_json::Value,
     pub effective: Option<serde_json::Value>,
+    /// Whether config.toml sets it.
+    #[serde(default)]
+    pub modified: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secret: bool,
+    /// Only for secrets, whose value is never sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_set: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -159,8 +167,12 @@ pub struct PlayerIcons(pub std::collections::HashMap<(String, String), PlayerIco
 
 impl PlayerIcons {
     pub fn from_settings(reply: &SettingsReply) -> Self {
+        Self::from_entries(&reply.settings)
+    }
+
+    pub fn from_entries<'a>(entries: impl IntoIterator<Item = &'a SettingValue>) -> Self {
         let mut map = std::collections::HashMap::<(String, String), PlayerIcon>::new();
-        for entry in &reply.settings {
+        for entry in entries {
             let [section, key, field] = entry.path.as_slice() else {
                 continue;
             };

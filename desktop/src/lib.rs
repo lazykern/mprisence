@@ -1,11 +1,14 @@
 pub mod activation;
 pub mod app;
 pub mod bidi;
+pub mod catalog;
 pub mod cover;
 pub mod fonts;
 pub mod ipc;
 pub mod model;
 pub mod portal;
 pub mod single_instance;
+pub mod store;
+pub mod system;
 pub mod theme;
 pub mod tray;
