@@ -1,12 +1,19 @@
+pub mod card;
+pub mod forms;
+pub mod players;
+mod rows;
+pub mod search;
+mod settings;
 mod status;
 mod view;
 
-pub use view::View;
+pub use view::{Tab, View};
 
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
+use self::forms::{Saved, Undo};
 use dbus::blocking::Connection;
 use egui::{Context, Ui};
 
@@ -16,6 +23,9 @@ use crate::model::{
 };
 use crate::portal::{read_initial_theme, PortalEvent, PortalWatcher};
 use crate::single_instance::InstanceGuard;
+use crate::store;
+
+const BROWSER_HELP_URL: &str = "https://github.com/lazykern/mprisence#bridge--extension";
 
 fn tray_note_marker() -> Option<PathBuf> {
     let state = std::env::var_os("XDG_STATE_HOME")
@@ -46,6 +56,7 @@ impl DesktopApp {
             Arc::new(move || c.request_repaint())
         };
         let backend = BackendClient::spawn(backend_tx, wake_b);
+        backend.send(BackendCommand::ReadStartup);
 
         let (portal_tx, portal_rx) = mpsc::channel();
         let wake_p = {
@@ -93,7 +104,11 @@ impl DesktopApp {
             match ev {
                 PortalEvent::Theme(scheme) => self.view.snapshot.theme = scheme,
                 PortalEvent::Tray(tray) => self.view.snapshot.tray = tray,
-                PortalEvent::TrayRunning(running) => self.view.snapshot.tray_running = running,
+                PortalEvent::TrayRunning(running) => {
+                    self.view.snapshot.tray_running = running;
+                    // Its menu can also remove it from login.
+                    self.backend.send(BackendCommand::ReadStartup);
+                }
             }
         }
 
@@ -116,6 +131,11 @@ impl DesktopApp {
                         s.icons = icons;
                     }
                     s.problem = fetched.problem;
+                    if let Some(settings) = fetched.settings {
+                        s.settings = Some(settings);
+                        self.view.forms.refreshed();
+                    }
+                    let s = &mut self.view.snapshot;
                     s.config = config;
                     if let Some(tr) = s.transition {
                         let done = match tr {
@@ -134,6 +154,7 @@ impl DesktopApp {
                     }
                 }
                 BackendEvent::PowerDone { starting, result } => {
+                    self.view.forms.service_restarted();
                     let s = &mut self.view.snapshot;
                     s.transition = None;
                     match result {
@@ -153,13 +174,30 @@ impl DesktopApp {
                         }
                     }
                 }
-                BackendEvent::Restored { result, .. } => match result {
-                    Ok(msg) => self.view.snapshot.status_message = Some(msg),
-                    Err(err) => self.view.snapshot.status_message = Some(err),
-                },
-                BackendEvent::Written { .. }
-                | BackendEvent::RestoreUndone(_)
-                | BackendEvent::Startup { .. } => {}
+                BackendEvent::Restored { result, can_undo } => {
+                    self.view.snapshot.status_message = None;
+                    self.view.forms.restored(result, can_undo);
+                }
+                BackendEvent::RestoreUndone(result) => {
+                    let message = match result {
+                        Ok(()) => "Undone".to_string(),
+                        Err(err) => err,
+                    };
+                    self.view.forms.saved = Some(Saved {
+                        text: message,
+                        undo: Undo::None,
+                    });
+                }
+                BackendEvent::Written { ticket, result } => {
+                    self.view.forms.written(ticket, result);
+                }
+                BackendEvent::Startup { login, tray, error } => {
+                    self.view.snapshot.login = Some(login);
+                    self.view.snapshot.tray_wanted = tray;
+                    if let Some((setting, reason)) = error {
+                        self.view.forms.errors.insert(store::key(setting), reason);
+                    }
+                }
                 BackendEvent::Error(err) => {
                     self.view.snapshot.status_message = Some(err);
                 }
@@ -218,6 +256,22 @@ impl DesktopApp {
                         }
                     }
                 }
+                UiAction::Write { ticket, changes } => {
+                    self.backend.send(BackendCommand::Write { ticket, changes });
+                }
+                UiAction::RestoreDefaults => {
+                    self.backend.send(BackendCommand::RestoreDefaults);
+                }
+                UiAction::UndoRestore => self.backend.send(BackendCommand::UndoRestore),
+                UiAction::SetLogin(on) => self.backend.send(BackendCommand::SetLogin(on)),
+                UiAction::SetTray(on) => self.backend.send(BackendCommand::SetTray(on)),
+                UiAction::ReadStartup => self.backend.send(BackendCommand::ReadStartup),
+                UiAction::OpenBrowserHelp => {
+                    self.backend
+                        .send(BackendCommand::OpenPath(BROWSER_HELP_URL.to_string()));
+                }
+                UiAction::Players(action) => match action {},
+                UiAction::Card(action) => match action {},
                 UiAction::OpenExtensionUrl => {
                     self.backend
                         .send(BackendCommand::OpenPath(EXTENSION_URL.to_string()));

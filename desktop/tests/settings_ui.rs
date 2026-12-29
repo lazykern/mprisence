@@ -1,0 +1,373 @@
+//! The Settings page and the search, driven the way a person would.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Instant;
+
+use egui::accesskit::Role;
+use egui::{Key, Modifiers};
+use egui_kittest::kittest::{NodeT, Queryable};
+use egui_kittest::Harness;
+use mprisence_desktop::app::{Tab, View};
+use mprisence_desktop::model::{AppSnapshot, ServiceConnection, ServiceState, UiAction};
+use mprisence_desktop::store::{key, read_file, Change, Settings};
+use serde_json::json;
+
+fn settings_from(text: &str) -> Settings {
+    static FILES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = FILES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "mprisence-settings-ui-{}-{n}.toml",
+        std::process::id()
+    ));
+    std::fs::write(&path, text).unwrap();
+    let settings = read_file(&path);
+    std::fs::remove_file(&path).unwrap();
+    settings.unwrap()
+}
+
+fn snapshot(text: &str) -> AppSnapshot {
+    let mut snap = AppSnapshot {
+        connection: ServiceConnection::Running,
+        state: Some(ServiceState {
+            format: 1,
+            config_writable: true,
+            discord_connected: true,
+            ..Default::default()
+        }),
+        settings: Some(settings_from(text)),
+        login: Some(false),
+        ..Default::default()
+    };
+    snap.config.path = "/home/user/.config/mprisence/config.toml".into();
+    snap
+}
+
+type Actions = Rc<RefCell<Vec<UiAction>>>;
+
+fn page(snap: AppSnapshot, tab: Tab) -> (Harness<'static, View>, Actions) {
+    let mut view = View::new(snap);
+    view.tab = tab;
+    let actions = Actions::default();
+    let recorded = actions.clone();
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(700.0, 2400.0))
+        .build_ui_state(
+            move |ui, view: &mut View| {
+                ui.ctx()
+                    .set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+                recorded.borrow_mut().extend(view.show(ui, Instant::now()));
+            },
+            view,
+        );
+    harness.run();
+    (harness, actions)
+}
+
+fn writes(actions: &Actions) -> Vec<(u64, Vec<Change>)> {
+    actions
+        .borrow()
+        .iter()
+        .filter_map(|a| match a {
+            UiAction::Write { ticket, changes } => Some((*ticket, changes.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn search(harness: &mut Harness<'static, View>, words: &str) {
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::F);
+    harness.run();
+    harness
+        .get_by_label("Find a player or setting")
+        .type_text(words);
+    harness.run();
+}
+
+const ALL_TIMES: &str = "interval = 1500\n";
+
+#[test]
+fn tabs_work_from_the_keyboard() {
+    let (mut harness, _) = page(snapshot(""), Tab::Status);
+    harness.get_by_role_and_label(Role::Tab, "Settings").focus();
+    harness.run();
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert_eq!(harness.state().tab, Tab::Settings);
+    harness.get_by_label("General");
+    harness.get_by_role_and_label(Role::Tab, "Players").focus();
+    harness.run();
+    harness.key_press(Key::Space);
+    harness.run();
+    assert_eq!(harness.state().tab, Tab::Players);
+    assert!(harness.query_by_label("General").is_none());
+}
+
+#[test]
+fn the_page_has_every_setting_it_is_the_home_of() {
+    let (harness, _) = page(snapshot(""), Tab::Settings);
+    for name in [
+        "Start mprisence at login",
+        "Show a tray icon",
+        "Hide new players until I turn them on",
+        "Detect websites",
+        "Shrink covers to fit 512 × 512 before upload",
+        "Update as soon as something changes",
+    ] {
+        harness.get_by_role_and_label(Role::CheckBox, name);
+    }
+    for name in [
+        "Open the settings file",
+        "Restore defaults",
+        "Set up the browser extension",
+        "Cover sources",
+        "Every player",
+        "Add to Allowed players",
+        "Add to Names of cover files",
+    ] {
+        harness.get_by_role_and_label(Role::Button, name);
+    }
+    for name in [
+        "Look for covers up to",
+        "Space for saved covers",
+        "Keep at most",
+        "Check saved covers after",
+        "Also check every",
+    ] {
+        harness.get_by_role_and_label(Role::TextInput, name);
+    }
+    assert!(harness.query_by_label("Check every").is_none());
+}
+
+#[test]
+fn a_checkbox_writes_and_holds_the_new_value_until_the_next_read() {
+    let (mut harness, actions) = page(snapshot(""), Tab::Settings);
+    harness
+        .get_by_role_and_label(Role::CheckBox, "Detect websites")
+        .click();
+    harness.run();
+    let sent = writes(&actions);
+    assert_eq!(
+        sent[0].1,
+        vec![Change::set(&key("web_player_enabled"), false)]
+    );
+    let shown = |harness: &Harness<'static, View>| {
+        harness
+            .get_by_role_and_label(Role::CheckBox, "Detect websites")
+            .accesskit_node()
+            .toggled()
+    };
+    assert_eq!(shown(&harness), Some(egui::accesskit::Toggled::False));
+    harness.state_mut().forms.written(sent[0].0, Ok(()));
+    harness.run();
+    assert_eq!(shown(&harness), Some(egui::accesskit::Toggled::False));
+    harness.get_by_label("Setting changed");
+    harness.get_by_role_and_label(Role::Button, "Undo").click();
+    harness.run();
+    assert_eq!(
+        writes(&actions)[1].1,
+        vec![Change::reset(&key("web_player_enabled"))]
+    );
+}
+
+#[test]
+fn a_refused_write_keeps_what_was_typed_and_says_why() {
+    let (mut harness, actions) = page(snapshot(ALL_TIMES), Tab::Settings);
+    let field = "Space for saved covers";
+    let input = harness.get_by_role_and_label(Role::TextInput, field);
+    input.focus();
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    harness
+        .get_by_role_and_label(Role::TextInput, field)
+        .type_text("64");
+    harness.run();
+    harness.key_press(Key::Enter);
+    harness.run();
+    let sent = writes(&actions);
+    assert_eq!(
+        sent[0].1,
+        vec![Change::set(&key("cover.cache.max_size_mb"), 64)]
+    );
+    harness
+        .state_mut()
+        .forms
+        .written(sent[0].0, Err("The disk is full.".into()));
+    harness.run();
+    harness.get_by_label("The disk is full.");
+    let value = harness
+        .get_by_role_and_label(Role::TextInput, field)
+        .accesskit_node()
+        .value();
+    assert_eq!(value.as_deref(), Some("64"));
+}
+
+#[test]
+fn a_change_from_outside_shows_but_leaves_unsaved_text_alone() {
+    let (mut harness, actions) = page(snapshot(""), Tab::Settings);
+    search(&mut harness, "first line");
+    let field = harness.get_by_role_and_label(Role::MultilineTextInput, "First line");
+    field.focus();
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    harness
+        .get_by_role_and_label(Role::MultilineTextInput, "First line")
+        .type_text("mine");
+    harness.run();
+
+    harness.state_mut().snapshot.settings = Some(settings_from(
+        "[template]\ndetails = \"theirs\"\nstate = \"also theirs\"\n",
+    ));
+    harness.run();
+    let shown = harness
+        .get_by_role_and_label(Role::MultilineTextInput, "First line")
+        .accesskit_node()
+        .value();
+    assert_eq!(shown.as_deref(), Some("mine"));
+    assert!(writes(&actions).is_empty());
+
+    harness
+        .get_by_role_and_label(Role::Button, "Cancel First line")
+        .click();
+    harness.run();
+    let shown = harness
+        .get_by_role_and_label(Role::MultilineTextInput, "First line")
+        .accesskit_node()
+        .value();
+    assert_eq!(shown.as_deref(), Some("theirs"));
+}
+
+#[test]
+fn search_finds_the_setting_of_one_player_and_changes_it_there() {
+    let (mut harness, actions) = page(snapshot(""), Tab::Status);
+    search(&mut harness, "vlc icon");
+    harness.get_by_label("Settings for one player");
+    let toggle = "VLC Media Player: Show the player icon on covers";
+    harness
+        .get_by_role_and_label(Role::CheckBox, toggle)
+        .click();
+    harness.run();
+    assert_eq!(
+        writes(&actions)[0].1,
+        vec![Change::set(&key("player.vlc.show_icon"), true)]
+    );
+    harness.get_by_role_and_label(Role::TextInput, "VLC Media Player: Player icon");
+}
+
+#[test]
+fn search_reaches_settings_whose_page_is_not_built() {
+    for (words, role, name) in [
+        ("cover sources", Role::CheckBox, "ImgBB"),
+        ("imgbb key", Role::Button, "Add ImgBB key"),
+        ("otherwise", Role::ComboBox, "Otherwise say"),
+        (
+            "every website page title",
+            Role::TextInput,
+            "Every website: Page title",
+        ),
+    ] {
+        let (mut harness, _) = page(snapshot(""), Tab::Status);
+        search(&mut harness, words);
+        if words.starts_with("every website") {
+            assert!(harness.query_by_role_and_label(role, name).is_none());
+            continue;
+        }
+        harness.get_by_role_and_label(role, name);
+    }
+    let (mut harness, _) = page(snapshot(""), Tab::Status);
+    search(&mut harness, "zzzz");
+    harness.get_by_label("Nothing matches “zzzz”.");
+    harness.key_press(Key::Escape);
+    harness.run();
+    assert!(!harness.state().search.open);
+}
+
+#[test]
+fn provider_order_is_written_as_one_list() {
+    let (mut harness, actions) = page(snapshot(""), Tab::Status);
+    search(&mut harness, "cover sources");
+    harness
+        .get_by_role_and_label(Role::Button, "Try MusicBrainz earlier")
+        .click();
+    harness.run();
+    assert_eq!(
+        writes(&actions)[0].1,
+        vec![Change::set(
+            &key("cover.provider.provider"),
+            json!(["musicbrainz", "catbox"])
+        )]
+    );
+}
+
+#[test]
+fn a_read_only_file_greys_the_settings_but_not_login_or_tray() {
+    let mut snap = snapshot("");
+    snap.config.writable = false;
+    snap.state.as_mut().unwrap().config_writable = false;
+    let (harness, _) = page(snap, Tab::Settings);
+    let disabled = |role, name| {
+        harness
+            .get_by_role_and_label(role, name)
+            .accesskit_node()
+            .is_disabled()
+    };
+    assert!(disabled(Role::CheckBox, "Detect websites"));
+    assert!(disabled(Role::TextInput, "Keep at most"));
+    assert!(disabled(Role::Button, "Restore defaults"));
+    assert!(!disabled(Role::CheckBox, "Start mprisence at login"));
+    assert!(!disabled(Role::CheckBox, "Show a tray icon"));
+}
+
+#[test]
+fn defaults_are_restored_only_after_the_question() {
+    let (mut harness, actions) = page(snapshot(ALL_TIMES), Tab::Settings);
+    harness
+        .get_by_role_and_label(Role::Button, "Restore defaults")
+        .click();
+    harness.run();
+    assert!(!actions.borrow().contains(&UiAction::RestoreDefaults));
+    harness
+        .get_by_role_and_label(Role::Button, "Yes, restore defaults")
+        .click();
+    harness.run();
+    assert!(actions.borrow().contains(&UiAction::RestoreDefaults));
+    harness
+        .state_mut()
+        .forms
+        .restored(Ok("Defaults restored.".into()), true);
+    harness.run();
+    harness.get_by_role_and_label(Role::Button, "Undo").click();
+    harness.run();
+    assert!(actions.borrow().contains(&UiAction::UndoRestore));
+}
+
+#[test]
+fn login_and_tray_are_asked_for_not_written_to_the_file() {
+    let (mut harness, actions) = page(snapshot(""), Tab::Settings);
+    harness
+        .get_by_role_and_label(Role::CheckBox, "Start mprisence at login")
+        .click();
+    harness
+        .get_by_role_and_label(Role::CheckBox, "Show a tray icon")
+        .click();
+    harness.run();
+    let asked = actions.borrow();
+    assert!(asked.contains(&UiAction::SetLogin(true)));
+    assert!(asked.contains(&UiAction::SetTray(true)));
+    drop(asked);
+    assert!(writes(&actions).is_empty());
+}
+
+#[test]
+fn a_change_to_how_it_updates_offers_a_restart() {
+    let (mut harness, actions) = page(snapshot(""), Tab::Settings);
+    assert!(harness.query_by_label("Restart mprisence").is_none());
+    harness.state_mut().snapshot.settings = Some(settings_from("event_driven = false\n"));
+    harness.run();
+    harness.get_by_role_and_label(Role::TextInput, "Check every");
+    harness
+        .get_by_role_and_label(Role::Button, "Restart mprisence")
+        .click();
+    harness.run();
+    assert!(actions.borrow().contains(&UiAction::RestartService));
+}

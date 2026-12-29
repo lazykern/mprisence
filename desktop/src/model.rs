@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::time::Instant;
 
+use crate::store::{Change, Settings};
 use serde::{Deserialize, Serialize};
 
 pub const EXTENSION_URL: &str = "https://extensions.gnome.org/extension/615/appindicator-support/";
@@ -246,6 +247,9 @@ pub struct AppSnapshot {
     pub state_fetched_at: Option<Instant>,
     pub players: Vec<PlayerRow>,
     pub icons: PlayerIcons,
+    pub settings: Option<Settings>,
+    /// Whether mprisence starts at login, once read.
+    pub login: Option<bool>,
     pub config: ConfigFile,
     pub problem: Option<String>,
     pub status_message: Option<String>,
@@ -266,6 +270,8 @@ impl Default for AppSnapshot {
             state_fetched_at: None,
             players: Vec::new(),
             icons: PlayerIcons::default(),
+            settings: None,
+            login: None,
             config: ConfigFile {
                 path: mprisence::config::edit::config_path().display().to_string(),
                 writable: true,
@@ -396,13 +402,29 @@ pub enum RowStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiAction {
     TogglePower(bool),
-    TogglePlayer { id: String, shown: bool },
+    TogglePlayer {
+        id: String,
+        shown: bool,
+    },
     OpenConfigFile,
     RecheckConfig,
     BackupAndUseDefaults,
     OpenExtensionUrl,
     CloseTrayNote,
     RestartService,
+    /// `ticket` comes back with the result.
+    Write {
+        ticket: u64,
+        changes: Vec<Change>,
+    },
+    RestoreDefaults,
+    UndoRestore,
+    SetLogin(bool),
+    SetTray(bool),
+    ReadStartup,
+    OpenBrowserHelp,
+    Players(crate::app::players::Action),
+    Card(crate::app::card::Action),
 }
 
 pub fn activity_verb(activity_type: &str) -> &'static str {

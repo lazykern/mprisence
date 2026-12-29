@@ -1,0 +1,138 @@
+//! The Settings page.
+
+use egui::{RichText, Ui};
+
+use super::rows::{label_width, Rows};
+use crate::catalog::{Home, Kind, SETTINGS};
+use crate::controls;
+use crate::model::UiAction;
+use crate::store::key;
+use crate::theme::{self, SPACE_12, SPACE_4, SPACE_8};
+
+const WIDTH: f32 = 640.0;
+
+fn section(ui: &mut Ui, rows: &Rows, title: &str, first: bool) {
+    if !first {
+        ui.add_space(SPACE_12 + SPACE_8);
+    }
+    theme::heading(ui, title, &rows.p);
+    ui.add_space(SPACE_4);
+}
+
+/// Words on the left, buttons on the right.
+fn labelled(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
+    ui.horizontal_top(|ui| {
+        let width = label_width(ui);
+        ui.allocate_ui_with_layout(
+            egui::Vec2::new(width, 28.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_width(width);
+                ui.label(label);
+            },
+        );
+        ui.vertical(|ui| ui.horizontal_wrapped(add));
+    });
+    ui.add_space(SPACE_4);
+}
+
+fn row(ui: &mut Ui, rows: &mut Rows, dotted: &str) {
+    if let Some(setting) = SETTINGS.iter().find(|s| s.key == dotted) {
+        rows.row(ui, setting, &key(dotted), setting.label);
+    }
+}
+
+/// Returns words to search for when a button leads to a page not built yet.
+pub fn show(ui: &mut Ui, rows: &mut Rows) -> Option<&'static str> {
+    let mut search = None;
+    ui.set_max_width(WIDTH);
+    ui.spacing_mut().item_spacing = egui::Vec2::new(SPACE_8, SPACE_4);
+    let p = rows.p;
+
+    section(ui, rows, "General", true);
+    row(ui, rows, "app.login");
+    row(ui, rows, "app.tray");
+    rows.file_row(ui);
+    if let Some(restore) = SETTINGS.iter().find(|s| s.kind == Kind::Restore) {
+        labelled(ui, "All settings", |ui| {
+            ui.vertical(|ui| {
+                let path = key(restore.key);
+                rows.control(ui, restore, &path, restore.label);
+                if let Some(error) = rows.forms.errors.get(&path) {
+                    controls::error_line(ui, error, &p);
+                }
+            });
+        });
+    }
+
+    section(ui, rows, "Card", false);
+    labelled(ui, "Text", |ui| {
+        for (label, words) in [
+            ("First line", "first line"),
+            ("Second line", "second line"),
+            ("Third line", "third line"),
+        ] {
+            if controls::button(ui, label, &format!("Text: {label}"), true, &p) {
+                search = Some(words);
+            }
+        }
+    });
+    labelled(ui, "Cover", |ui| {
+        if controls::button(ui, "Cover sources", "Cover sources", true, &p) {
+            search = Some("cover");
+        }
+    });
+
+    section(ui, rows, "Players and websites", false);
+    row(ui, rows, "player.default.ignore_unmatched");
+    row(ui, rows, "web_player_enabled");
+    row(ui, rows, "allowed_players");
+    labelled(ui, "Defaults", |ui| {
+        for (label, words) in [
+            ("Every player", "every player"),
+            ("Every website", "every website"),
+        ] {
+            if controls::button(ui, label, label, true, &p) {
+                search = Some(words);
+            }
+        }
+    });
+    labelled(ui, "Browser extension", |ui| {
+        ui.vertical(|ui| {
+            if controls::button(ui, "Set up", "Set up the browser extension", true, &p) {
+                rows.actions.push(UiAction::OpenBrowserHelp);
+            }
+            ui.add(
+                egui::Label::new(
+                    RichText::new("Helps when a website is missing or shows the wrong title.")
+                        .font(theme::font_regular(13.0))
+                        .color(p.dim),
+                )
+                .wrap(),
+            );
+        });
+    });
+
+    section(ui, rows, "Cover files", false);
+    for setting in SETTINGS.iter().filter(|s| s.home == Home::CoverFiles) {
+        rows.row(ui, setting, &key(setting.key), setting.label);
+    }
+
+    section(ui, rows, "Updates", false);
+    row(ui, rows, "event_driven");
+    let events = rows
+        .snapshot
+        .settings
+        .as_ref()
+        .is_none_or(|s| rows.forms.value(s, &key("event_driven")) != false);
+    row(
+        ui,
+        rows,
+        if events {
+            "fallback_poll_interval"
+        } else {
+            "interval"
+        },
+    );
+    search
+}

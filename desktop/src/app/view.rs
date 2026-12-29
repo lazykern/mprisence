@@ -2,10 +2,17 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use egui::{
-    Align, Align2, CentralPanel, CornerRadius, Frame, Layout, Margin, Panel, Pos2, Rect, RichText,
-    Role, ScrollArea, Sense, Ui, UiBuilder, Vec2,
+    Align, Align2, CentralPanel, CornerRadius, Frame, Id, Key, Layout, Margin, Modifiers, Panel,
+    Pos2, Rect, Response, RichText, Role, ScrollArea, Sense, TextEdit, Ui, UiBuilder, Vec2,
 };
 
+use super::card::CardEditor;
+use super::forms::{Forms, Undo};
+use super::players::PlayersPage;
+use super::rows::Rows;
+use super::search::{self, Search};
+use super::settings;
+use crate::controls::{self, Mark};
 use crate::cover::CoverCache;
 use crate::model::{shorten_home, AppSnapshot, ServiceConnection, TrayStatus, UiAction};
 use crate::theme::{self, Palette, SPACE_12, SPACE_4, SPACE_8};
@@ -18,8 +25,29 @@ pub struct View {
     pub snapshot: AppSnapshot,
     pub selected_player: Option<String>,
     pub cover_cache: CoverCache,
+    pub tab: Tab,
+    pub search: Search,
+    pub forms: Forms,
+    pub players: PlayersPage,
+    pub card: CardEditor,
     /// Where the last frame put the things that have to line up.
     pub layout: BTreeMap<String, Rect>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Tab {
+    #[default]
+    Status,
+    Players,
+    Settings,
+}
+
+impl Tab {
+    pub const ALL: [(Tab, &'static str); 3] = [
+        (Tab::Status, "Status"),
+        (Tab::Players, "Players"),
+        (Tab::Settings, "Settings"),
+    ];
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +68,11 @@ impl View {
             snapshot,
             selected_player: None,
             cover_cache: CoverCache::default(),
+            tab: Tab::default(),
+            search: Search::default(),
+            forms: Forms::default(),
+            players: PlayersPage::default(),
+            card: CardEditor::default(),
             layout: BTreeMap::new(),
         }
     }
@@ -102,35 +135,26 @@ impl View {
                 ui.set_min_width(ui.available_width());
             });
 
+        self.forms.observe_mode(&self.snapshot);
         self.draw_notices(ui, edge, &palette, &mut actions);
 
-        let idle = self.idle();
+        let status = self.tab == Tab::Status && !self.search.open;
+        let idle = self.idle().filter(|_| status);
         let footer = self.snapshot.status_message.clone().or_else(|| {
             (idle != Some(Idle::NoList))
                 .then(|| self.snapshot.problem.clone())
                 .flatten()
         });
-        if let Some(msg) = footer {
-            Panel::bottom("footer")
-                .frame(
-                    Frame::new()
-                        .fill(palette.bg)
-                        .inner_margin(Margin::symmetric(edge as i8, SPACE_8 as i8)),
-                )
-                .show_separator_line(true)
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(msg)
-                            .font(theme::font_regular(13.0))
-                            .color(palette.dim),
-                    );
-                });
-        }
+        self.draw_footer(ui, footer, edge, &palette, &mut actions);
 
         CentralPanel::default()
             .frame(Frame::new().fill(palette.bg))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
+                if !status {
+                    self.draw_page(ui, edge, &palette, &mut actions);
+                    return;
+                }
                 if let Some(idle) = idle {
                     draw_idle(ui, idle, edge, &palette, &mut actions);
                     return;
@@ -200,51 +224,202 @@ impl View {
     }
 
     fn draw_header(&mut self, ui: &mut Ui, p: &Palette, actions: &mut Vec<UiAction>) {
+        let width = ui.ctx().content_rect().width();
+        let narrow = width <= 560.0;
+        // A narrow window gives the whole header to the search while it is open.
+        let crowded = narrow && self.search.open;
         ui.horizontal(|ui| {
             ui.set_min_height(HEADING_ROW);
             ui.set_width(ui.available_width());
 
-            // Players and Settings tabs come later.
-            let tab_font = theme::font_regular(14.0);
-            let galley = ui
-                .painter()
-                .layout_no_wrap("Status".to_owned(), tab_font.clone(), p.ink);
-            let tab_size = Vec2::new(galley.size().x + 2.0 * SPACE_12, HEADING_ROW);
-            let (tab_rect, tab_resp) = ui.allocate_exact_size(tab_size, Sense::hover());
-            self.mark("tab", tab_rect);
-            ui.painter()
-                .rect_filled(tab_rect, CornerRadius::same(4), p.sel);
-            ui.painter().text(
-                tab_rect.center(),
-                Align2::CENTER_CENTER,
-                "Status",
-                tab_font,
-                p.ink,
-            );
-            tab_resp.widget_info(|| egui::WidgetInfo::selected(Role::Tab, true, true, "Status"));
-            ui.ctx().accesskit_node_builder(tab_resp.id, |node| {
-                node.set_label("Status");
-            });
+            if !crowded {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (tab, label) in Tab::ALL {
+                    let chosen = self.tab == tab && !self.search.open;
+                    let resp = draw_tab(ui, label, chosen, narrow, p);
+                    if tab == Tab::Status {
+                        self.mark("tab", resp.rect);
+                    }
+                    if resp.clicked() {
+                        self.open_tab(tab, actions);
+                    }
+                }
+                ui.spacing_mut().item_spacing.x = SPACE_8;
+                ui.add_space(SPACE_4);
+            }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = SPACE_8;
-                let on = self.snapshot.connection.is_on();
-                let enabled = self.snapshot.transition.is_none()
-                    && !self.snapshot.is_broken_stopped()
-                    && self.snapshot.connection != ServiceConnection::Connecting;
-                let label = self.snapshot.power_label();
-                let resp = theme::switch(ui, on, enabled, "Show on Discord", p);
-                self.mark("switch", resp.rect);
-                if resp.changed() {
-                    actions.push(UiAction::TogglePower(!on));
+                if !crowded {
+                    let on = self.snapshot.connection.is_on();
+                    let enabled = self.snapshot.transition.is_none()
+                        && !self.snapshot.is_broken_stopped()
+                        && self.snapshot.connection != ServiceConnection::Connecting;
+                    let label = self.snapshot.power_label();
+                    let resp = theme::switch(ui, on, enabled, "Show on Discord", p);
+                    self.mark("switch", resp.rect);
+                    if resp.changed() {
+                        actions.push(UiAction::TogglePower(!on));
+                    }
+                    ui.label(
+                        RichText::new(label)
+                            .font(theme::font_regular(14.0))
+                            .color(if enabled { p.ink } else { p.dim }),
+                    );
+                    ui.add_space(SPACE_4);
                 }
-                ui.label(
-                    RichText::new(label)
-                        .font(theme::font_regular(14.0))
-                        .color(if enabled { p.ink } else { p.dim }),
-                );
+                self.draw_search_field(ui, narrow, p, actions);
             });
         });
+    }
+
+    fn draw_search_field(
+        &mut self,
+        ui: &mut Ui,
+        narrow: bool,
+        p: &Palette,
+        actions: &mut Vec<UiAction>,
+    ) {
+        let id = Id::unique("search");
+        if self.search.open && controls::mark_button(ui, Mark::Remove, "Close search", true, p) {
+            self.search.close();
+            ui.memory_mut(|m| m.surrender_focus(id));
+        }
+        let wanted = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F));
+        let hint = if narrow && !self.search.open {
+            "Search"
+        } else {
+            "Find a player or setting"
+        };
+        let field = ui.add(
+            TextEdit::singleline(&mut self.search.text)
+                .id(id)
+                .hint_text(hint)
+                .desired_width(ui.available_width().min(380.0))
+                .margin(Margin::symmetric(6, 4)),
+        );
+        controls::named(ui, &field, "Find a player or setting");
+        self.mark("search", field.rect);
+        if wanted {
+            field.request_focus();
+        }
+        if (field.gained_focus() || field.changed()) && !self.search.open {
+            self.search.open = true;
+            actions.push(UiAction::ReadStartup);
+        }
+        if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+            self.search.close();
+        }
+    }
+
+    pub fn open_tab(&mut self, tab: Tab, actions: &mut Vec<UiAction>) {
+        self.tab = tab;
+        self.search.close();
+        self.forms.ask = None;
+        self.forms.open_secret = None;
+        if tab == Tab::Settings {
+            actions.push(UiAction::ReadStartup);
+        }
+    }
+
+    /// Search results, Players and Settings: one scrolling column.
+    fn draw_page(&mut self, ui: &mut Ui, edge: f32, p: &Palette, actions: &mut Vec<UiAction>) {
+        let salt = if self.search.open {
+            "search_scroll"
+        } else if self.tab == Tab::Settings {
+            "settings_scroll"
+        } else {
+            "players_scroll"
+        };
+        ScrollArea::vertical()
+            .id_salt(salt)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let margin = Margin::symmetric(edge as i8, SPACE_12 as i8);
+                Frame::new().inner_margin(margin).show(ui, |ui| {
+                    if !self.search.open && self.tab == Tab::Players {
+                        let asked = self.players.show(ui, p);
+                        actions.extend(asked.into_iter().map(UiAction::Players));
+                        return;
+                    }
+                    let mut rows = Rows {
+                        forms: &mut self.forms,
+                        snapshot: &self.snapshot,
+                        p: *p,
+                        actions,
+                    };
+                    if self.search.open {
+                        if search::show(ui, &mut rows, &mut self.search) {
+                            self.open_tab(Tab::Settings, actions);
+                        }
+                    } else if let Some(words) = settings::show(ui, &mut rows) {
+                        self.search.start(words);
+                    }
+                });
+            });
+    }
+
+    fn draw_footer(
+        &mut self,
+        root_ui: &mut Ui,
+        message: Option<String>,
+        edge: f32,
+        p: &Palette,
+        actions: &mut Vec<UiAction>,
+    ) {
+        let restart = self.forms.restart_needed(&self.snapshot);
+        let saved = self.forms.saved.clone();
+        if message.is_none() && !restart && saved.is_none() {
+            return;
+        }
+        Panel::bottom("footer")
+            .frame(
+                Frame::new()
+                    .fill(p.bg)
+                    .inner_margin(Margin::symmetric(edge as i8, SPACE_8 as i8)),
+            )
+            .show_separator_line(true)
+            .show(root_ui, |ui| {
+                let small = |text: &str| {
+                    RichText::new(text)
+                        .font(theme::font_regular(13.0))
+                        .color(p.dim)
+                };
+                if let Some(message) = message {
+                    ui.label(small(&message));
+                }
+                if !restart && saved.is_none() {
+                    return;
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if restart {
+                        ui.label("Restart mprisence to change how it updates.");
+                        if controls::button(ui, "Restart", "Restart mprisence", true, p) {
+                            actions.push(UiAction::RestartService);
+                        }
+                    }
+                    if let Some(saved) = saved {
+                        ui.label(small(&saved.text));
+                        if saved.undo != Undo::None && controls::button(ui, "Undo", "Undo", true, p)
+                        {
+                            self.undo(saved.undo, actions);
+                        }
+                    }
+                });
+            });
+    }
+
+    fn undo(&mut self, undo: Undo, actions: &mut Vec<UiAction>) {
+        self.forms.saved = None;
+        match undo {
+            Undo::None => {}
+            Undo::Restore => actions.push(UiAction::UndoRestore),
+            Undo::Changes(changes) => {
+                if let Some(settings) = self.snapshot.settings.as_ref() {
+                    actions.push(self.forms.submit(settings, changes, "Undone", false));
+                }
+            }
+        }
     }
 
     fn draw_notices(
@@ -409,6 +584,32 @@ fn notice_with_buttons(
             }
         }
     });
+}
+
+fn draw_tab(ui: &mut Ui, label: &str, chosen: bool, narrow: bool, p: &Palette) -> Response {
+    let font = theme::font_regular(14.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), p.ink);
+    let pad = if narrow { 6.0 } else { SPACE_12 };
+    let size = Vec2::new(galley.size().x + 2.0 * pad, HEADING_ROW);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let fill = if chosen {
+        p.sel
+    } else if response.hovered() {
+        p.hov
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(4), fill);
+    ui.painter()
+        .text(rect.center(), Align2::CENTER_CENTER, label, font, p.ink);
+    response.widget_info(|| egui::WidgetInfo::selected(Role::Tab, true, chosen, label));
+    controls::named(ui, &response, label);
+    if response.has_focus() {
+        theme::draw_focus_ring(ui, rect, 4.0, p);
+    }
+    response
 }
 
 fn draw_idle(ui: &mut Ui, idle: Idle, edge: f32, p: &Palette, actions: &mut Vec<UiAction>) {

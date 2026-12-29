@@ -1,0 +1,179 @@
+//! What the person has typed or asked for and the file does not hold yet.
+
+use std::collections::BTreeMap;
+
+use serde_json::Value;
+
+use crate::model::{AppSnapshot, UiAction};
+use crate::store::{key, Change, Settings};
+
+pub type Path = Vec<String>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Undo {
+    None,
+    Changes(Vec<Change>),
+    Restore,
+}
+
+#[derive(Debug, Clone)]
+pub struct Saved {
+    pub text: String,
+    pub undo: Undo,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ask {
+    RemoveSecret(Path),
+    RestoreDefaults,
+    AllowAll,
+}
+
+#[derive(Debug)]
+struct Pending {
+    ticket: u64,
+    changes: Vec<Change>,
+    /// Drafts as they were when the write was sent.
+    drafts: Vec<(Path, String)>,
+    saved: Saved,
+    done: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct Forms {
+    pub drafts: BTreeMap<Path, String>,
+    pub errors: BTreeMap<Path, String>,
+    pending: Vec<Pending>,
+    pub saved: Option<Saved>,
+    pub ask: Option<Ask>,
+    pub open_secret: Option<Path>,
+    pub provider_order: Vec<String>,
+    next_ticket: u64,
+    /// `event_driven` as first seen for the running service.
+    mode_at_start: Option<bool>,
+}
+
+impl Forms {
+    pub fn submit(
+        &mut self,
+        settings: &Settings,
+        changes: Vec<Change>,
+        text: impl Into<String>,
+        undoable: bool,
+    ) -> UiAction {
+        self.next_ticket += 1;
+        let undo = changes
+            .iter()
+            .map(|c| settings.inverse(&c.path))
+            .collect::<Option<Vec<_>>>()
+            .filter(|_| undoable)
+            .map_or(Undo::None, Undo::Changes);
+        let drafts = changes
+            .iter()
+            .filter_map(|c| {
+                self.errors.remove(&c.path);
+                Some((c.path.clone(), self.drafts.get(&c.path)?.clone()))
+            })
+            .collect();
+        self.pending.push(Pending {
+            ticket: self.next_ticket,
+            changes: changes.clone(),
+            drafts,
+            saved: Saved {
+                text: text.into(),
+                undo,
+            },
+            done: false,
+        });
+        UiAction::Write {
+            ticket: self.next_ticket,
+            changes,
+        }
+    }
+
+    pub fn written(&mut self, ticket: u64, result: Result<(), String>) {
+        let Some(at) = self.pending.iter().position(|p| p.ticket == ticket) else {
+            return;
+        };
+        match result {
+            Ok(()) => {
+                let pending = &mut self.pending[at];
+                pending.done = true;
+                // Text typed since the write stays unsaved.
+                for (path, sent) in &pending.drafts {
+                    if self.drafts.get(path) == Some(sent) {
+                        self.drafts.remove(path);
+                    }
+                }
+                self.saved = Some(pending.saved.clone());
+            }
+            Err(reason) => {
+                for change in self.pending.remove(at).changes {
+                    self.errors.insert(change.path, reason.clone());
+                }
+            }
+        }
+    }
+
+    /// The settings were read again, so finished writes show in them.
+    pub fn refreshed(&mut self) {
+        self.pending.retain(|p| !p.done);
+    }
+
+    pub fn restored(&mut self, result: Result<String, String>, can_undo: bool) {
+        match result {
+            Ok(text) => {
+                self.drafts.clear();
+                self.errors.clear();
+                let undo = if can_undo { Undo::Restore } else { Undo::None };
+                self.saved = Some(Saved { text, undo });
+            }
+            Err(reason) => {
+                self.errors.insert(key("app.restore"), reason);
+            }
+        }
+    }
+
+    /// Whether a write of `path` is still unanswered.
+    pub fn is_sending(&self, path: &[String]) -> bool {
+        self.pending
+            .iter()
+            .filter(|p| !p.done)
+            .any(|p| p.changes.iter().any(|c| c.path == path))
+    }
+
+    /// What a control shows: the value on its way to the file, or the one read.
+    pub fn value(&self, settings: &Settings, path: &[String]) -> Value {
+        self.pending
+            .iter()
+            .rev()
+            .flat_map(|p| p.changes.iter())
+            .find(|c| c.path == path)
+            .and_then(|c| c.value.clone())
+            .unwrap_or_else(|| settings.current(path))
+    }
+
+    pub fn observe_mode(&mut self, snapshot: &AppSnapshot) {
+        let current = snapshot
+            .settings
+            .as_ref()
+            .and_then(|s| s.current(&key("event_driven")).as_bool());
+        if !snapshot.is_running() {
+            self.mode_at_start = None;
+        } else if self.mode_at_start.is_none() {
+            self.mode_at_start = current;
+        }
+    }
+
+    pub fn service_restarted(&mut self) {
+        self.mode_at_start = None;
+    }
+
+    pub fn restart_needed(&self, snapshot: &AppSnapshot) -> bool {
+        let current = snapshot
+            .settings
+            .as_ref()
+            .and_then(|s| s.current(&key("event_driven")).as_bool());
+        snapshot.is_running() && self.mode_at_start.is_some() && self.mode_at_start != current
+    }
+}

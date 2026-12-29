@@ -98,11 +98,12 @@ fn playing_state_renders_multilingual_text_and_controls() {
         .add_font_provider(Arc::new(egui_system_font_provider_stub::noop_or_default()));
     harness.run();
 
-    // Header switch exists with accessible name and no Players/Settings tabs
+    // Header switch exists with accessible name
     let sw = harness.get_by_role_and_label(Role::Switch, "Show on Discord");
     assert!(sw.accesskit_node().toggled() == Some(egui::accesskit::Toggled::True));
-    assert!(harness.query_by_label("Players").is_none());
-    assert!(harness.query_by_label("Settings").is_none());
+    for tab in ["Status", "Players", "Settings"] {
+        harness.get_by_role_and_label(Role::Tab, tab);
+    }
 
     // Multilingual track titles & status labels (track title appears on card + row)
     assert_eq!(harness.query_all_by_label("夜に駆ける").count(), 2);

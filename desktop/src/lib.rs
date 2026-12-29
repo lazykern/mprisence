@@ -2,6 +2,7 @@ pub mod activation;
 pub mod app;
 pub mod bidi;
 pub mod catalog;
+pub mod controls;
 pub mod cover;
 pub mod fonts;
 pub mod ipc;

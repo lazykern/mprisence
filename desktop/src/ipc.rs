@@ -313,7 +313,7 @@ pub fn merge_refreshes(queued: Vec<BackendCommand>) -> (Vec<BackendCommand>, boo
     let refresh = rest.len() < total
         || rest
             .iter()
-            .any(|c| !matches!(c, BackendCommand::OpenPath(_)));
+            .any(|c| !matches!(c, BackendCommand::OpenPath(_) | BackendCommand::ReadStartup));
     (rest, refresh)
 }
 
