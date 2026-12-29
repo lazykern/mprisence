@@ -189,7 +189,10 @@ class FakePlayer(dbus.service.Object):
             time.sleep(self.delay)
         if interface == ROOT:
             return {"Identity": self.identity}
-        return dict(self.props)
+        props = dict(self.props)
+        if self.broken:
+            del props["Metadata"]
+        return props
 
 
 def read_frame(stream):

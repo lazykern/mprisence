@@ -53,6 +53,7 @@ pub struct Mprisence {
     /// Source id of each live player, keyed by what it was derived from.
     source_ids: HashMap<SourceKey, String>,
     dbus: Option<dbus_api::DbusHandle>,
+    pass_started: std::time::Instant,
 }
 
 /// Identity, bus name, URL and title.
@@ -89,6 +90,7 @@ impl Mprisence {
             source_ids: HashMap::new(),
             config,
             dbus,
+            pass_started: std::time::Instant::now(),
         })
     }
 
@@ -221,6 +223,7 @@ impl Mprisence {
     }
 
     pub async fn update(&mut self) -> Result<(), MprisenceError> {
+        self.pass_started = std::time::Instant::now();
         let result = self.update_pass().await;
         self.clear_snapshots();
         result
@@ -576,6 +579,15 @@ impl Mprisence {
         self.sync_dbus_state(discord::is_discord_running());
     }
 
+    /// When a presence has something to send that the last pass could not.
+    fn next_wake(&self) -> Option<std::time::Instant> {
+        self.media_players
+            .values()
+            .filter(|presence| !presence.is_stalled())
+            .filter_map(|presence| presence.next_wake(self.pass_started))
+            .min()
+    }
+
     async fn run_polling(&mut self) -> Result<(), MprisenceError> {
         let mut interval = tokio::time::interval(Duration::from_millis(self.config.interval()));
         let mut cache_cleanup_interval = tokio::time::interval(Duration::from_secs(6 * 60 * 60));
@@ -584,7 +596,13 @@ impl Mprisence {
         tokio::pin!(shutdown);
 
         loop {
+            let wake = self.next_wake();
             tokio::select! {
+                _ = wake_at(wake) => {
+                    if let Err(e) = self.update().await {
+                        error!("Failed to update presence: {}", e);
+                    }
+                }
                 _ = &mut shutdown => {
                     info!("Shutting down mprisence");
                     self.destroy_discord_clients();
@@ -667,7 +685,13 @@ impl Mprisence {
         tokio::pin!(shutdown);
 
         loop {
+            let wake = self.next_wake();
             tokio::select! {
+                _ = wake_at(wake) => {
+                    if let Err(e) = self.update().await {
+                        error!("Failed to update presence: {}", e);
+                    }
+                }
                 _ = &mut shutdown => {
                     info!("Shutting down mprisence");
                     self.destroy_discord_clients();
@@ -838,5 +862,12 @@ impl ShutdownHandle {
             return;
         }
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+async fn wake_at(at: Option<std::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at.into()).await,
+        None => std::future::pending().await,
     }
 }

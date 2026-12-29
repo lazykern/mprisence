@@ -74,8 +74,8 @@ struct Delivery {
     /// Sends within the rate window, oldest first.
     sent: VecDeque<Instant>,
     unanswered: bool,
-    /// Discord closed the connection.
-    lost: bool,
+    /// When Discord closed the connection.
+    lost: Option<Instant>,
     retries: usize,
     retrying: bool,
     /// When the last retry began, which may not have led to a send.
@@ -122,18 +122,33 @@ impl ReplyState {
     /// Whether the last activity should be sent again: Discord neither
     /// accepted nor refused it, or closed the connection since.
     fn retry_due(&self, now: Instant) -> bool {
+        self.retry_at().is_some_and(|at| now >= at)
+    }
+
+    fn retry_at(&self) -> Option<Instant> {
         let delivery = &self.delivery;
         if matches!(self.status, DiscordActivityStatus::Refused(_))
-            || !(delivery.unanswered || delivery.lost)
+            || !(delivery.unanswered || delivery.lost.is_some())
         {
-            return false;
+            return None;
         }
-        let Some(pause) = RETRY_PAUSES.get(delivery.retries) else {
-            return false;
-        };
-        let latest = delivery.sent.back().copied().max(delivery.retried_at);
-        self.recent_sends(now) < MAX_SENDS_BEFORE_RETRY
-            && latest.is_some_and(|at| now.duration_since(at) >= *pause)
+        let pause = RETRY_PAUSES.get(delivery.retries)?;
+        let latest = delivery.sent.back().copied().max(delivery.retried_at)?;
+        [
+            Some(latest + *pause),
+            self.room_at(MAX_SENDS_BEFORE_RETRY),
+            delivery.lost,
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+    }
+
+    /// When fewer than `limit` sends will be left in the rate window.
+    fn room_at(&self, limit: usize) -> Option<Instant> {
+        let sent = &self.delivery.sent;
+        let index = sent.len().checked_sub(limit)?;
+        Some(sent[index] + RATE_WINDOW)
     }
 
     fn recent_sends(&self, now: Instant) -> usize {
@@ -314,7 +329,7 @@ fn spawn_reply_reader(
         }
         // `stop_reader` takes this back when the end was our own doing.
         if let Ok(mut state) = reply_state.lock() {
-            state.delivery.lost = true;
+            state.delivery.lost = Some(Instant::now());
             if state.status == DiscordActivityStatus::Accepted {
                 state.status = DiscordActivityStatus::Waiting;
             }
@@ -484,7 +499,7 @@ impl DiscordClient {
     pub fn connection_lost(&self) -> bool {
         self.reply_state
             .lock()
-            .is_ok_and(|state| state.delivery.lost)
+            .is_ok_and(|state| state.delivery.lost.is_some())
     }
 
     /// Whether one more update stays within Discord's rate limit.
@@ -498,6 +513,14 @@ impl DiscordClient {
         self.reply_state
             .lock()
             .is_ok_and(|state| state.retry_due(Instant::now()))
+    }
+
+    pub fn retry_at(&self) -> Option<Instant> {
+        self.reply_state.lock().ok()?.retry_at()
+    }
+
+    pub fn send_room_at(&self) -> Option<Instant> {
+        self.reply_state.lock().ok()?.room_at(MAX_SENDS_PER_WINDOW)
     }
 
     /// Counts the next send as a resend of the last one.
@@ -523,7 +546,7 @@ impl DiscordClient {
             let _ = socket.shutdown(Shutdown::Both);
             let _ = handle.join();
             if let Ok(mut state) = self.reply_state.lock() {
-                state.delivery.lost = false;
+                state.delivery.lost = None;
             }
         }
     }
@@ -706,6 +729,14 @@ impl DiscordClient {
 
     pub fn may_send(&self) -> bool {
         true
+    }
+
+    pub fn retry_at(&self) -> Option<std::time::Instant> {
+        None
+    }
+
+    pub fn send_room_at(&self) -> Option<std::time::Instant> {
+        None
     }
 
     pub fn retry_due(&self) -> bool {
@@ -1094,7 +1125,7 @@ mod unix_client_tests {
             },
             |s: &mut ReplyState, n: String| {
                 s.record_reply(Some(n), Err("no".to_string()));
-                s.delivery.lost = true;
+                s.delivery.lost = Some(Instant::now());
             },
             |s: &mut ReplyState, _| s.clear_pending(),
         ] {

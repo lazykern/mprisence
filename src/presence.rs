@@ -234,6 +234,8 @@ fn pick_not_shown_reason(
     .find_map(|(applies, reason)| applies.then_some(reason))
 }
 
+const MIN_RECONNECT_INTERVAL: Duration = Duration::from_secs(10);
+
 /// Bundled inputs to `Presence::build_activity`. Borrows everywhere
 /// except the small `Copy` enums to avoid clones on the hot path.
 struct ActivityFraming<'a> {
@@ -1119,6 +1121,28 @@ impl Presence {
         Ok(())
     }
 
+    /// The first moment after `after` when a held back or unanswered activity
+    /// can be sent.
+    pub fn next_wake(&self, after: Instant) -> Option<Instant> {
+        let client = self.discord_client.as_ref()?.lock();
+        let refresh = self
+            .refresh_pending
+            .then(|| client.send_room_at())
+            .flatten();
+        let retry = client.retry_at().map(|at| {
+            if client.connection_lost() {
+                at.max(*self.last_reconnect_attempt.lock() + MIN_RECONNECT_INTERVAL)
+            } else {
+                at
+            }
+        });
+        [refresh, retry]
+            .into_iter()
+            .flatten()
+            .filter(|at| *at > after)
+            .min()
+    }
+
     /// Sends the current activity again when Discord did not take it, and
     /// reconnects when Discord closed the connection. Returns whether it did.
     async fn retry_delivery(&mut self, track: &TrackFingerprint) -> Result<bool, DiscordError> {
@@ -1130,11 +1154,12 @@ impl Presence {
             let client = client.lock();
             (client.retry_due(), client.connection_lost())
         };
-        if !due {
+        if !due || (lost && self.last_reconnect_attempt.lock().elapsed() < MIN_RECONNECT_INTERVAL) {
             return Ok(false);
         }
         client.lock().start_retry();
         if lost {
+            *self.last_reconnect_attempt.lock() = Instant::now();
             debug!(
                 "Discord closed the connection for {}, reconnecting",
                 self.player.identity()
@@ -1204,8 +1229,6 @@ impl Presence {
     }
 
     fn ensure_connection(&mut self) -> Result<(), DiscordError> {
-        const MIN_RECONNECT_INTERVAL: Duration = Duration::from_secs(10);
-
         let Some(discord_client) = &self.discord_client else {
             return Ok(());
         };
