@@ -491,6 +491,26 @@ impl MetadataSource {
             })
     }
 
+    /// The title to show: the file name stands in for a local file that has none.
+    fn display_title(&self) -> Option<String> {
+        let title = self.title();
+        if title.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+            return title;
+        }
+        self.url()
+            .and_then(|url| Self::local_file_name(&url))
+            .or(title)
+    }
+
+    /// The name of the file a `file://` URL points to, without its folders.
+    pub(crate) fn local_file_name(url: &str) -> Option<String> {
+        let path = Self::local_path_from_url(url).ok()?;
+        if path.as_os_str().to_string_lossy().ends_with('/') || path.is_dir() {
+            return None;
+        }
+        Some(path.file_name()?.to_string_lossy().into_owned())
+    }
+
     pub fn track_id(&self) -> Option<String> {
         self.mpris_metadata
             .as_ref()
@@ -652,7 +672,7 @@ impl MetadataSource {
 
     pub fn to_media_metadata(&self) -> MediaMetadata {
         let mut metadata = MediaMetadata {
-            title: self.title(),
+            title: self.display_title(),
             ..Default::default()
         };
 
@@ -874,6 +894,52 @@ mod tests {
             vec![tag],
         );
         super::MetadataSource::new(None, Some(tagged))
+    }
+
+    fn shown_title(title: Option<&str>, url: &str) -> Option<String> {
+        let mut entries = vec![("xesam:url", url.into())];
+        if let Some(title) = title {
+            entries.push(("xesam:title", title.into()));
+        }
+        mpris_source(entries).to_media_metadata().title
+    }
+
+    #[test]
+    fn a_local_file_without_a_title_shows_its_file_name() {
+        for (url, name) in [
+            ("file:///home/me/Music/no_tags_file.mp3", "no_tags_file.mp3"),
+            ("file:///home/me/My%20Song%20%231.flac", "My Song #1.flac"),
+            (
+                "file:///home/me/%E0%B9%80%E0%B8%9E%E0%B8%A5%E0%B8%87.ogg",
+                "เพลง.ogg",
+            ),
+            ("file:///home/me/private%2Fsong.mp3", "song.mp3"),
+        ] {
+            assert_eq!(shown_title(None, url).as_deref(), Some(name), "{url}");
+            assert_eq!(shown_title(Some(""), url).as_deref(), Some(name), "{url}");
+        }
+    }
+
+    #[test]
+    fn no_file_name_stands_in_for_a_folder_or_a_web_address() {
+        for url in [
+            "file:///home/me/Music/",
+            "file:///home/me/Music%2F",
+            "file:///tmp",
+            "https://example.test/song.mp3",
+        ] {
+            assert_eq!(shown_title(None, url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn a_title_from_the_player_or_the_tags_wins_over_the_file_name() {
+        let url = "file:///home/me/song.mp3";
+        assert_eq!(shown_title(Some("Real"), url).as_deref(), Some("Real"));
+
+        let mut source = tagged_source(&[(lofty::tag::ItemKey::TrackTitle, "Tagged")]);
+        source.override_url = Some(url.to_string());
+        assert_eq!(source.to_media_metadata().title.as_deref(), Some("Tagged"));
     }
 
     #[test]

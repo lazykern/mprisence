@@ -672,6 +672,32 @@ fn a_ticked_player_with_online_music_off_says_so_and_can_turn_it_on() {
 }
 
 #[test]
+fn a_website_with_detection_off_says_so_and_can_turn_it_on() {
+    let mut snap = streaming_off("new-web:radio.test", false);
+    snap.players[0].name = "radio.test".into();
+    snap.players[0].kind = "website".into();
+    snap.players[0].blocked_option = Some("web_player_enabled".into());
+    let (mut harness, actions) = acting(snap);
+    harness.get_by_label("Website detection is off");
+    let check = harness.get_by_role_and_label(Role::CheckBox, "Show radio.test on Discord");
+    assert!(check.accesskit_node().is_disabled());
+
+    harness
+        .get_by_role_and_label(Role::Button, "Turn website detection on")
+        .click();
+    harness.run();
+    let sent: Vec<_> = actions
+        .borrow()
+        .iter()
+        .filter_map(|a| match a {
+            UiAction::Write { changes, .. } => Some(changes.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent, [vec![Change::set(&key("web_player_enabled"), true)]]);
+}
+
+#[test]
 fn a_player_without_an_entry_is_turned_on_by_the_service() {
     let (mut harness, actions) = acting(streaming_off("new-player:bus:spotify", true));
     harness

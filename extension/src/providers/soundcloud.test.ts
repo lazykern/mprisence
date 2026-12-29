@@ -108,3 +108,32 @@ test("falls back to the progress bar ratio at a zero time label", () => {
     restore();
   }
 });
+
+function element(classes: string[], ...childNodes: unknown[]) {
+  return {
+    classList: { contains: (name: string) => classes.includes(name) },
+    childNodes,
+    textContent: childNodes.map((node: any) => node.textContent).join(""),
+  };
+}
+
+test("leaves the verified badge out of the artist before first play", () => {
+  const badge = element(["verifiedBadge"], element([], text("Verified")));
+  const link = element(
+    ["sc-link-secondary"],
+    text("\n            Forss\n              "),
+    element([], badge),
+    text("\n          "),
+  );
+  const restore = installSoundCloudDom({
+    ".soundTitle__title": text("\n  Flickermood\n"),
+    ".soundTitle__username": element(["soundTitle__username"], text("\n  "), link),
+  });
+  try {
+    const result = new SoundCloudProvider().extract();
+    assert.deepEqual(result?.metadata.artist, ["Forss"]);
+    assert.equal(result?.metadata.title, "Flickermood");
+  } finally {
+    restore();
+  }
+});

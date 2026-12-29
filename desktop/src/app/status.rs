@@ -13,7 +13,7 @@ use crate::cover::is_web_url;
 use crate::model::{
     activity_verb, format_duration, ActivityInfo, DiscordAnswer, PlayerRow, RowStatus, UiAction,
 };
-use crate::store::Change;
+use crate::store::{key, Change};
 use crate::theme::{self, Palette, SPACE_12, SPACE_4, SPACE_8};
 
 const CARD_MAX: f32 = 440.0;
@@ -433,7 +433,7 @@ impl View {
         }
     }
 
-    /// The button at the end of a row with online music off. Returns its left edge.
+    /// The button at the end of a row that a setting keeps off Discord. Returns its left edge.
     fn draw_turn_on(
         &mut self,
         ui: &mut Ui,
@@ -442,7 +442,8 @@ impl View {
         p: &Palette,
         actions: &mut Vec<UiAction>,
     ) -> f32 {
-        let path = streaming_path(&player.id);
+        let websites = self.snapshot.row_status(player) == RowStatus::WebDisabled;
+        let path = block_path(websites, &player.id);
         let ready = match &path {
             Some(path) => self.snapshot.settings.is_some() && !self.forms.is_sending(path),
             None => !self.snapshot.busy_players.contains(&player.id),
@@ -454,14 +455,22 @@ impl View {
                 .layout(Layout::right_to_left(Align::Center)),
         );
         let button = theme::action_button(&mut slot, "Turn on", false, false, enabled, p);
-        let name = format!("Turn on online music for {}", player.name);
+        let name = if websites {
+            "Turn website detection on".to_string()
+        } else {
+            format!("Turn on online music for {}", player.name)
+        };
         controls::named(&slot, &button, &name);
         self.mark(format!("row_turn_on:{}", player.id), button.rect);
         if button.clicked() {
             match (path, self.snapshot.settings.as_ref()) {
                 (Some(path), Some(settings)) => {
                     let change = vec![Change::set(&path, true)];
-                    let text = "Online music turned on";
+                    let text = if websites {
+                        "Setting changed"
+                    } else {
+                        "Online music turned on"
+                    };
                     actions.push(self.forms.submit(settings, change, text, true));
                 }
                 _ => actions.push(UiAction::TogglePlayer {
@@ -528,12 +537,12 @@ impl View {
             RowStatus::OnDiscord => "On Discord",
             RowStatus::Refused(_) => "Discord refused it",
             RowStatus::NotAllowed => "Not on your allowed list",
-            RowStatus::WebDisabled => "Website detection is off",
-            RowStatus::StreamingOff => "",
+            RowStatus::WebDisabled | RowStatus::StreamingOff => "",
             RowStatus::NotShown(short, _) => short,
         };
         let mut text_right = row.right();
-        if status == RowStatus::StreamingOff {
+        let has_button = matches!(status, RowStatus::StreamingOff | RowStatus::WebDisabled);
+        if has_button {
             text_right = self.draw_turn_on(ui, row, player, p, actions) - SPACE_12;
         }
         if !status_text.is_empty() {
@@ -570,15 +579,18 @@ impl View {
 
         let name_font = theme::font_regular(14.0);
         let title_font = theme::font_regular(13.0);
-        let failed = streaming_path(&player.id)
+        let failed = has_button
+            .then(|| block_path(status == RowStatus::WebDisabled, &player.id))
+            .flatten()
             .and_then(|path| self.forms.errors.get(&path))
             .cloned();
         let title = match status {
             RowStatus::StreamingOff => Some(failed.as_deref().unwrap_or(STREAMING_OFF)),
+            RowStatus::WebDisabled => Some(failed.as_deref().unwrap_or(WEBSITES_OFF)),
             _ => player.title.as_deref().filter(|t| !t.trim().is_empty()),
         };
         let subtitle_color = match status {
-            RowStatus::StreamingOff if failed.is_some() => p.bad,
+            _ if failed.is_some() => p.bad,
             RowStatus::StreamingOff => p.ink,
             _ => p.dim,
         };
@@ -640,6 +652,15 @@ impl View {
 }
 
 const STREAMING_OFF: &str = "Online music is off for this player";
+const WEBSITES_OFF: &str = "Website detection is off";
+
+fn block_path(websites: bool, id: &str) -> Option<Vec<String>> {
+    if websites {
+        Some(key("web_player_enabled"))
+    } else {
+        streaming_path(id)
+    }
+}
 
 /// The setting that lets a configured player stream. A player without an entry
 /// of its own has none yet.

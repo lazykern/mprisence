@@ -91,16 +91,16 @@ export class SoundCloudProvider implements Provider {
         document.querySelector<HTMLElement>(".soundTitle__title") ??
         document.querySelector<HTMLElement>(".soundTitle__title > span");
       if (titleEl) {
-        meta.title = titleEl.textContent?.trim() || undefined;
+        meta.title = nameText(titleEl) || undefined;
       }
     }
 
     if (meta.artist.length === 0) {
       // Track page: `.soundTitle__username` or similar
       const artistEl =
-        document.querySelector<HTMLAnchorElement>(".soundTitle__username");
+        document.querySelector<HTMLElement>(".soundTitle__username");
       if (artistEl) {
-        meta.artist = [artistEl.textContent?.trim() || ""].filter(Boolean);
+        meta.artist = [nameText(artistEl)].filter(Boolean);
       }
     }
 
@@ -230,6 +230,17 @@ export class SoundCloudProvider implements Provider {
         break;
     }
   }
+}
+
+/** The words of a name, without the verified badge drawn inside it. */
+function nameText(element: Node): string {
+  const text = (node: Node): string => {
+    if ((node as Element).classList?.contains("verifiedBadge")) return "";
+    return node.childNodes?.length
+      ? Array.from(node.childNodes, text).join("")
+      : node.textContent ?? "";
+  };
+  return text(element).replace(/\s+/g, " ").trim();
 }
 
 /**
