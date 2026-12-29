@@ -83,6 +83,32 @@ pub struct ActivityInfo {
     pub discord_error: Option<String>,
 }
 
+pub fn refusal_text(reason: Option<&str>) -> String {
+    let message = reason.map(without_code).unwrap_or_default();
+    let lower = message.to_lowercase();
+    if lower.contains("client id")
+        || lower.contains("unknown application")
+        || lower.contains("invalid application")
+    {
+        "Discord refused it because it does not know this Application ID.".into()
+    } else if message.is_empty() || message == "unknown error" {
+        "Discord refused it.".into()
+    } else {
+        format!("Discord refused it: {message}")
+    }
+}
+
+fn without_code(reason: &str) -> &str {
+    let Some(rest) = reason.trim().strip_prefix("code ") else {
+        return reason.trim();
+    };
+    match rest.split_once(": ") {
+        Some((code, message)) if !code.contains(' ') => message.trim(),
+        None if !rest.contains(' ') => "",
+        _ => reason.trim(),
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PlayersReply {
     pub format: u8,
@@ -451,5 +477,29 @@ mod tests {
         let act = &mut snap.state.as_mut().unwrap().activities[0];
         act.discord_status = Some(DiscordAnswer::Accepted);
         assert_eq!(snap.row_status(&row), RowStatus::OnDiscord);
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::refusal_text;
+
+    #[test]
+    fn a_refusal_is_said_in_plain_words() {
+        let unknown = "Discord refused it because it does not know this Application ID.";
+        for reason in [
+            "code 4000: Invalid Client ID",
+            "code 4000: Unknown Application",
+            "Unknown Application ID",
+        ] {
+            assert_eq!(refusal_text(Some(reason)), unknown, "{reason}");
+        }
+        assert_eq!(
+            refusal_text(Some("code 4000: Invalid Payload")),
+            "Discord refused it: Invalid Payload"
+        );
+        assert_eq!(refusal_text(Some("code 4000")), "Discord refused it.");
+        assert_eq!(refusal_text(Some("unknown error")), "Discord refused it.");
+        assert_eq!(refusal_text(None), "Discord refused it.");
     }
 }

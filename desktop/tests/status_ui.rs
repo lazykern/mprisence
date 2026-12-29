@@ -567,11 +567,11 @@ fn the_card_says_why_discord_refused() {
     let mut snap = playing_snapshot();
     let act = &mut snap.state.as_mut().unwrap().activities[0];
     act.discord_status = Some(DiscordAnswer::Refused);
-    act.discord_error = Some("Unknown Application ID".into());
+    act.discord_error = Some("code 4000: Invalid Payload".into());
     let mut harness = build_harness(snap, 700.0, 640.0);
     harness.run();
     assert!(harness
-        .query_by_label("Discord refused it: Unknown Application ID")
+        .query_by_label("Discord refused it: Invalid Payload")
         .is_some());
 }
 

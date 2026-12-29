@@ -426,12 +426,9 @@ impl StatusView {
 
         if let Some(act) = activities.get(selected) {
             if act.discord_status == Some(DiscordAnswer::Refused) {
-                let text = match &act.discord_error {
-                    Some(reason) => format!("Discord refused it: {reason}"),
-                    None => "Discord refused it.".to_string(),
-                };
+                let text = crate::model::refusal_text(act.discord_error.as_deref());
                 ui.allocate_ui(Vec2::new(card_width, 0.0), |ui| {
-                    ui.add(
+                    let line = ui.add(
                         egui::Label::new(
                             RichText::new(text)
                                 .font(theme::font_regular(13.0))
@@ -439,6 +436,9 @@ impl StatusView {
                         )
                         .wrap(),
                     );
+                    if let Some(raw) = &act.discord_error {
+                        line.on_hover_text(raw);
+                    }
                 });
                 ui.add_space(SPACE_8);
             }
