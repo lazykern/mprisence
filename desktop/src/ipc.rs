@@ -12,6 +12,7 @@ use mprisence::config::{config_error_with_line, edit::config_path, load_config_f
 use mprisence::{autostart, dbus_api, service};
 use serde::de::DeserializeOwned;
 
+use crate::app::players::{backend, Action as PlayersRequest, Reply as PlayersReply_};
 use crate::model::{
     BrokenConfig, ConfigFile, PlayerIcons, PlayerRow, PlayersReply, ServiceConnection, ServiceState,
 };
@@ -286,6 +287,7 @@ pub enum BackendEvent {
         error: Option<(&'static str, String)>,
     },
     Error(String),
+    Players(PlayersReply_),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -302,6 +304,7 @@ pub enum BackendCommand {
     ReadStartup,
     SetLogin(bool),
     SetTray(bool),
+    Players(PlayersRequest),
 }
 
 pub fn merge_refreshes(queued: Vec<BackendCommand>) -> (Vec<BackendCommand>, bool) {
@@ -311,9 +314,11 @@ pub fn merge_refreshes(queued: Vec<BackendCommand>) -> (Vec<BackendCommand>, boo
         .filter(|c| *c != BackendCommand::Refresh)
         .collect();
     let refresh = rest.len() < total
-        || rest
-            .iter()
-            .any(|c| !matches!(c, BackendCommand::OpenPath(_) | BackendCommand::ReadStartup));
+        || rest.iter().any(|c| match c {
+            BackendCommand::OpenPath(_) | BackendCommand::ReadStartup => false,
+            BackendCommand::Players(request) => request.writes(),
+            _ => true,
+        });
     (rest, refresh)
 }
 
@@ -378,6 +383,22 @@ impl Worker {
         let no_bus = || "Session D-Bus is unavailable.".to_string();
         match command {
             BackendCommand::Refresh => {}
+            BackendCommand::Players(request) if request.writes() => {
+                let reply = backend::run(self.conn.as_ref(), request);
+                self.send(BackendEvent::Players(reply));
+            }
+            // A picture check can take seconds and nothing waits behind it.
+            BackendCommand::Players(request) => {
+                let (events, wake) = (self.events.clone(), self.wake.clone());
+                let _ = thread::Builder::new()
+                    .name("mprisence-players".to_string())
+                    .spawn(move || {
+                        let conn = Connection::new_session().ok();
+                        let reply = backend::run(conn.as_ref(), request);
+                        let _ = events.send(BackendEvent::Players(reply));
+                        wake();
+                    });
+            }
             BackendCommand::SetPlayerShown { id, shown } => {
                 let error = match &self.conn {
                     Some(c) => call_set_player_shown(c, &id, shown)

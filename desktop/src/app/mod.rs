@@ -197,6 +197,9 @@ impl DesktopApp {
                         self.view.forms.errors.insert(store::key(setting), reason);
                     }
                 }
+                BackendEvent::Players(reply) => {
+                    self.view.players.answered(reply, &mut self.view.forms);
+                }
                 BackendEvent::Error(err) => {
                     self.view.snapshot.status_message = Some(err);
                 }
@@ -269,7 +272,9 @@ impl DesktopApp {
                     self.backend
                         .send(BackendCommand::OpenPath(BROWSER_HELP_URL.to_string()));
                 }
-                UiAction::Players(action) => match action {},
+                UiAction::Players(request) => {
+                    self.backend.send(BackendCommand::Players(request));
+                }
                 UiAction::Card(action) => match action {},
                 UiAction::OpenExtensionUrl => {
                     self.backend

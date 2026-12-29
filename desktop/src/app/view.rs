@@ -374,6 +374,7 @@ impl View {
     pub fn open_tab(&mut self, tab: Tab, actions: &mut Vec<UiAction>) {
         let palette = Palette::for_scheme(self.snapshot.theme);
         self.leave_page(&palette, actions);
+        self.players.leave();
         self.tab = tab;
         self.search.close();
         self.forms.ask = None;
@@ -381,6 +382,14 @@ impl View {
         if tab == Tab::Settings {
             actions.push(UiAction::ReadStartup);
         }
+    }
+
+    /// The Allowed players row of the Settings page.
+    fn show_allowed(&mut self, actions: &mut Vec<UiAction>) {
+        self.open_tab(Tab::Settings, actions);
+        let path = crate::store::key("allowed_players");
+        self.forms.reveal = Some(path.clone());
+        self.forms.hit = Some(path);
     }
 
     /// Search results, Players and Settings: one scrolling column.
@@ -398,25 +407,37 @@ impl View {
             .show(ui, |ui| {
                 let margin = Margin::symmetric(edge as i8, SPACE_12 as i8);
                 Frame::new().inner_margin(margin).show(ui, |ui| {
-                    if !self.search.open && self.tab == Tab::Players {
-                        let asked = self.players.show(ui, p);
-                        actions.extend(asked.into_iter().map(UiAction::Players));
-                        return;
-                    }
                     let mut rows = Rows {
                         forms: &mut self.forms,
                         snapshot: &self.snapshot,
                         p: *p,
                         actions,
                     };
+                    if !self.search.open && self.tab == Tab::Players {
+                        let asked = self.players.show(ui, &mut rows, &mut self.cover_cache);
+                        if let Some(id) = self.players.previewed() {
+                            self.selected_player = Some(id.to_string());
+                        }
+                        if asked {
+                            self.show_allowed(actions);
+                        }
+                        return;
+                    }
                     if self.search.open {
                         if let Some(path) = search::show(ui, &mut rows, &mut self.search) {
                             self.open_tab(Tab::Settings, actions);
                             self.forms.reveal = Some(path.clone());
                             self.forms.hit = Some(path);
                         }
-                    } else if let Some(words) = settings::show(ui, &mut rows) {
-                        self.search.start(words);
+                    } else {
+                        match settings::show(ui, &mut rows) {
+                            Some(settings::Leads::Search(words)) => self.search.start(words),
+                            Some(settings::Leads::Every { website }) => {
+                                self.open_tab(Tab::Players, actions);
+                                self.players.open_every(website);
+                            }
+                            None => {}
+                        }
                     }
                 });
             });

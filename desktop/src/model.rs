@@ -128,6 +128,9 @@ pub struct PlayerRow {
     pub blocked_reason: Option<String>,
     pub blocked_option: Option<String>,
     pub built_in: Option<bool>,
+    /// Only for added entries: whether it has run since the service started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen_since_start: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]

@@ -7,6 +7,7 @@ use std::path::Path;
 use dbus::blocking::Connection;
 use mprisence::config::backup::{self, RestoreUndo};
 use mprisence::config::settings;
+use mprisence::players;
 use serde_json::Value;
 
 use crate::ipc::{call_text, name_has_owner, CallError, LIST_TIMEOUT, WRITE_TIMEOUT};
@@ -150,6 +151,83 @@ pub fn write(conn: Option<&Connection>, config: &Path, changes: &[Change]) -> Re
         }
     };
     sent.map(|_| ()).map_err(|e| e.message())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct Added {
+    pub id: String,
+    #[serde(default)]
+    pub already_exists: bool,
+}
+
+/// The connection to ask, when a service owns the name.
+fn service(conn: Option<&Connection>) -> Result<Option<&Connection>, String> {
+    match conn {
+        Some(conn) => Ok(name_has_owner(conn)
+            .map_err(|e| e.message())?
+            .then_some(conn)),
+        None => Ok(None),
+    }
+}
+
+fn parse_added(json: Result<String, CallError>) -> Result<Added, String> {
+    let json = json.map_err(|e| e.message())?;
+    serde_json::from_str(&json).map_err(|e| e.to_string())
+}
+
+pub fn add_source(
+    conn: Option<&Connection>,
+    name: &str,
+    website: bool,
+    target: &str,
+) -> Result<Added, String> {
+    if let Some(conn) = service(conn)? {
+        let kind = if website { "website" } else { "player" };
+        return parse_added(call_text(
+            conn,
+            "AddPlayer",
+            (name, kind, target),
+            WRITE_TIMEOUT,
+        ));
+    }
+    let (player, site) = if website {
+        (None, Some(target))
+    } else {
+        (Some(target), None)
+    };
+    players::add_source_with_details(name, player, site, None, None).map(|r| Added {
+        id: r.id,
+        already_exists: r.already_exists,
+    })
+}
+
+pub fn remove_source(conn: Option<&Connection>, website: bool, name: &str) -> Result<(), String> {
+    let kind = if website { "website" } else { "player" };
+    match service(conn)? {
+        Some(conn) => call_text(conn, "RemoveEntry", (kind, name), WRITE_TIMEOUT)
+            .map(|_| ())
+            .map_err(|e| e.message()),
+        None => players::remove_entry(kind, name),
+    }
+}
+
+/// Shows a player the settings may not name yet, and says the id it has now.
+pub fn turn_on(conn: Option<&Connection>, id: &str) -> Result<String, String> {
+    match service(conn)? {
+        Some(conn) => {
+            parse_added(call_text(conn, "SetPlayerShown", (id, true), WRITE_TIMEOUT)).map(|r| r.id)
+        }
+        None => players::set_player_enabled_with_key(id, true).map(|r| r.id),
+    }
+}
+
+pub fn allow_and_show(conn: Option<&Connection>, id: &str) -> Result<String, String> {
+    match service(conn)? {
+        Some(conn) => {
+            parse_added(call_text(conn, "AllowAndShowPlayer", (id,), WRITE_TIMEOUT)).map(|r| r.id)
+        }
+        None => players::allow_and_show_player(id).map(|r| r.id),
+    }
 }
 
 /// Whoever restored the defaults is who can undo it.
