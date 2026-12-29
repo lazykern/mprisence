@@ -798,13 +798,11 @@ fn every_panel_fits_each_width_with_long_names() {
                 .open(wanted, "player:vlc", LONG_NAME);
             answer(&mut harness, &actions);
             assert_inside(&harness, width, wanted.title());
-            if matches!(wanted, Part::First | Part::Second | Part::Third) {
-                if wanted != Part::First {
-                    for step in ["Pieces", "Code"] {
-                        harness.get_by_role_and_label(Role::Button, step).click();
-                        answer(&mut harness, &actions);
-                        assert_inside(&harness, width, step);
-                    }
+            if matches!(wanted, Part::Second | Part::Third) {
+                for step in ["Pieces", "Code"] {
+                    harness.get_by_role_and_label(Role::Button, step).click();
+                    answer(&mut harness, &actions);
+                    assert_inside(&harness, width, step);
                 }
             }
         }
