@@ -293,5 +293,22 @@ mod tests {
         assert!(web_miss.valid && web_miss.matches.is_empty());
 
         assert!(test_pattern(&cfg, &live, "bogus", "vlc").is_err());
+
+        for kind in ["player", "website", "allowed_players"] {
+            let empty = test_pattern(&cfg, &live, kind, "").unwrap();
+            assert!(!empty.valid, "expected invalid for empty {kind}");
+            assert!(empty.error.is_some(), "expected error for empty {kind}");
+            assert!(empty.matches.is_empty());
+
+            let ws = test_pattern(&cfg, &live, kind, "   ").unwrap();
+            assert!(!ws.valid, "expected invalid for whitespace {kind}");
+            assert!(ws.error.is_some());
+            assert!(ws.matches.is_empty());
+
+            let bad_re = test_pattern(&cfg, &live, kind, "re:[unclosed").unwrap();
+            assert!(!bad_re.valid, "expected invalid regex for {kind}");
+            assert!(bad_re.error.is_some());
+            assert!(bad_re.matches.is_empty());
+        }
     }
 }

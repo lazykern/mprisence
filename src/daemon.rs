@@ -43,6 +43,7 @@ pub struct Mprisence {
     template_manager: Arc<template::TemplateManager>,
     cover_manager: Arc<CoverManager>,
     artwork_ready: Arc<Notify>,
+    discord_status_changed: Arc<Notify>,
     config_rx: config::ConfigChangeReceiver,
     config: Arc<ConfigManager>,
     dbus: Option<dbus_api::DbusHandle>,
@@ -73,6 +74,7 @@ impl Mprisence {
             template_manager,
             cover_manager,
             artwork_ready: Arc::new(Notify::new()),
+            discord_status_changed: Arc::new(Notify::new()),
             config_rx: config.subscribe(),
             config,
             dbus,
@@ -388,6 +390,7 @@ impl Mprisence {
                     self.cover_manager.clone(),
                     self.config.clone(),
                     self.artwork_ready.clone(),
+                    self.discord_status_changed.clone(),
                 );
                 if let Err(e) = presence.initialize_discord_client() {
                     warn!(
@@ -495,6 +498,7 @@ impl Mprisence {
                     break;
                 }
                 _ = self.artwork_ready.notified() => self.publish_ready_artwork().await,
+                _ = self.discord_status_changed.notified() => self.sync_dbus_state(discord::is_discord_running()),
                 _ = interval.tick() => {
                     trace!("Running periodic presence update");
                     if let Err(e) = self.update().await {
@@ -575,6 +579,7 @@ impl Mprisence {
                     break;
                 }
                 _ = self.artwork_ready.notified() => self.publish_ready_artwork().await,
+                _ = self.discord_status_changed.notified() => self.sync_dbus_state(discord::is_discord_running()),
                 Some(evt) = event_rx.recv() => {
                     // Collapse bursts from one listener before re-reading MPRIS state.
                     let (evt, deferred) = events::drain_latest_refresh(evt, &mut event_rx);

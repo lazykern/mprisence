@@ -612,6 +612,7 @@ pub struct Presence {
     last_reconnect_attempt: Mutex<Instant>,
     update_generation: u64,
     artwork_ready: Arc<Notify>,
+    discord_status_changed: Arc<Notify>,
     /// In-flight artwork lookup state for this player.
     artwork: ArtworkTracker,
     /// Art source the current lookup used. `None` until a lookup starts for
@@ -671,6 +672,7 @@ impl Presence {
         cover_manager: Arc<CoverManager>,
         config: Arc<ConfigManager>,
         artwork_ready: Arc<Notify>,
+        discord_status_changed: Arc<Notify>,
     ) -> Self {
         let player_bus_name = canonical_player_bus_name(player.bus_name());
         let player_config = config.get_player_config(player.identity(), &player_bus_name);
@@ -699,6 +701,7 @@ impl Presence {
             last_reconnect_attempt: Mutex::new(Instant::now()),
             update_generation: 0,
             artwork_ready,
+            discord_status_changed,
             artwork: ArtworkTracker::new(),
             artwork_art_source: None,
             health,
@@ -780,7 +783,8 @@ impl Presence {
     }
 
     fn initialize_discord_client_with_app_id(&mut self, app_id: &str) -> Result<(), DiscordError> {
-        let client = DiscordClient::new(app_id);
+        let mut client = DiscordClient::new(app_id);
+        client.set_status_notify(self.discord_status_changed.clone());
         self.discord_client = Some(Arc::new(Mutex::new(client)));
         self.needs_initial_connection.store(true, Ordering::Relaxed);
         *self.last_effective_app_id.lock() = Some(app_id.to_string());

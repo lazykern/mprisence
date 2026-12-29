@@ -197,7 +197,13 @@ def read_frame(stream):
     return opcode, json.loads(stream.read(length))
 
 
-def serve_discord(listener, events):
+def serve_discord(listener, events, reply_mode=None):
+    """Serve fake Discord IPC frames.
+
+    If `reply_mode` is a dict with key `"refuse"` (a string reason or None),
+    `SET_ACTIVITY` replies with an `ERROR` payload containing that message;
+    otherwise it replies with an accepted frame echoing the nonce.
+    """
     while True:
         try:
             conn, _ = listener.accept()
@@ -220,7 +226,20 @@ def serve_discord(listener, events):
                             args = msg.get("args", {})
                             if "activity" in args:
                                 events.put(args["activity"])
-                            reply = {"cmd": msg.get("cmd"), "evt": None, "nonce": msg.get("nonce")}
+                            refuse = reply_mode.get("refuse") if reply_mode else None
+                            if refuse and msg.get("cmd") == "SET_ACTIVITY":
+                                reply = {
+                                    "cmd": "SET_ACTIVITY",
+                                    "evt": "ERROR",
+                                    "data": {"code": 4000, "message": refuse},
+                                    "nonce": msg.get("nonce"),
+                                }
+                            else:
+                                reply = {
+                                    "cmd": msg.get("cmd"),
+                                    "evt": None,
+                                    "nonce": msg.get("nonce"),
+                                }
                             body = json.dumps(reply).encode()
                             c.sendall(struct.pack("<II", 1, len(body)) + body)
                 except OSError:
@@ -462,17 +481,25 @@ def main():
                 assert prev_web["lines"][0]["text"] == "web", prev_web
 
                 # 3. Connect Discord + start player -> Changed("state") and live fields
+                reply_mode = {"refuse": None}
                 sock = socket.socket(socket.AF_UNIX)
                 sock.bind(str(sock_path))
                 sock.listen()
-                threading.Thread(target=serve_discord, args=(sock, discord_events), daemon=True).start()
+                threading.Thread(target=serve_discord, args=(sock, discord_events, reply_mode), daemon=True).start()
                 player = FakePlayer("vlc", "VLC Media Player", mainloop=glib_ml)
                 glib_conns.append(player.conn)
 
+                def _accepted():
+                    cur = call_json(p, "GetState")
+                    acts = cur.get("activities") or []
+                    if acts and acts[0].get("discord_status") == "accepted":
+                        return cur
+                    return None
+
                 st = wait_for(
-                    lambda: (s := call_json(p, "GetState")) if s_ok(call_json(p, "GetState")) else None,
-                    "Discord activity in GetState",
-                    timeout=8.0,
+                    _accepted,
+                    "discord_status=accepted in GetState",
+                    timeout=3.0,
                 )
                 assert st["discord_connected"] is True
                 act = st["activities"][0]
@@ -482,23 +509,67 @@ def main():
                 assert act["state"] == "DBus Artist"
                 assert act["duration_ms"] == 200000
                 assert act["playback_state"] == "playing"
-                # Wait briefly for Discord's async reply; note GetState emits when
-                # state changes on a daemon tick or player event.
-                def _accepted_or_waiting():
+                assert act["discord_status"] == "accepted", act
+                assert act["discord_error"] is None, act
+                accepted_sigs = []
+                t_dead = time.monotonic() + 1.0
+                while time.monotonic() < t_dead and "state" not in accepted_sigs:
+                    try:
+                        accepted_sigs.append(changed.get(timeout=0.05))
+                    except queue.Empty:
+                        pass
+                assert "state" in accepted_sigs, f"missing Changed(state) on accepted transition: {accepted_sigs}"
+
+                # Refusal reply updates GetState promptly and emits Changed("state")
+                # Even with a 30s fallback_poll_interval, the daemon reacts via status_notify.
+                call_json(p, "SetSetting", dbus.Array(["fallback_poll_interval"], signature="s"), "30000")
+                time.sleep(0.3)
+                while not changed.empty():
+                    changed.get_nowait()
+                reply_mode["refuse"] = "Unknown Application ID"
+                player.set_track("Refused Song", "/t/refuse")
+
+                def _refused():
                     cur = call_json(p, "GetState")
                     acts = cur.get("activities") or []
-                    if acts and acts[0].get("discord_status") in ("waiting", "accepted"):
+                    if acts and acts[0].get("discord_status") == "refused":
+                        return cur
+                    return None
+
+                st_refused = wait_for(
+                    _refused,
+                    "discord_status=refused in GetState",
+                    timeout=3.0,
+                )
+                ref_act = st_refused["activities"][0]
+                assert ref_act["discord_status"] == "refused", ref_act
+                assert ref_act["discord_error"] and "Unknown Application ID" in ref_act["discord_error"], ref_act
+                refused_sigs = []
+                t_dead = time.monotonic() + 1.0
+                while time.monotonic() < t_dead and "state" not in refused_sigs:
+                    try:
+                        refused_sigs.append(changed.get(timeout=0.05))
+                    except queue.Empty:
+                        pass
+                assert "state" in refused_sigs, f"missing Changed(state) on refused transition: {refused_sigs}"
+
+                # Restore accept mode, 1s fallback poll, and original track for subsequent assertions
+                call_json(p, "SetSetting", dbus.Array(["fallback_poll_interval"], signature="s"), "1000")
+                reply_mode["refuse"] = None
+                player.set_track("DBus Test Song", "/t/1")
+                def _restored():
+                    cur = call_json(p, "GetState")
+                    acts = cur.get("activities") or []
+                    if acts and acts[0].get("details") == "DBus Test Song" and acts[0].get("discord_status") == "accepted":
                         return cur
                     return None
 
                 st = wait_for(
-                    _accepted_or_waiting,
-                    "discord_status populated in GetState",
-                    timeout=6.0,
+                    _restored,
+                    "restored accepted DBus Test Song",
+                    timeout=3.0,
                 )
                 act = st["activities"][0]
-                assert act["discord_status"] in ("waiting", "accepted"), act
-                assert act["discord_error"] is None, act
 
                 # PreviewText now uses the live track and exposes player_id
                 prev_live = call_json(p, "PreviewText", dbus.Array(["{{{title}}} - {{{player}}} ({{{player_id}}})"], signature="s"))

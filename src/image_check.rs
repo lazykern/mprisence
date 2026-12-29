@@ -60,7 +60,7 @@ pub fn validate_image_url_syntax(raw: &str) -> Result<Url, String> {
     if trimmed.is_empty() {
         return Err("Enter a picture link.".to_string());
     }
-    if trimmed.len() > MAX_URL_LEN {
+    if trimmed.encode_utf16().count() > MAX_URL_LEN {
         return Err(format!(
             "Picture link is longer than {MAX_URL_LEN} characters."
         ));
@@ -308,7 +308,7 @@ async fn check_image_url_inner(
                 let loc = resp
                     .headers()
                     .get(LOCATION)
-                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
                     .ok_or_else(|| "Picture link returned an invalid redirect.".to_string())?;
                 let next = url
                     .join(loc)
@@ -431,6 +431,20 @@ mod tests {
         assert!(
             validate_image_url_syntax(&format!("https://example.com/{}", "a".repeat(300))).is_err()
         );
+        // 300 UTF-16 code units with multi-byte UTF-8 characters (é = 2 bytes, 1 UTF-16 unit) passes.
+        let prefix = "https://example.com/";
+        let exact_u16 = format!("{prefix}{}", "é".repeat(MAX_URL_LEN - prefix.len()));
+        assert_eq!(exact_u16.encode_utf16().count(), MAX_URL_LEN);
+        assert!(exact_u16.len() > MAX_URL_LEN);
+        assert!(validate_image_url_syntax(&exact_u16).is_ok());
+        let over_u16 = format!("{prefix}{}", "é".repeat(MAX_URL_LEN - prefix.len() + 1));
+        assert!(validate_image_url_syntax(&over_u16).is_err());
+        // Astral characters (emoji) take 2 UTF-16 code units each.
+        let emoji_ok = format!("{prefix}{}", "😀".repeat((MAX_URL_LEN - prefix.len()) / 2));
+        assert_eq!(emoji_ok.encode_utf16().count(), MAX_URL_LEN);
+        assert!(validate_image_url_syntax(&emoji_ok).is_ok());
+        let emoji_over = format!("{emoji_ok}a");
+        assert!(validate_image_url_syntax(&emoji_over).is_err());
         assert!(validate_image_url_syntax("ftp://example.com/a.png").is_err());
         assert!(validate_image_url_syntax("file:///tmp/a.png").is_err());
         assert!(validate_image_url_syntax("https://user:pass@example.com/a.png").is_err());
@@ -534,6 +548,24 @@ mod tests {
             check_image_url_inner(&ftp_redir, true, MAX_IMAGE_BYTES, Duration::from_secs(3)).await;
         assert!(!bad_scheme.ok);
         assert!(bad_scheme.error.unwrap().contains("http://"));
+
+        // Redirect whose target URL exceeds 300 UTF-16 code units is refused
+        let long_loc = format!("https://example.com/{}", "é".repeat(290));
+        assert!(long_loc.encode_utf16().count() > MAX_URL_LEN);
+        let long_redir = serve_once(
+            "302 Found",
+            &format!("Location: {long_loc}\r\n"),
+            Vec::new(),
+        )
+        .await;
+        let too_long =
+            check_image_url_inner(&long_redir, true, MAX_IMAGE_BYTES, Duration::from_secs(3)).await;
+        assert!(!too_long.ok);
+        assert!(
+            too_long.error.as_deref().unwrap_or("").contains("300"),
+            "unexpected error: {:?}",
+            too_long.error
+        );
 
         // Timeout returns a plain error
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

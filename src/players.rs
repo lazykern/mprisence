@@ -127,10 +127,13 @@ pub fn source_id_for_live(
 ) -> String {
     let (resolution, allowed) =
         crate::player::listing::resolve_player(cfg, identity, bus_name, url, title);
-    let web_player_match = resolution
-        .web_player_key
-        .as_ref()
-        .and_then(|_| cfg.matched_web_player_for_url(url));
+    let web_player_match = resolution.web_player_key.as_ref().map(|key| {
+        let wp = cfg
+            .effective_web_player_configs()
+            .remove(key)
+            .unwrap_or_default();
+        (key.clone(), wp)
+    });
     let synthetic = ListedPlayer {
         id: normalize_player_identity(identity),
         player_bus_name: bus_name.to_string(),
@@ -1240,6 +1243,21 @@ mod tests {
         assert_eq!(by_id["player:vlc"].seen_since_start, None);
         assert_eq!(by_id["player:my_unseen_app"].seen_since_start, Some(false));
         assert_eq!(by_id["player:my_seen_app"].seen_since_start, Some(true));
+    }
+
+    #[test]
+    fn source_id_for_live_resolves_title_matched_website() {
+        use crate::config::load_default_config;
+
+        let cfg = load_default_config().unwrap();
+        let id = super::source_id_for_live(
+            &cfg,
+            "Chromium",
+            "chromium",
+            None,
+            Some("My Song | YouTube Music"),
+        );
+        assert_eq!(id, "web:youtube_music");
     }
 
     #[test]
