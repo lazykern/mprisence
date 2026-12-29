@@ -46,6 +46,8 @@ const RETRY_PAUSES: [Duration; 3] = [
 const RATE_WINDOW: Duration = Duration::from_secs(20);
 #[cfg(unix)]
 const MAX_SENDS_BEFORE_RETRY: usize = 4;
+#[cfg(unix)]
+const MAX_SENDS_PER_WINDOW: usize = 5;
 
 /// Latest Discord response to `SET_ACTIVITY` on a player's IPC connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,13 +131,17 @@ impl ReplyState {
         let Some(pause) = RETRY_PAUSES.get(delivery.retries) else {
             return false;
         };
-        let recent = delivery
+        let latest = delivery.sent.back().copied().max(delivery.retried_at);
+        self.recent_sends(now) < MAX_SENDS_BEFORE_RETRY
+            && latest.is_some_and(|at| now.duration_since(at) >= *pause)
+    }
+
+    fn recent_sends(&self, now: Instant) -> usize {
+        self.delivery
             .sent
             .iter()
             .filter(|sent| now.duration_since(**sent) < RATE_WINDOW)
-            .count();
-        let latest = delivery.sent.back().copied().max(delivery.retried_at);
-        recent < MAX_SENDS_BEFORE_RETRY && latest.is_some_and(|at| now.duration_since(at) >= *pause)
+            .count()
     }
 
     fn start_retry(&mut self, now: Instant) {
@@ -481,6 +487,13 @@ impl DiscordClient {
             .is_ok_and(|state| state.delivery.lost)
     }
 
+    /// Whether one more update stays within Discord's rate limit.
+    pub fn may_send(&self) -> bool {
+        self.reply_state
+            .lock()
+            .is_ok_and(|state| state.recent_sends(Instant::now()) < MAX_SENDS_PER_WINDOW)
+    }
+
     pub fn retry_due(&self) -> bool {
         self.reply_state
             .lock()
@@ -689,6 +702,10 @@ impl DiscordClient {
 
     pub fn connection_lost(&self) -> bool {
         false
+    }
+
+    pub fn may_send(&self) -> bool {
+        true
     }
 
     pub fn retry_due(&self) -> bool {
@@ -1063,6 +1080,8 @@ mod unix_client_tests {
             state.record_send(after(start, second));
         }
         assert!(!state.retry_due(after(start, 9)));
+        assert_eq!(state.recent_sends(after(start, 9)), 4);
+        assert_eq!(state.recent_sends(after(start, 21)), 2);
         assert!(state.retry_due(after(start, 20)));
     }
 

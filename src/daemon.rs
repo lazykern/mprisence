@@ -127,7 +127,10 @@ impl Mprisence {
     async fn handle_config_change(&mut self) -> Result<(), MprisenceError> {
         info!("Configuration change detected, updating components");
         self.config = get_config();
-        self.loaded = Arc::new(self.config.snapshot());
+        let loaded = Arc::new(self.config.snapshot());
+        let cover_changed = serde_json::to_value(&loaded.cover).ok()
+            != serde_json::to_value(&self.loaded.cover).ok();
+        self.loaded = loaded;
         self.source_ids.clear();
 
         self.template_manager = Arc::new(template::TemplateManager::new(&self.config)?);
@@ -140,6 +143,7 @@ impl Mprisence {
                     self.template_manager.clone(),
                     self.cover_manager.clone(),
                     self.config.clone(),
+                    cover_changed,
                 );
                 continue;
             }
@@ -172,6 +176,7 @@ impl Mprisence {
                     self.template_manager.clone(),
                     self.cover_manager.clone(),
                     self.config.clone(),
+                    cover_changed,
                 );
             }
         }

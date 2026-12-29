@@ -321,6 +321,27 @@ fn inherit_blank_identity(
     current
 }
 
+/// Whether two activities look alike on the card. The start and end move by a
+/// second or so between two reads of the same position.
+fn looks_the_same(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match (a, b) {
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter().all(|(key, left)| {
+                    let Some(right) = b.get(key) else {
+                        return false;
+                    };
+                    match (key.as_str(), left.as_i64(), right.as_i64()) {
+                        ("start" | "end", Some(left), Some(right)) => left.abs_diff(right) <= 2,
+                        _ => looks_the_same(left, right),
+                    }
+                })
+        }
+        _ => a == b,
+    }
+}
+
 fn resolve_status_display_type(player_config: &PlayerConfig) -> StatusDisplayType {
     if player_config.app_id == DEFAULT_PLAYER_APP_ID
         && player_config.status_display_type == StatusDisplayType::Name
@@ -674,6 +695,10 @@ pub struct Presence {
     /// Prevents redundant Clear→Clear log spam from duplicate players.
     discord_activity_is_set: Arc<AtomicBool>,
     last_published: Option<PublishedActivity>,
+    /// The activity last written to the current Discord connection.
+    last_sent: Option<serde_json::Value>,
+    /// A reload may have changed what is shown, and the card has not caught up.
+    refresh_pending: bool,
     last_render_context: Option<crate::template::RenderContext>,
     /// False until the first Discord push completes. When false, the health
     /// tracker is bypassed so initial discovery always pushes at least once.
@@ -740,6 +765,8 @@ impl Presence {
             last_observed_track: None,
             discord_activity_is_set: Arc::new(AtomicBool::new(false)),
             last_published: None,
+            last_sent: None,
+            refresh_pending: false,
             last_render_context: None,
             first_update_done: AtomicBool::new(false),
             config,
@@ -879,6 +906,7 @@ impl Presence {
         if let Some(client) = self.discord_client.take() {
             self.discord_activity_is_set.store(false, Ordering::Relaxed);
             self.last_published = None;
+            self.last_sent = None;
             self.needs_reconnection.store(false, Ordering::Relaxed);
             *self.last_effective_app_id.lock() = None;
             if self.needs_initial_connection.load(Ordering::Relaxed) {
@@ -996,7 +1024,7 @@ impl Presence {
             last_event: now, // latest event is right now
         };
 
-        if self.retry_delivery(&track).await? {
+        if self.retry_delivery(&track).await? || self.refresh_shown(&track).await? {
             self.health.lock().observe_progress(&input);
             return Ok(());
         }
@@ -1124,6 +1152,28 @@ impl Presence {
             "Sending the activity for {} to Discord again",
             self.player.identity()
         );
+        self.last_sent = None;
+        let art_decision = self.health.lock().art_decision(track);
+        let result = self.update_activity(art_decision, None, None).await;
+        if matches!(result, Err(DiscordError::ActivityError(_))) {
+            self.last_player_state = None;
+            self.needs_reconnection.store(true, Ordering::Relaxed);
+        }
+        result.map(|_| true)
+    }
+
+    /// Rebuilds the shown activity after a reload, once the rate limit allows,
+    /// so the settings saved last are the ones that arrive. Returns whether it
+    /// did.
+    async fn refresh_shown(&mut self, track: &TrackFingerprint) -> Result<bool, DiscordError> {
+        if !self.refresh_pending
+            || !self
+                .discord_client
+                .as_ref()
+                .is_some_and(|client| client.lock().may_send())
+        {
+            return Ok(false);
+        }
         let art_decision = self.health.lock().art_decision(track);
         let result = self.update_activity(art_decision, None, None).await;
         if matches!(result, Err(DiscordError::ActivityError(_))) {
@@ -1365,6 +1415,8 @@ impl Presence {
         };
 
         if playback_status == PlaybackStatus::Stopped || playback_status == PlaybackStatus::Paused {
+            self.refresh_pending = false;
+            self.last_sent = None;
             if resolution.is_some() {
                 self.last_player_state = None;
             }
@@ -1598,6 +1650,8 @@ impl Presence {
         };
 
         if player_config.blocks_streaming(track_url_ref) {
+            self.refresh_pending = false;
+            self.last_sent = None;
             self.artwork.job = None;
             discord_client.lock().clear_pending();
             info!(
@@ -1789,7 +1843,11 @@ impl Presence {
             playback_state: format!("{playback_status:?}").to_lowercase(),
             discord_status: None,
         };
-        tokio::task::spawn_blocking(move || {
+        let unless_same_as = self
+            .refresh_pending
+            .then(|| self.last_sent.clone())
+            .flatten();
+        let sent = tokio::task::spawn_blocking(move || {
             if cover_for_push.is_none() || player_config.show_icon {
                 warn_if_invalid_icon(&player_config.icon, &player_identity);
             }
@@ -1802,9 +1860,14 @@ impl Presence {
                 activity_type,
                 status_display_type,
             });
+            let value = serde_json::to_value(&activity).unwrap_or_default();
+            if unless_same_as.is_some_and(|sent| looks_the_same(&sent, &value)) {
+                return Ok(None);
+            }
             discord_client
                 .lock()
                 .set_activity_tracked(activity)
+                .map(|()| Some(value))
                 .map_err(|err| DiscordError::ActivityError(err.to_string()))
         })
         .await
@@ -1816,8 +1879,14 @@ impl Presence {
             }
             err
         })?;
+        self.refresh_pending = false;
         self.discord_activity_is_set.store(true, Ordering::Relaxed);
         self.last_published = Some(published);
+        let Some(sent) = sent else {
+            debug!("Nothing visible changed for {}", self.player.identity());
+            return Ok(());
+        };
+        self.last_sent = Some(sent);
         if !self.error_logged.load(Ordering::Relaxed) {
             info!(
                 "Updated Discord activity for {} - {} ({:?})",
@@ -1978,24 +2047,32 @@ impl Presence {
         template_manager: Arc<TemplateManager>,
         cover_manager: Arc<CoverManager>,
         config: Arc<ConfigManager>,
+        cover_changed: bool,
     ) {
         trace!(
             "Updating presence managers for player: {}",
             self.player.identity()
         );
-        self.artwork.clear();
-        self.artwork_art_source = None;
         self.template_manager = template_manager;
         self.cover_manager = cover_manager;
         self.config = config;
         trace!("Presence managers updated successfully");
 
-        self.last_player_state = None;
+        self.last_rendered_snapshot = None;
+        self.last_activity_texts = None;
         self.cmus.reset();
-        *self.last_pushed_track_id.lock() = None;
-        *self.last_pushed_track_url.lock() = None;
-        self.last_resolved_cover_art = None;
-        self.last_observed_track = None;
+        if cover_changed {
+            self.artwork.clear();
+            self.artwork_art_source = None;
+            self.last_resolved_cover_art = None;
+        }
+        // A shown activity is rebuilt in place. Anything else is looked at
+        // afresh, because the reload may have made it showable.
+        if self.discord_activity_is_set.load(Ordering::Relaxed) {
+            self.refresh_pending = true;
+        } else {
+            self.last_player_state = None;
+        }
     }
 
     /// Event-driven mode entry point. Returns `ShouldRemove` when the listener has terminated
@@ -2224,6 +2301,19 @@ impl Drop for Presence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reload_sends_only_what_looks_different() {
+        let activity = |details: &str, start: u64| serde_json::json!({"details": details, "timestamps": {"start": start, "end": start + 100}});
+        let shown = activity("Song", 1000);
+        assert!(looks_the_same(&shown, &activity("Song", 1002)));
+        assert!(!looks_the_same(&shown, &activity("Song", 1030)));
+        assert!(!looks_the_same(&shown, &activity("Song by A", 1000)));
+        assert!(!looks_the_same(
+            &shown,
+            &serde_json::json!({"details": "Song"})
+        ));
+    }
 
     #[test]
     fn names_the_cause_that_blocks_the_others_first() {
