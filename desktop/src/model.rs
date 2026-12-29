@@ -1,3 +1,4 @@
+use mprisence::config::load_config_from_file;
 use std::path::Path;
 use std::time::Instant;
 
@@ -99,18 +100,28 @@ pub fn refusal_text(reason: Option<&str>) -> String {
     }
 }
 
+/// The short words for a row and the sentence behind them.
+pub fn not_shown_words(reason: Option<&str>) -> Option<(&'static str, &'static str)> {
+    Some(match reason? {
+        "discord_connection" => (
+            "Cannot reach Discord",
+            "mprisence cannot connect to Discord. Try restarting Discord.",
+        ),
+        "unreadable_player" => (
+            "Cannot read player",
+            "mprisence cannot read this player. Try restarting the player.",
+        ),
+        "waiting_for_cover" => ("Waiting for cover", "It is waiting for the cover picture."),
+        "stalled" => (
+            "Looks stuck",
+            "It looks stuck or finished. Try pausing and playing again.",
+        ),
+        _ => return None,
+    })
+}
+
 pub fn not_shown_text(reason: Option<&str>) -> &'static str {
-    match reason {
-        Some("discord_connection") => {
-            "mprisence cannot connect to Discord. Try restarting Discord."
-        }
-        Some("unreadable_player") => {
-            "mprisence cannot read this player. Try restarting the player."
-        }
-        Some("waiting_for_cover") => "It is waiting for the cover picture.",
-        Some("stalled") => "It looks stuck or finished. Try pausing and playing again.",
-        _ => "It is not on Discord yet.",
-    }
+    not_shown_words(reason).map_or("It is not on Discord yet.", |(_, sentence)| sentence)
 }
 
 fn without_code(reason: &str) -> &str {
@@ -284,6 +295,8 @@ pub struct BrokenConfig {
     pub message: String,
     pub line: Option<usize>,
     pub snippet: Option<String>,
+    /// The file still reads, so the app may write the fix.
+    pub editable: bool,
 }
 
 impl BrokenConfig {
@@ -294,6 +307,7 @@ impl BrokenConfig {
             Some(format!("{n}   {text}"))
         });
         Self {
+            editable: load_config_from_file(path).is_ok(),
             message: message
                 .lines()
                 .next()
@@ -311,6 +325,13 @@ pub struct ConfigFile {
     pub path: String,
     pub writable: bool,
     pub broken: Option<BrokenConfig>,
+}
+
+impl ConfigFile {
+    /// The file cannot be read, so nothing may be written over it.
+    pub fn unreadable(&self) -> bool {
+        self.broken.as_ref().is_some_and(|b| !b.editable)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -441,7 +462,10 @@ impl AppSnapshot {
                 Some(DiscordAnswer::Waiting) | None => return RowStatus::None,
             }
         }
-        RowStatus::None
+        match not_shown_words(row.not_shown_reason.as_deref()) {
+            Some((short, sentence)) => RowStatus::NotShown(short, sentence),
+            None => RowStatus::None,
+        }
     }
 
     pub fn live_position_ms(&self, act: &ActivityInfo, now: Instant) -> Option<u64> {
@@ -477,6 +501,7 @@ pub enum RowStatus {
     NotAllowed,
     WebDisabled,
     StreamingOff,
+    NotShown(&'static str, &'static str),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

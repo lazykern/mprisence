@@ -362,6 +362,27 @@ impl ConfigManager {
         Ok(())
     }
 
+    /// The error for a file that loads but that the service cannot apply.
+    pub fn apply_error(&self, reason: &str) -> (String, Option<usize>) {
+        let templates = self.template_config();
+        let lines = [
+            ("details", &templates.details),
+            ("state", &templates.state),
+            ("large_text", &templates.large_text),
+            ("small_text", &templates.small_text),
+        ];
+        for (key, source) in lines {
+            if let Err(why) = crate::template::validate_template(source) {
+                let path = ["template".to_string(), key.to_string()];
+                let line = std::fs::read_to_string(&self.path)
+                    .ok()
+                    .and_then(|text| find_line_for_figment_path(&text, &path));
+                return (format!("config.toml has a mistake in {key}, {why}"), line);
+            }
+        }
+        (reason.to_string(), None)
+    }
+
     pub fn last_error(&self) -> Option<(String, Option<usize>)> {
         self.last_error.read().ok().and_then(|g| g.clone())
     }

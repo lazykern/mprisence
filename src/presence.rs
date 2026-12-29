@@ -75,7 +75,7 @@ fn is_regional_indicator(ch: char) -> bool {
 
 /// Normalizes a Discord activity line or hover text to satisfy Discord's
 /// 2..=128 UTF-16 code unit limits and omit whitespace-only strings.
-fn normalize_discord_text(text: &str) -> String {
+pub fn normalize_discord_text(text: &str) -> String {
     if text.trim().is_empty() {
         return String::new();
     }
@@ -1094,8 +1094,13 @@ impl Presence {
         // Seed `last_player_state` so the next polling tick's diff sees no change
         // and skips re-pushing (and re-fetching cover art) for the same track.
         self.last_player_state = Some(PlaybackState::from(&self.player));
-        self.update_activity(health::ArtDecision::default(), None, None)
-            .await
+        let result = self
+            .update_activity(health::ArtDecision::default(), None, None)
+            .await;
+        if matches!(result, Err(DiscordError::ActivityError(_))) {
+            self.needs_reconnection.store(true, Ordering::Relaxed);
+        }
+        result
     }
 
     fn ensure_connection(&mut self) -> Result<(), DiscordError> {

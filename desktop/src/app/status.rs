@@ -5,7 +5,8 @@ use egui::{
     Sense, Stroke, StrokeKind, TextureHandle, Ui, UiBuilder, Vec2,
 };
 
-use super::view::{View, HEADING_ROW};
+use super::card::Part;
+use super::view::{Asked, Tab, View, HEADING_ROW};
 use crate::bidi::reorder_for_display;
 use crate::controls;
 use crate::cover::is_web_url;
@@ -20,11 +21,17 @@ const COVER: f32 = 86.0;
 const BADGE: f32 = 28.0;
 const ROW_HEIGHT: f32 = 44.0;
 const ROW_OUTSET: f32 = 8.0;
-const COVER_GAP: f32 = SPACE_12;
+const COVER_GAP: f32 = 14.0;
+pub(super) const PART: f32 = 24.0;
+pub(super) const PART_PAD: f32 = 7.0;
+const PART_GAP: f32 = 3.0;
+const HEADER_GAP: f32 = 9.0;
+pub(super) const CARD_GAP: f32 = 10.0;
 
 impl View {
     pub(super) fn draw_stage(&mut self, ui: &mut Ui, wide: bool, now: Instant, p: &Palette) {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
+        self.card.beside = wide;
         let activities: Vec<ActivityInfo> = self
             .snapshot
             .state
@@ -32,12 +39,27 @@ impl View {
             .map(|s| s.activities.clone())
             .unwrap_or_default();
 
-        let selected = activities
+        let found = activities
             .iter()
-            .position(|a| Some(&a.player_id) == self.selected_player.as_ref())
-            .unwrap_or(0);
-        if let Some(act) = activities.get(selected) {
-            self.selected_player = Some(act.player_id.clone());
+            .position(|a| Some(&a.player_id) == self.selected_player.as_ref());
+        // An open panel stays with its player, even after it stops.
+        let pinned = self
+            .card
+            .open
+            .as_ref()
+            .map(|o| o.player_id.clone())
+            .filter(|id| !id.is_empty());
+        let selected = match (&pinned, found) {
+            (Some(_), None) => activities.len(),
+            _ => found.unwrap_or(0),
+        };
+        match activities.get(selected) {
+            Some(act) => self.selected_player = Some(act.player_id.clone()),
+            None => {
+                if pinned.is_some() {
+                    self.selected_player = pinned.clone();
+                }
+            }
         }
 
         let narrow = ui.ctx().content_rect().width() <= 560.0;
@@ -46,7 +68,12 @@ impl View {
         } else {
             CARD_MAX.min(ui.available_width())
         };
-        let picker = activities.len() > 1;
+        let picker = activities.len() > 1 && selected < activities.len();
+        let shown = activities
+            .get(selected)
+            .map(|a| a.player_id.clone())
+            .or(pinned)
+            .filter(|_| self.tab == Tab::Status);
         let (row, _) = ui.allocate_exact_size(Vec2::new(card_width, HEADING_ROW), Sense::hover());
         let mut heading_ui = ui.new_child(
             UiBuilder::new()
@@ -55,17 +82,20 @@ impl View {
         );
         let heading = theme::heading(&mut heading_ui, "Preview", p);
         self.mark("preview_heading", heading.rect);
-        if picker && !wide {
-            let slot = Rect::from_min_max(
-                Pos2::new(heading.rect.right() + SPACE_12, row.top()),
-                row.max,
-            );
-            self.draw_preview_picker(ui, slot, &activities, selected, p);
-        }
+        let mut slot = Rect::from_min_max(
+            Pos2::new(heading.rect.right() + SPACE_12, row.top()),
+            row.max,
+        );
         if picker && wide {
             ui.add_space(SPACE_4);
-            let (slot, _) =
-                ui.allocate_exact_size(Vec2::new(card_width, HEADING_ROW), Sense::hover());
+            slot = ui
+                .allocate_exact_size(Vec2::new(card_width, HEADING_ROW), Sense::hover())
+                .0;
+        }
+        if let Some(id) = shown {
+            slot.max.x = self.draw_settings_button(ui, slot, id, p) - SPACE_8;
+        }
+        if picker {
             self.draw_preview_picker(ui, slot, &activities, selected, p);
         }
         ui.add_space(SPACE_8);
@@ -96,11 +126,34 @@ impl View {
                 let pos_ms = self.snapshot.live_position_ms(act, now);
                 self.draw_discord_card(ui, card_width, act, pos_ms, dimmed, p);
             }
-            None => {
-                let (title, reason) = empty_card_words(&self.snapshot.open_players());
-                draw_empty_card(ui, card_width, &title, reason, p);
-            }
+            None => match self.example_activity() {
+                Some(act) => self.draw_discord_card(ui, card_width, &act, None, false, p),
+                None => {
+                    let (title, reason) = empty_card_words(&self.snapshot.open_players());
+                    draw_empty_card(ui, card_width, &title, reason, p);
+                }
+            },
         }
+    }
+
+    /// The way to the shown player's own page. Returns where the button starts.
+    fn draw_settings_button(&mut self, ui: &mut Ui, slot: Rect, id: String, p: &Palette) -> f32 {
+        let label = if id.starts_with("web:") {
+            "Website settings"
+        } else {
+            "Player settings"
+        };
+        let mut side = ui.new_child(
+            UiBuilder::new()
+                .max_rect(slot)
+                .layout(Layout::right_to_left(Align::Center)),
+        );
+        let response = theme::action_button(&mut side, label, false, false, true, p);
+        self.mark("player_settings", response.rect);
+        if response.clicked() {
+            self.asked = Some(Asked::Settings(id));
+        }
+        response.rect.left()
     }
 
     fn draw_preview_picker(
@@ -122,6 +175,7 @@ impl View {
         child.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0, p.edge);
         let resp = ComboBox::from_id_salt("preview_player")
             .width(slot.width())
+            .icon(controls::chevron)
             .truncate()
             .selected_text(RichText::new(selected_label).color(p.ink))
             .show_ui(&mut child, |ui| {
@@ -130,6 +184,7 @@ impl View {
                     let chosen = self.selected_player.as_ref() == Some(&act.player_id);
                     if ui.selectable_label(chosen, label).clicked() {
                         self.selected_player = Some(act.player_id.clone());
+                        self.card.follow(&act.player_id, &act.player_name);
                     }
                 }
             });
@@ -162,6 +217,8 @@ impl View {
         dimmed: bool,
         p: &Palette,
     ) {
+        let (act, notes) = self.card_shown(act);
+        let act = &act;
         let heading_color = if dimmed { p.dc_dimmed_ink } else { p.dc_ink };
         let body_color = if dimmed { p.dc_dimmed_ink } else { p.dc_dim };
         let elapsed_color = if dimmed { p.dc_dim } else { p.dc_elapsed };
@@ -177,25 +234,71 @@ impl View {
             .and_then(|u| self.cover_cache.get_or_load(ui.ctx(), u));
         let (icon, show_icon) = self.icon_texture(ui.ctx(), &act.player_id);
         let inner_width = card_width - 2.0 * (SPACE_12 + 1.0);
+        let mut part = None;
 
         let frame = card_frame(p).show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             ui.set_width(inner_width);
 
             let header = format!("{} {}", activity_verb(&act.activity_type), act.player_name);
-            let header = ui.add(
-                egui::Label::new(
-                    RichText::new(reorder_for_display(&header).as_ref())
-                        .font(theme::font_regular(13.0))
-                        .color(heading_color),
-                )
-                .truncate(),
-            );
-            self.mark("card_header", header.rect);
-            ui.add_space(SPACE_8);
+            let example = self.example_label(&act.player_id);
+            let (row, _) = ui.allocate_exact_size(Vec2::new(inner_width, PART), Sense::hover());
+            let mut name_row = row;
+            if let Some(said) = example {
+                let mut side = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(row)
+                        .layout(Layout::right_to_left(Align::Center)),
+                );
+                let text = RichText::new(said)
+                    .font(theme::font_regular(13.0))
+                    .color(body_color);
+                name_row.set_right(side.label(text).rect.left() - 10.0);
+            }
+            let text = RichText::new(reorder_for_display(&header).as_ref())
+                .font(theme::font_regular(13.0))
+                .color(heading_color);
+            self.part_text(ui, Part::Name, name_row, text, p, &mut part);
+            self.mark("card_header", name_row.shrink2(Vec2::new(PART_PAD, 0.0)));
+            ui.add_space(HEADER_GAP);
 
-            let (body, _) = ui.allocate_exact_size(Vec2::new(inner_width, COVER), Sense::hover());
-            let cover_rect = Rect::from_min_size(body.min, Vec2::splat(COVER));
+            let text_width = inner_width - COVER - COVER_GAP;
+            let mut lines = Vec::new();
+            if !act.details.is_empty() {
+                let font = theme::font_semibold(ui.ctx(), 15.0);
+                lines.push((Part::First, &act.details, font, heading_color));
+            }
+            for (which, line) in [(Part::Second, &act.state), (Part::Third, &act.large_text)] {
+                if !line.is_empty() {
+                    lines.push((which, line, theme::font_regular(14.0), body_color));
+                }
+            }
+            let note_height = |ui: &Ui, note: &str| {
+                ui.painter()
+                    .layout(
+                        note.to_owned(),
+                        theme::font_regular(12.0),
+                        body_color,
+                        text_width - 2.0 * PART_PAD,
+                    )
+                    .size()
+                    .y
+            };
+            let rows = lines.len() + usize::from(pos_ms.is_some());
+            let mut height = rows as f32 * (PART + PART_GAP) - PART_GAP;
+            for (which, ..) in &lines {
+                for note in notes.of(*which) {
+                    height += note_height(ui, note) + PART_GAP;
+                }
+            }
+            let height = height.max(0.0);
+
+            let (body, _) =
+                ui.allocate_exact_size(Vec2::new(inner_width, height.max(COVER)), Sense::hover());
+            let cover_rect = Rect::from_min_size(
+                Pos2::new(body.left(), body.top() + (body.height() - COVER) / 2.0),
+                Vec2::splat(COVER),
+            );
             self.mark("cover", cover_rect);
             let (id, name) = (&act.player_id, &act.player_name);
             match &cover {
@@ -206,68 +309,60 @@ impl View {
                     }
                 }
             }
+            self.hot_picture(ui, Part::Cover, cover_rect, p, &mut part);
             if let (Some(_), Some(icon), true) = (&cover, &icon, show_icon) {
                 let badge = Rect::from_min_size(
                     cover_rect.max - Vec2::splat(BADGE - 6.0),
                     Vec2::splat(BADGE),
                 );
                 paint_picture(ui, icon, badge, tint, p);
+                self.hot_picture(ui, Part::Icon, badge, p, &mut part);
             }
 
-            let text = Rect::from_min_max(
-                Pos2::new(cover_rect.right() + COVER_GAP, body.top()),
-                body.max,
-            );
-            let mut lines = Vec::new();
-            if !act.details.is_empty() {
-                let font = theme::font_semibold(ui.ctx(), 15.0);
-                lines.push((&act.details, font, heading_color));
-            }
-            for line in [&act.state, &act.large_text] {
-                if !line.is_empty() {
-                    lines.push((line, theme::font_regular(14.0), body_color));
-                }
-            }
-            let bar_height = ui.fonts_mut(|f| f.row_height(&theme::font_regular(12.0)));
-            let mut height: f32 = lines
-                .iter()
-                .map(|(_, font, _)| ui.fonts_mut(|f| f.row_height(font)) + SPACE_4)
-                .sum();
-            height += if pos_ms.is_some() {
-                bar_height
-            } else {
-                -SPACE_4
-            };
-
-            let mut column = ui.new_child(
-                UiBuilder::new()
-                    .max_rect(text)
-                    .layout(Layout::top_down(Align::Min)),
-            );
-            column.spacing_mut().item_spacing = Vec2::ZERO;
-            column.add_space(((COVER - height) / 2.0).max(0.0));
-            for (index, (line, font, color)) in lines.into_iter().enumerate() {
-                if index > 0 {
-                    column.add_space(SPACE_4);
-                }
+            let left = cover_rect.right() + COVER_GAP;
+            let mut top = body.top() + (body.height() - height) / 2.0;
+            for (which, line, font, color) in lines {
+                let rect = Rect::from_min_size(Pos2::new(left, top), Vec2::new(text_width, PART));
                 let shown = reorder_for_display(line);
-                column
-                    .add(
-                        egui::Label::new(RichText::new(shown.as_ref()).font(font).color(color))
-                            .truncate(),
-                    )
+                let text = RichText::new(shown.as_ref()).font(font).color(color);
+                self.part_text(ui, which, rect, text, p, &mut part)
                     .on_hover_text(shown.as_ref());
+                top += PART + PART_GAP;
+                for note in notes.of(which) {
+                    let height = note_height(ui, note);
+                    let at = Rect::from_min_size(
+                        Pos2::new(left + PART_PAD, top),
+                        Vec2::new(text_width - 2.0 * PART_PAD, height),
+                    );
+                    ui.new_child(UiBuilder::new().max_rect(at)).add(
+                        egui::Label::new(
+                            RichText::new(*note)
+                                .font(theme::font_regular(12.0))
+                                .color(body_color),
+                        )
+                        .wrap(),
+                    );
+                    top += height + PART_GAP;
+                }
             }
             if let Some(pos) = pos_ms {
-                column.add_space(SPACE_4);
+                let rect = Rect::from_min_size(Pos2::new(left, top), Vec2::new(text_width, PART));
+                let under = ui.painter().add(egui::Shape::Noop);
                 let duration = act
                     .duration_ms
                     .filter(|&d| d > 0)
                     .filter(|_| act.activity_type.eq_ignore_ascii_case("listening"));
+                let font = theme::font_regular(if duration.is_some() { 12.0 } else { 13.0 });
+                let line = ui.fonts_mut(|f| f.row_height(&font));
+                let inner = Rect::from_center_size(
+                    rect.center(),
+                    Vec2::new(rect.width() - 2.0 * PART_PAD, line),
+                );
+                let mut child = ui.new_child(UiBuilder::new().max_rect(inner));
                 match duration {
                     Some(duration) => {
                         let end = draw_progress_bar(
-                            &mut column,
+                            &mut child,
                             pos,
                             duration,
                             heading_color,
@@ -277,16 +372,30 @@ impl View {
                         self.mark("time_end", end);
                     }
                     None => {
-                        column.label(
+                        child.label(
                             RichText::new(format!("{} played", format_duration(pos)))
-                                .font(theme::font_regular(13.0))
+                                .font(font)
                                 .color(elapsed_color),
                         );
                     }
                 }
+                self.hot(ui, Part::Time, rect, under, p, &mut part);
             }
         });
         self.mark("card", frame.response.rect);
+        ui.add_space(CARD_GAP);
+        self.draw_below_card(ui, card_width, act, p, &mut part);
+        if let Some(part) = part {
+            if self.tab == Tab::Status && !self.search.open {
+                self.card.open(part, &act.player_id, &act.player_name);
+            } else {
+                self.asked = Some(Asked::Part(
+                    part,
+                    act.player_id.clone(),
+                    act.player_name.clone(),
+                ));
+            }
+        }
     }
 
     pub(super) fn draw_open_now(&mut self, ui: &mut Ui, p: &Palette, actions: &mut Vec<UiAction>) {
@@ -338,8 +447,7 @@ impl View {
             Some(path) => self.snapshot.settings.is_some() && !self.forms.is_sending(path),
             None => !self.snapshot.busy_players.contains(&player.id),
         };
-        let enabled =
-            ready && self.snapshot.config.writable && self.snapshot.config.broken.is_none();
+        let enabled = ready && self.snapshot.config.writable && !self.snapshot.config.unreadable();
         let mut slot = ui.new_child(
             UiBuilder::new()
                 .max_rect(row)
@@ -422,6 +530,7 @@ impl View {
             RowStatus::NotAllowed => "Not on your allowed list",
             RowStatus::WebDisabled => "Website detection is off",
             RowStatus::StreamingOff => "",
+            RowStatus::NotShown(short, _) => short,
         };
         let mut text_right = row.right();
         if status == RowStatus::StreamingOff {
@@ -447,8 +556,14 @@ impl View {
             let resp = status_ui
                 .add(egui::Label::new(RichText::new(status_text).font(font).color(color)).extend());
             self.mark(format!("row_status:{}", player.id), resp.rect);
-            if let RowStatus::Refused(Some(reason)) = &status {
-                resp.on_hover_text(reason);
+            match &status {
+                RowStatus::Refused(Some(reason)) => {
+                    resp.on_hover_text(reason);
+                }
+                RowStatus::NotShown(_, sentence) => {
+                    resp.on_hover_text(*sentence);
+                }
+                _ => {}
             }
             text_right = slot.left() - SPACE_12;
         }

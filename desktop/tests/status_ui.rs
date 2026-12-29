@@ -227,6 +227,7 @@ fn discord_closed_is_said_once() {
 
 fn broken() -> Option<BrokenConfig> {
     Some(BrokenConfig {
+        editable: false,
         message: "config.toml has a syntax error on line 14: x".into(),
         line: Some(14),
         snippet: Some("14   show_icon = ture".into()),
@@ -437,23 +438,32 @@ fn edges_line_up() {
         near(at("preview_heading").left(), edge, "preview heading");
         near(at("card").left(), edge, "card");
         near(at("open_heading").left(), column, "open heading");
-        near(at("picker").right(), at("card").right(), "picker end");
+        near(
+            at("player_settings").right(),
+            at("card").right(),
+            "button end",
+        );
+        near(
+            at("picker").right(),
+            at("player_settings").left() - 8.0,
+            "picker end",
+        );
         if width <= 560.0 {
             near(at("card").right(), right, "narrow card");
         }
         near(
             at("time_end").right(),
-            at("card").right() - 13.0,
+            at("card").right() - 20.0,
             "end time",
         );
         near(
             at("card_header").left() - at("card").left(),
-            13.0,
+            20.0,
             "left pad",
         );
         near(at("card_header").top() - at("card").top(), 13.0, "top pad");
         near(
-            at("card").bottom() - at("cover").bottom(),
+            at("card").bottom() - at("part:time").bottom(),
             13.0,
             "bottom pad",
         );
@@ -721,4 +731,44 @@ fn a_playing_player_says_why_it_is_not_on_discord() {
         harness.get_by_label("Spotify is playing");
         harness.get_by_label(words);
     }
+}
+
+#[test]
+fn a_row_says_why_it_is_not_on_discord_beside_one_that_is() {
+    for (reason, short) in [
+        ("discord_connection", "Cannot reach Discord"),
+        ("unreadable_player", "Cannot read player"),
+        ("waiting_for_cover", "Waiting for cover"),
+        ("stalled", "Looks stuck"),
+    ] {
+        let mut snap = playing_snapshot();
+        let row = &mut snap.players[1];
+        row.state = Some("playing".into());
+        row.title = Some("A very long song title that cannot fit beside the reason".repeat(2));
+        row.not_shown_reason = Some(reason.into());
+        let mut harness = build_harness(snap, 480.0, 720.0);
+        harness.run();
+        harness.get_by_label("On Discord");
+        harness.get_by_label(short);
+        let at = |key: &str| harness.state().layout[key];
+        let status = at("row_status:player:strawberry");
+        let text = at("row_text:player:strawberry");
+        let right = at("row_status:web:youtube_music").right();
+        assert!((status.right() - right).abs() < 0.6, "{reason}");
+        assert!(text.right() < status.left(), "{reason}");
+        assert!(text.width() > 150.0, "{reason}: {}", text.width());
+    }
+}
+
+#[test]
+fn a_row_without_a_known_reason_stays_quiet() {
+    let mut snap = playing_snapshot();
+    snap.players[1].state = Some("playing".into());
+    snap.players[1].not_shown_reason = Some("something_new".into());
+    let mut harness = build_harness(snap, 480.0, 720.0);
+    harness.run();
+    assert!(!harness
+        .state()
+        .layout
+        .contains_key("row_status:player:strawberry"));
 }

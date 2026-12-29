@@ -1,53 +1,9 @@
 //! Controls only the Players page draws.
 
-use egui::{Align2, Color32, CornerRadius, RichText, Role, Sense, Stroke, Ui, Vec2, WidgetInfo};
+use egui::{Color32, CornerRadius, RichText, Role, Sense, Stroke, Ui, Vec2, WidgetInfo};
 
 use crate::controls;
 use crate::theme::{self, Palette, SPACE_12, SPACE_4, SPACE_8};
-
-/// One of a few choices side by side. Returns the one clicked.
-pub fn segments(ui: &mut Ui, options: &[(&str, &str)], on: usize, p: &Palette) -> Option<usize> {
-    let mut picked = None;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
-        let room = ui.available_width() / options.len() as f32 - 2.0;
-        for (i, (label, name)) in options.iter().enumerate() {
-            let chosen = on == i;
-            let font = theme::font_regular(14.0);
-            let wide = ui
-                .painter()
-                .layout_no_wrap((*label).to_owned(), font.clone(), p.ink)
-                .size()
-                .x;
-            let size = Vec2::new((wide + 22.0).min(room), 28.0);
-            let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-            let fill = if chosen {
-                p.sel
-            } else if response.hovered() {
-                p.hov
-            } else {
-                Color32::TRANSPARENT
-            };
-            ui.painter().rect_filled(rect, CornerRadius::same(4), fill);
-            ui.painter().with_clip_rect(rect.shrink(2.0)).text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                label,
-                font,
-                p.ink,
-            );
-            response.widget_info(|| WidgetInfo::selected(Role::Button, true, chosen, *name));
-            controls::named(ui, &response, name);
-            if response.has_focus() {
-                theme::draw_focus_ring(ui, rect, 4.0, p);
-            }
-            if response.clicked() {
-                picked = Some(i);
-            }
-        }
-    });
-    picked
-}
 
 /// A line that says why something is off, with the button that changes it.
 pub fn note(ui: &mut Ui, text: &str, button: Option<(&str, &str, bool)>, p: &Palette) -> bool {
@@ -108,34 +64,7 @@ pub fn page_head(ui: &mut Ui, title: &str, p: &Palette) -> bool {
     let mut back = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
-        let font = theme::font_regular(14.0);
-        let text = ui
-            .painter()
-            .layout_no_wrap("Players".to_owned(), font.clone(), p.ink);
-        let size = Vec2::new(text.size().x + 28.0, 28.0);
-        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-        let fill = if response.hovered() { p.hov } else { p.fill };
-        ui.painter().rect_filled(rect, CornerRadius::same(4), fill);
-        let c = rect.left_center() + Vec2::new(10.0, 0.0);
-        let stroke = Stroke::new(1.5, p.ink);
-        ui.painter()
-            .line_segment([c + Vec2::new(3.0, -4.0), c + Vec2::new(-1.0, 0.0)], stroke);
-        ui.painter()
-            .line_segment([c + Vec2::new(-1.0, 0.0), c + Vec2::new(3.0, 4.0)], stroke);
-        ui.painter().text(
-            rect.left_center() + Vec2::new(19.0, 0.0),
-            Align2::LEFT_CENTER,
-            "Players",
-            font,
-            p.ink,
-        );
-        let name = "Back to Players";
-        response.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
-        controls::named(ui, &response, name);
-        if response.has_focus() {
-            theme::draw_focus_ring(ui, rect, 4.0, p);
-        }
-        back = response.clicked();
+        back = controls::back_button(ui, "Players", "Back to Players", p).clicked();
         ui.add(
             egui::Label::new(
                 RichText::new(title)
