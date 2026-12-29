@@ -22,6 +22,9 @@ pub enum Error {
 
     #[error("Autostart error: {0}")]
     Autostart(String),
+
+    #[error("Settings error: {0}")]
+    Settings(String),
 }
 
 #[derive(Error, Debug)]
@@ -37,6 +40,9 @@ pub enum MprisenceError {
 
     #[error("MPRIS client error: {0}")]
     MprisClient(#[from] ClientError),
+
+    #[error("Player discovery error: {0}")]
+    Discovery(String),
 
     #[error("Discord error: {0}")]
     Discord(#[from] DiscordError),

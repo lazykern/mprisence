@@ -60,7 +60,7 @@ pub fn status() -> Status {
     }
 }
 
-pub fn enable(method: Method) -> Result<Status, Error> {
+pub fn enable(method: Method, login_only: bool) -> Result<Status, Error> {
     let before = status();
     let selected = match method {
         Method::Auto if before.systemd.available => Method::Systemd,
@@ -81,11 +81,11 @@ pub fn enable(method: Method) -> Result<Status, Error> {
                 ));
             }
             prevent_conflicting_method(&before.desktop, "desktop-login")?;
-            enable_systemd()?;
+            enable_systemd(login_only)?;
         }
         Method::Desktop => {
             prevent_conflicting_method(&before.systemd, "systemd")?;
-            enable_desktop()?;
+            enable_desktop(login_only)?;
         }
         Method::Auto => unreachable!(),
     }
@@ -93,13 +93,13 @@ pub fn enable(method: Method) -> Result<Status, Error> {
     Ok(status())
 }
 
-pub fn disable() -> Result<Status, Error> {
+pub fn disable(login_only: bool) -> Result<Status, Error> {
     let before = status();
     let mut failures = Vec::new();
 
     if before.systemd.available && (before.systemd.installed || before.systemd.active == Some(true))
     {
-        if let Err(err) = disable_systemd() {
+        if let Err(err) = disable_systemd(login_only) {
             failures.push(err.to_string());
         }
     }
@@ -131,6 +131,19 @@ pub fn restart() -> Result<Status, Error> {
     }
     checked_systemctl(&["restart", SERVICE_NAME])?;
     Ok(status())
+}
+
+pub fn start_systemd() -> Result<(), Error> {
+    checked_systemctl(&["start", SERVICE_NAME])
+}
+
+pub fn stop_systemd() -> Result<(), Error> {
+    checked_systemctl(&["stop", SERVICE_NAME])
+}
+
+pub fn systemd_active() -> Option<bool> {
+    systemctl_text(&["is-active", SERVICE_NAME])
+        .map(|state| matches!(state.as_str(), "active" | "reloading" | "refreshing"))
 }
 
 pub fn print_status(current: &Status) {
@@ -291,7 +304,7 @@ fn desktop_status() -> BackendStatus {
     }
 }
 
-fn enable_systemd() -> Result<(), Error> {
+fn enable_systemd(login_only: bool) -> Result<(), Error> {
     let user_path = systemd_user_path();
     let mut current = systemd_status();
 
@@ -309,14 +322,22 @@ fn enable_systemd() -> Result<(), Error> {
         checked_systemctl(&["daemon-reload"])?;
     }
 
-    checked_systemctl(&["enable", "--now", SERVICE_NAME])
+    if login_only {
+        checked_systemctl(&["enable", SERVICE_NAME])
+    } else {
+        checked_systemctl(&["enable", "--now", SERVICE_NAME])
+    }
 }
 
-fn disable_systemd() -> Result<(), Error> {
-    checked_systemctl(&["disable", "--now", SERVICE_NAME])
+fn disable_systemd(login_only: bool) -> Result<(), Error> {
+    if login_only {
+        checked_systemctl(&["disable", SERVICE_NAME])
+    } else {
+        checked_systemctl(&["disable", "--now", SERVICE_NAME])
+    }
 }
 
-fn enable_desktop() -> Result<(), Error> {
+fn enable_desktop(login_only: bool) -> Result<(), Error> {
     let user_path = desktop_user_path();
     let executable = stable_executable()?;
     if user_path.exists() && !file_is_managed(&user_path) {
@@ -327,11 +348,13 @@ fn enable_desktop() -> Result<(), Error> {
         write_atomic(&user_path, &entry)?;
     }
 
-    Command::new(executable)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
+    if !login_only {
+        Command::new(executable)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+    }
     Ok(())
 }
 

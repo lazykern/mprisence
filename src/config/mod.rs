@@ -13,6 +13,7 @@ use tokio::sync::broadcast;
 const CONFIG_READY_TIMEOUT: Duration = Duration::from_millis(500);
 const CONFIG_READY_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
+pub mod edit;
 mod error;
 pub mod schema;
 
@@ -199,8 +200,8 @@ impl ConfigManager {
     }
 
     /// Returns the matched web_player key and its resolved config for a URL,
-    /// if any `[web_player.*]` entry applies. Used by the CLI to surface which
-    /// override the runtime would project onto a player.
+    /// if any `[web_player.*]` entry applies.
+    #[allow(dead_code)]
     pub fn matched_web_player_for_url(
         &self,
         url: Option<&str>,
@@ -251,6 +252,13 @@ impl ConfigManager {
 
     pub fn config_path(&self) -> PathBuf {
         self.path.clone()
+    }
+
+    pub fn snapshot(&self) -> Config {
+        self.config
+            .read()
+            .expect("Failed to read config: RwLock poisoned")
+            .clone()
     }
 
     pub fn write(&self) -> Result<impl std::ops::DerefMut<Target = Config> + '_, ConfigError> {
@@ -322,87 +330,60 @@ fn setup_file_watcher(config_path: PathBuf, config: Arc<ConfigManager>) -> Resul
     }
     let config_filename = config_filename.unwrap();
 
-    let mut last_reload = Instant::now();
-    const DEBOUNCE_DURATION: Duration = Duration::from_millis(250);
+    const DEBOUNCE_DURATION: Duration = Duration::from_millis(150);
+    const RETRY_DURATION: Duration = Duration::from_millis(250);
+    const MAX_RETRIES: u32 = 4;
 
     std::thread::spawn(move || {
         let config_manager_clone = config.clone();
         let change_tx_clone = config.change_tx.clone();
+        let (reload_tx, reload_rx) = std::sync::mpsc::channel::<()>();
 
         let mut watcher = RecommendedWatcher::new(
-            move |res: Result<notify::Event, notify::Error>| {
-                match res {
-                    Ok(event) => {
-                        trace!(
-                            "File watcher event received: Kind={:?}, Paths={:?}",
+            move |res: Result<notify::Event, notify::Error>| match res {
+                Ok(event) => {
+                    trace!(
+                        "File watcher event received: Kind={:?}, Paths={:?}",
+                        event.kind,
+                        event.paths
+                    );
+
+                    let is_relevant_event = event
+                        .paths
+                        .iter()
+                        .any(|p| p.file_name() == Some(config_filename.as_os_str()));
+
+                    let event_kind_matches = matches!(
+                        event.kind,
+                        notify::EventKind::Modify(_)
+                            | notify::EventKind::Create(_)
+                            | notify::EventKind::Remove(_)
+                    );
+
+                    if event_kind_matches && is_relevant_event {
+                        log::debug!(
+                            "Relevant file event detected for config: Kind={:?}, Paths={:?}",
                             event.kind,
                             event.paths
                         );
-
-                        let is_relevant_event = event
-                            .paths
-                            .iter()
-                            .any(|p| p.file_name() == Some(config_filename.as_os_str()));
-
-                        let event_kind_matches = matches!(
+                        let _ = reload_tx.send(());
+                    } else {
+                        trace!(
+                            "Ignoring non-relevant file event: Kind={:?}, Paths={:?}",
                             event.kind,
-                            notify::EventKind::Modify(_)
-                                | notify::EventKind::Create(_)
-                                | notify::EventKind::Remove(_)
+                            event.paths
                         );
-
-                        if event_kind_matches && is_relevant_event {
-                            log::debug!(
-                                "Relevant file event detected for config: Kind={:?}, Paths={:?}",
-                                event.kind,
-                                event.paths
-                            );
-                            let now = Instant::now();
-                            if now.duration_since(last_reload) >= DEBOUNCE_DURATION {
-                                match config_manager_clone.reload() {
-                                    Ok(_) => {
-                                        last_reload = now; // Update timestamp on success
-                                        log::debug!(
-                                            "Config reloaded successfully after event: Kind={:?}",
-                                            event.kind
-                                        );
-                                    }
-                                    Err(e) => {
-                                        log::warn!(
-                                            "Failed to reload config after event Kind={:?}: {}",
-                                            event.kind,
-                                            e
-                                        );
-                                        let _ = change_tx_clone
-                                            .send(ConfigChange::Error(e.to_string()));
-                                    }
-                                }
-                            } else {
-                                trace!(
-                                    "Debounced config file change event (Kind={:?}, Paths={:?})",
-                                    event.kind,
-                                    event.paths
-                                );
-                            }
-                        } else {
-                            trace!(
-                                "Ignoring non-relevant file event: Kind={:?}, Paths={:?}",
-                                event.kind,
-                                event.paths
-                            );
-                        }
                     }
-                    Err(e) => {
-                        log::error!("File watch error: {}", e);
-                        let _ = change_tx_clone.send(ConfigChange::Error(e.to_string()));
-                    }
+                }
+                Err(e) => {
+                    log::error!("File watch error: {}", e);
+                    let _ = change_tx_clone.send(ConfigChange::Error(e.to_string()));
                 }
             },
             notify::Config::default(),
         )
         .expect("Failed to create watcher");
 
-        // Watch the PARENT directory
         watcher
             .watch(&watched_dir, RecursiveMode::NonRecursive)
             .expect("Failed to watch config directory");
@@ -411,8 +392,51 @@ fn setup_file_watcher(config_path: PathBuf, config: Arc<ConfigManager>) -> Resul
             "Config file watcher thread started for directory: {:?}",
             watched_dir
         );
-        std::thread::park();
-        log::warn!("Config file watcher thread unparked unexpectedly!");
+
+        let mut pending_deadline: Option<Instant> = None;
+        let mut retries = 0u32;
+        loop {
+            let event = match pending_deadline {
+                None => reload_rx.recv().ok().map(|()| true),
+                Some(deadline) => match reload_rx
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                {
+                    Ok(()) => Some(true),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Some(false),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+                },
+            };
+            match event {
+                None => {
+                    log::warn!("Config file watcher channel closed unexpectedly");
+                    break;
+                }
+                Some(true) => {
+                    pending_deadline = Some(Instant::now() + DEBOUNCE_DURATION);
+                    retries = 0;
+                }
+                Some(false) => match config_manager_clone.reload() {
+                    Ok(_) => {
+                        pending_deadline = None;
+                        retries = 0;
+                        log::debug!("Config reloaded successfully");
+                    }
+                    Err(e) => {
+                        log::warn!("Failed to reload config: {}", e);
+                        let _ = config_manager_clone
+                            .change_tx
+                            .send(ConfigChange::Error(e.to_string()));
+                        if retries < MAX_RETRIES {
+                            retries += 1;
+                            pending_deadline = Some(Instant::now() + RETRY_DURATION);
+                        } else {
+                            pending_deadline = None;
+                            retries = 0;
+                        }
+                    }
+                },
+            }
+        }
     });
 
     Ok(())
