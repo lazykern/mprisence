@@ -197,9 +197,8 @@ sentence to stderr with a non-zero exit code.
 
 ### 6. Desktop app (optional)
 
-`mprisence-desktop` is a window that shows what is being sent to Discord, lists
-the players that are open now with a checkbox for each, and has a switch to turn
-Show on Discord on or off.
+`mprisence-desktop` is a window that shows what is being sent to Discord, turns
+players and websites on or off, and edits the text and cover of the Discord card.
 
 It is not in a published release or package yet, so build it from a clone of
 this repository. The app does not work with mprisence 1.11.1 or older, so
@@ -214,7 +213,7 @@ mprisence-desktop
 It runs on Wayland and X11 and needs OpenGL, xkbcommon and fontconfig at run
 time. `cargo install` does not add an application menu entry.
 
-For a system tray icon, run `mprisence-desktop --tray`. GNOME needs the
+For a system tray icon, turn on "Show a tray icon" in Settings. GNOME needs the
 [AppIndicator extension](https://extensions.gnome.org/extension/615/appindicator-support/)
 to show it.
 
