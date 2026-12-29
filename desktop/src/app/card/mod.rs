@@ -6,6 +6,7 @@ use egui::{
     StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo,
 };
 
+mod drafts;
 pub mod lines;
 mod panels;
 mod piece_view;
@@ -16,6 +17,7 @@ mod shown;
 pub mod template;
 mod text;
 
+use self::drafts::{Closing, Draft};
 use self::lines::Line;
 use self::pieces::{At, Piece};
 use super::players::backend::PictureCheck;
@@ -186,7 +188,12 @@ pub struct CardEditor {
     every: Option<bool>,
     steps: BTreeMap<Target, Step>,
     /// Text typed and not saved, kept until the file holds it.
-    drafts: BTreeMap<Target, String>,
+    drafts: BTreeMap<Target, Draft>,
+    /// Writes that carry a draft, until the file answers.
+    sent: Vec<(u64, Target, String)>,
+    /// What an Undo of that write gives back.
+    given_up: Option<(u64, Vec<(Target, Draft)>)>,
+    closing: Closing,
     /// The pieces of one text, kept so an emptied piece does not vanish.
     pieces: Option<(Target, String, Vec<Piece>)>,
     chosen: Option<At>,
@@ -194,6 +201,8 @@ pub struct CardEditor {
     query: String,
     /// The text field of a piece was left in this frame.
     left_field: bool,
+    /// That field was left with Escape, which saves nothing.
+    escaped: bool,
     pub picture: Option<panels::PictureEdit>,
     focus_picture: bool,
     /// The friends list choice is for every player.

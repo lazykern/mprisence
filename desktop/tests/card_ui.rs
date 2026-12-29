@@ -186,13 +186,25 @@ impl Page {
         let writes: Vec<_> = self
             .actions
             .borrow_mut()
-            .extract_if(.., |a| matches!(a, UiAction::Write { .. }))
+            .extract_if(.., |a| {
+                matches!(a, UiAction::Write { .. } | UiAction::Undo { .. })
+            })
             .collect();
         for action in writes {
-            let UiAction::Write { ticket, changes } = action else {
-                unreachable!()
+            let (ticket, result) = match action {
+                UiAction::Write { ticket, changes } => {
+                    (ticket, store::write(None, &self.config, &changes))
+                }
+                UiAction::Undo {
+                    ticket,
+                    token,
+                    changes,
+                } => (
+                    ticket,
+                    store::undo(None, &self.config, &token, &changes).map(|_| None),
+                ),
+                _ => unreachable!(),
             };
-            let result = store::write(None, &self.config, &changes);
             let view = self.harness.state_mut();
             view.forms.written(ticket, result);
             view.snapshot.settings = Some(read_file(&self.config).unwrap());
@@ -1186,4 +1198,138 @@ fn a_part_clicked_on_the_players_page_preview_opens_on_status() {
     answer(&mut harness, &actions);
     assert!(harness.state().tab == Tab::Status);
     harness.get_by_role_and_label(Role::CheckBox, "Show the time");
+}
+
+impl Page {
+    /// Asks the window to close, and what the page sends back.
+    fn ask_to_close(&mut self) -> Vec<egui::ViewportCommand> {
+        let root = egui::ViewportId::ROOT;
+        let events = &mut self.harness.input_mut().viewports;
+        events.entry(root).or_default().events = vec![egui::ViewportEvent::Close];
+        self.harness.step();
+        let sent = self.harness.output().viewport_output[&root]
+            .commands
+            .clone();
+        let events = &mut self.harness.input_mut().viewports;
+        events.entry(root).or_default().events.clear();
+        self.settle();
+        sent
+    }
+
+    /// Changes the file by hand and lets the page read it.
+    fn edit_by_hand(&mut self, from: &str, to: &str) {
+        let text = self.file().replace(from, to);
+        std::fs::write(&*self.config, text).unwrap();
+        let view = self.harness.state_mut();
+        view.snapshot.settings = Some(read_file(&self.config).unwrap());
+        self.settle();
+    }
+
+    fn code_shows(&mut self) -> String {
+        let label = "First line code";
+        self.field(label)
+            .accesskit_node()
+            .value()
+            .unwrap_or_default()
+    }
+}
+
+#[test]
+fn escape_in_a_text_piece_does_not_save() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Pieces");
+    page.button("Add text");
+    let before = page.file();
+    page.field("Text").focus();
+    page.settle();
+    page.field("Text").type_text(" ESC ");
+    page.settle();
+    page.harness.key_press(Key::Escape);
+    page.settle();
+    assert_eq!(page.file(), before);
+}
+
+#[test]
+fn a_line_changed_on_disk_is_not_overwritten_silently() {
+    for keep in [true, false] {
+        let mut page = Page::new(FILE, Part::First);
+        page.button("Code");
+        page.type_into("First line code", "mine");
+        page.edit_by_hand("\"{{{artist_display}}}\"", "\"other line\"");
+        assert!(page
+            .harness
+            .query_by_label_contains("changed in config.toml")
+            .is_none());
+        page.edit_by_hand("\"{{{title}}}\"", "\"theirs\"");
+        page.harness
+            .get_by_label("The first line changed in config.toml.");
+        page.button("Save");
+        assert_eq!(page.template("details"), "theirs");
+        page.button(if keep { "Keep mine" } else { "Use the file's" });
+        let expected = if keep { "mine" } else { "theirs" };
+        assert_eq!(page.template("details"), expected);
+        assert_eq!(page.code_shows(), expected);
+        assert!(page
+            .harness
+            .query_by_label_contains("changed in config.toml")
+            .is_none());
+    }
+}
+
+#[test]
+fn a_line_that_gains_rules_on_disk_is_not_overwritten_silently() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Code");
+    page.type_into("First line code", "mine");
+    let rules = "{{#if (eq player 'x')}}a{{/if}}";
+    page.edit_by_hand("{{{title}}}", rules);
+    page.harness
+        .get_by_label("The first line changed in config.toml.");
+    page.button("Save");
+    assert_eq!(page.template("details"), rules);
+}
+
+#[test]
+fn undo_after_a_ready_made_choice_gives_back_the_typed_code() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Code");
+    page.type_into("First line code", "MINE {{{title}}}");
+    page.button("Ready-made");
+    page.click(Role::RadioButton, "Album: Sample Album");
+    assert_eq!(page.template("details"), "{{{album}}}");
+    page.button("Code");
+    assert_eq!(page.code_shows(), "{{{album}}}");
+    page.button("Undo");
+    assert_eq!(page.template("details"), "{{{title}}}");
+    assert_eq!(page.code_shows(), "MINE {{{title}}}");
+}
+
+#[test]
+fn closing_asks_only_with_unsaved_text() {
+    use egui::ViewportCommand::CancelClose;
+    let mut page = Page::new(FILE, Part::First);
+    assert!(!page.ask_to_close().contains(&CancelClose));
+    page.button("Code");
+    page.type_into("First line code", "mine");
+    assert!(page.ask_to_close().contains(&CancelClose));
+    page.button("Keep the window open");
+    assert_eq!(page.template("details"), "{{{title}}}");
+    assert!(page.ask_to_close().contains(&CancelClose));
+    page.harness
+        .get_by_role_and_label(Role::Button, "Save and close")
+        .click();
+    page.settle();
+    assert_eq!(page.template("details"), "mine");
+    assert!(!page.ask_to_close().contains(&CancelClose));
+}
+
+#[test]
+fn closing_with_a_mistake_does_not_offer_to_save() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Code");
+    page.type_into("First line code", "{{#if title}}");
+    page.ask_to_close();
+    assert!(page.harness.query_by_label("Save and close").is_none());
+    page.button("Discard and close");
+    assert_eq!(page.template("details"), "{{{title}}}");
 }

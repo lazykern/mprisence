@@ -150,6 +150,7 @@ impl View {
         crate::icons::set_players(ui.ctx(), &self.snapshot.icons);
         self.forms.observe_mode(&self.snapshot);
         self.request_preview(&mut actions);
+        self.guard_close(&ctx, &palette, &mut actions);
         self.draw_notices(ui, edge, &palette, &mut actions);
 
         let status = self.tab == Tab::Status && !self.search.open;
@@ -608,6 +609,7 @@ impl View {
                         ui.label(small(&saved.text));
                         if saved.undo != Undo::None && controls::button(ui, "Undo", "Undo", true, p)
                         {
+                            self.card.undone(saved.ticket);
                             self.undo(saved.undo, actions);
                         }
                     }

@@ -192,6 +192,7 @@ impl DesktopApp {
                         Err(err) => err,
                     };
                     self.view.forms.saved = Some(Saved {
+                        ticket: 0,
                         text: message,
                         undo: Undo::None,
                     });

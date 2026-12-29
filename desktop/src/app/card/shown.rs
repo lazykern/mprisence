@@ -70,6 +70,10 @@ impl View {
             sources.extend(pattern_probes(&whole));
             sources.push(whole);
         }
+        for draft in self.card.drafts.values() {
+            sources.extend(pattern_probes(&draft.text));
+            sources.push(draft.text.clone());
+        }
         let state = self.snapshot.state.as_ref();
         let track = state
             .and_then(|s| s.activities.iter().find(|a| a.player_id == player))
@@ -123,10 +127,12 @@ impl View {
             return;
         };
         let forms = &self.forms;
+        self.card.settle_drafts(forms);
         self.card.drafts.retain(|target, draft| {
             let path = target.0.path();
             let held = settings.current(&path);
-            forms.is_sending(&path) || *draft != stored(held.as_str().unwrap_or_default(), target)
+            forms.is_sending(&path)
+                || draft.text != stored(held.as_str().unwrap_or_default(), target)
         });
     }
 

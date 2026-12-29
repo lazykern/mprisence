@@ -5,6 +5,7 @@ use egui::{Id, Key, Modifiers, RichText, Role, Ui, Vec2, WidgetInfo};
 use super::lines;
 use super::pieces::{self, At, Op, Piece, When};
 use super::text::probe;
+use super::text::stored;
 use super::{Editor, Picker, Step, Target};
 use crate::bidi::reorder_for_display;
 use crate::controls::{self, Field};
@@ -166,8 +167,10 @@ impl Editor<'_> {
     fn edit(&mut self, target: &Target, list: Vec<Piece>, typed: bool) {
         let text = pieces::write(&list);
         self.card.pieces = Some((target.clone(), text.clone(), list));
-        if typed || self.card.problem(&text).is_some() {
-            self.card.drafts.insert(target.clone(), text);
+        let whole = self.whole(target.0);
+        if typed || self.card.problem(&text).is_some() || self.card.conflicted(&whole, target) {
+            let held = stored(&whole, target);
+            self.card.set_draft(target, text, held);
         } else {
             self.save(target, &text);
         }
@@ -315,13 +318,13 @@ impl Editor<'_> {
 
     /// Typed text is saved when the field is left.
     fn leave_typing(&mut self, ui: &Ui, target: &Target) {
-        let left = std::mem::take(&mut self.card.left_field)
-            && !ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        let left = std::mem::take(&mut self.card.left_field);
+        ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         if !left || self.rows.readonly() {
             return;
         }
         let whole = self.whole(target.0);
-        if !self.card.dirty(&whole, target) {
+        if !self.card.dirty(&whole, target) || self.card.conflicted(&whole, target) {
             return;
         }
         let text = self.card.text_of(&whole, target);
@@ -341,7 +344,12 @@ impl Editor<'_> {
             lines: 1,
         }
         .show(ui, text);
-        self.card.left_field |= edited.response.lost_focus();
+        // Leaving reports for more than one frame, so Escape is remembered.
+        if edited.response.gained_focus() {
+            self.card.escaped = false;
+        }
+        self.card.escaped |= edited.escaped;
+        self.card.left_field |= edited.response.lost_focus() && !self.card.escaped;
         edited.changed
     }
 
