@@ -20,6 +20,19 @@ const PROVIDERS: [(&str, &str, &str); 3] = [
     ("imgbb", "ImgBB", "Uploads the cover to your ImgBB account"),
 ];
 
+/// Seconds in the file, minutes on screen.
+const EXPIRY: (u64, u64, Option<u64>) = (60, 60, Some(15_552_000));
+
+fn number_limits(setting: &Setting) -> Option<(u64, u64, Option<u64>)> {
+    match setting.kind {
+        Kind::Number {
+            scale, min, max, ..
+        } => Some((scale, min, max)),
+        Kind::Expiry => Some(EXPIRY),
+        _ => None,
+    }
+}
+
 pub struct Rows<'a> {
     pub forms: &'a mut Forms,
     pub snapshot: &'a AppSnapshot,
@@ -367,21 +380,49 @@ impl Rows<'_> {
         if edited.escaped {
             self.forms.drafts.remove(path);
             self.forms.errors.remove(path);
-        } else if edited.response.lost_focus()
-            && self.forms.drafts.contains_key(path)
-            && !self.forms.is_sending(path)
-        {
-            match parse_number(&text, scale, min, max) {
-                Ok(value) if Some(value) == now => {
-                    self.forms.drafts.remove(path);
-                    self.forms.errors.remove(path);
-                }
-                Ok(value) => self.set(path, value),
-                Err(reason) => {
-                    self.forms
-                        .errors
-                        .insert(path.to_vec(), format!("Not saved. {reason}"));
-                }
+        } else if edited.response.lost_focus() && self.forms.drafts.contains_key(path) {
+            self.commit_number(path, &text, scale, min, max);
+        }
+    }
+
+    /// A number saves when its field loses the keyboard, which a field that is
+    /// about to disappear never reports.
+    pub fn commit_numbers(&mut self) {
+        let typed: Vec<_> = self.forms.drafts.clone().into_iter().collect();
+        for (path, text) in typed {
+            let Some((scale, min, max)) = crate::catalog::lookup(&path).and_then(number_limits)
+            else {
+                continue;
+            };
+            self.commit_number(&path, &text, scale, min, max);
+        }
+    }
+
+    fn commit_number(
+        &mut self,
+        path: &[String],
+        text: &str,
+        scale: u64,
+        min: u64,
+        max: Option<u64>,
+    ) {
+        let Some(settings) = self.snapshot.settings.as_ref() else {
+            return;
+        };
+        if self.forms.is_sending(path) {
+            return;
+        }
+        let now = self.forms.value(settings, path).as_u64();
+        match parse_number(text, scale, min, max) {
+            Ok(value) if Some(value) == now => {
+                self.forms.drafts.remove(path);
+                self.forms.errors.remove(path);
+            }
+            Ok(value) => self.set(path, value),
+            Err(reason) => {
+                self.forms
+                    .errors
+                    .insert(path.to_vec(), format!("Not saved. {reason}"));
             }
         }
     }
@@ -403,7 +444,8 @@ impl Rows<'_> {
                 }
             }
             if on {
-                let minutes = ("minutes", 60, 60, Some(15_552_000));
+                let (scale, min, max) = EXPIRY;
+                let minutes = ("minutes", scale, min, max);
                 self.number(ui, setting, path, &format!("Minutes until {name}"), minutes);
             }
             self.reset_button(ui, setting, path, name);

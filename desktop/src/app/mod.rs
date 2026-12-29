@@ -175,8 +175,7 @@ impl DesktopApp {
                     }
                 }
                 BackendEvent::Restored { result, can_undo } => {
-                    self.view.snapshot.status_message = None;
-                    self.view.forms.restored(result, can_undo);
+                    self.view.restored(result, can_undo);
                 }
                 BackendEvent::RestoreUndone(result) => {
                     let message = match result {

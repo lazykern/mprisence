@@ -52,6 +52,8 @@ pub struct Forms {
     pub focus: Option<Path>,
     pub provider_order: Vec<String>,
     next_ticket: u64,
+    /// The service keeps what it needs to undo its own restore.
+    undo_needs_service: bool,
     /// `event_driven` as first seen for the running service.
     mode_at_start: Option<bool>,
 }
@@ -118,6 +120,13 @@ impl Forms {
                     }
                 }
                 self.saved = Some(pending.saved.clone());
+                let finished = self.open_editor.as_ref().is_some_and(|open| {
+                    pending.changes.iter().any(|c| c.path == *open)
+                        && !self.drafts.contains_key(open)
+                });
+                if finished {
+                    self.open_editor = None;
+                }
             }
             Err(reason) => {
                 for change in self.pending.remove(at).changes {
@@ -132,7 +141,8 @@ impl Forms {
         self.pending.retain(|p| !p.done);
     }
 
-    pub fn restored(&mut self, result: Result<String, String>, can_undo: bool) {
+    pub fn restored(&mut self, result: Result<String, String>, can_undo: bool, by_service: bool) {
+        self.undo_needs_service = by_service;
         match result {
             Ok(text) => {
                 self.drafts.clear();
@@ -172,6 +182,10 @@ impl Forms {
             .and_then(|s| s.current(&key("event_driven")).as_bool());
         if !snapshot.is_running() {
             self.mode_at_start = None;
+            let held = self.undo_needs_service;
+            if held && self.saved.as_ref().is_some_and(|s| s.undo == Undo::Restore) {
+                self.saved = None;
+            }
         } else if self.mode_at_start.is_none() {
             self.mode_at_start = current;
         }

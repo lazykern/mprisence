@@ -307,6 +307,7 @@ impl View {
     ) {
         let id = Id::unique("search");
         if self.search.open && controls::mark_button(ui, Mark::Remove, "Close search", true, p) {
+            self.leave_page(p, actions);
             self.search.close();
             ui.memory_mut(|m| m.surrender_focus(id));
         }
@@ -320,7 +321,11 @@ impl View {
             TextEdit::singleline(&mut self.search.text)
                 .id(id)
                 .hint_text(hint)
-                .desired_width(ui.available_width().min(380.0))
+                .desired_width(if narrow && self.search.open {
+                    ui.available_width()
+                } else {
+                    ui.available_width().min(380.0)
+                })
                 .margin(Margin::symmetric(6, 4)),
         );
         controls::named(ui, &field, "Find a player or setting");
@@ -329,15 +334,38 @@ impl View {
             field.request_focus();
         }
         if (field.gained_focus() || field.changed()) && !self.search.open {
+            self.leave_page(p, actions);
             self.search.open = true;
             actions.push(UiAction::ReadStartup);
         }
         if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+            self.leave_page(p, actions);
             self.search.close();
         }
     }
 
+    pub fn restored(&mut self, result: Result<String, String>, can_undo: bool) {
+        // The broken-file notice asks from any page, and only Settings has the row.
+        let row_shown = self.tab == Tab::Settings && !self.search.open;
+        self.snapshot.status_message = result.as_ref().err().filter(|_| !row_shown).cloned();
+        let by_service = self.snapshot.is_running();
+        self.forms.restored(result, can_undo, by_service);
+    }
+
+    /// Before the page or the results go away.
+    fn leave_page(&mut self, p: &Palette, actions: &mut Vec<UiAction>) {
+        Rows {
+            forms: &mut self.forms,
+            snapshot: &self.snapshot,
+            p: *p,
+            actions,
+        }
+        .commit_numbers();
+    }
+
     pub fn open_tab(&mut self, tab: Tab, actions: &mut Vec<UiAction>) {
+        let palette = Palette::for_scheme(self.snapshot.theme);
+        self.leave_page(&palette, actions);
         self.tab = tab;
         self.search.close();
         self.forms.ask = None;

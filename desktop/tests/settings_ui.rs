@@ -333,7 +333,6 @@ fn defaults_are_restored_only_after_the_question() {
     assert!(actions.borrow().contains(&UiAction::RestoreDefaults));
     harness
         .state_mut()
-        .forms
         .restored(Ok("Defaults restored.".into()), true);
     harness.run();
     harness.get_by_role_and_label(Role::Button, "Undo").click();
@@ -411,4 +410,89 @@ fn an_empty_allow_list_is_said_in_words_and_asks_before_it_empties_again() {
         writes(&actions)[1].1,
         vec![Change::reset(&key("allowed_players"))]
     );
+}
+
+fn type_in(harness: &mut Harness<'static, View>, name: &str, text: &str) {
+    harness.get_by_role_and_label(Role::TextInput, name).focus();
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    harness
+        .get_by_role_and_label(Role::TextInput, name)
+        .type_text(text);
+    harness.run();
+}
+
+#[test]
+fn a_typed_number_is_saved_when_the_page_is_left() {
+    let (mut harness, actions) = page(snapshot(""), Tab::Settings);
+    type_in(&mut harness, "Keep at most", "99");
+    harness.get_by_role_and_label(Role::Tab, "Status").click();
+    harness.run();
+    assert_eq!(
+        writes(&actions)[0].1,
+        vec![Change::set(&key("cover.cache.max_entries"), 99)]
+    );
+
+    let (mut harness, actions) = page(snapshot(""), Tab::Settings);
+    type_in(&mut harness, "Keep at most", "77");
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::F);
+    harness.run();
+    harness.run();
+    assert_eq!(
+        writes(&actions)[0].1,
+        vec![Change::set(&key("cover.cache.max_entries"), 77)]
+    );
+}
+
+#[test]
+fn a_saved_key_closes_its_input() {
+    let (mut harness, actions) = page(snapshot(""), Tab::Status);
+    search(&mut harness, "imgbb key");
+    harness
+        .get_by_role_and_label(Role::Button, "Add ImgBB key")
+        .click();
+    harness.run();
+    let input = harness.get_by_role_and_label(Role::PasswordInput, "ImgBB key");
+    input.type_text("abc123");
+    harness.run();
+    harness
+        .get_by_role_and_label(Role::Button, "Save ImgBB key")
+        .click();
+    harness.run();
+    let sent = writes(&actions);
+    assert_eq!(
+        sent[0].1,
+        vec![Change::set(&key("cover.provider.imgbb.api_key"), "abc123")]
+    );
+    harness.state_mut().forms.written(sent[0].0, Ok(()));
+    harness.state_mut().snapshot.settings = Some(settings_from(
+        "[cover.provider.imgbb]\napi_key = \"abc123\"\n",
+    ));
+    harness.state_mut().forms.refreshed();
+    harness.run();
+    harness.get_by_label("Saved");
+    harness.get_by_role_and_label(Role::Button, "Replace ImgBB key");
+}
+
+#[test]
+fn a_failed_restore_is_said_on_the_page_that_asked() {
+    let (mut harness, _) = page(snapshot(""), Tab::Status);
+    harness
+        .state_mut()
+        .restored(Err("config.toml is read-only.".into()), false);
+    harness.run();
+    harness.get_by_label("config.toml is read-only.");
+}
+
+#[test]
+fn undo_of_a_restore_goes_away_with_the_service_that_holds_it() {
+    let (mut harness, _) = page(snapshot(""), Tab::Settings);
+    harness
+        .state_mut()
+        .restored(Ok("Defaults restored.".into()), true);
+    harness.run();
+    harness.get_by_role_and_label(Role::Button, "Undo");
+    harness.state_mut().snapshot.connection = ServiceConnection::Stopped;
+    harness.run();
+    assert!(harness.query_by_label("Undo").is_none());
 }
