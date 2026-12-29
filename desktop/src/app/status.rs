@@ -5,6 +5,7 @@ use egui::{
     Sense, Stroke, StrokeKind, TextureHandle, Ui, UiBuilder, Vec2,
 };
 
+use super::card::Part;
 use super::view::{View, HEADING_ROW};
 use crate::bidi::reorder_for_display;
 use crate::cover::is_web_url;
@@ -30,12 +31,22 @@ impl View {
             .map(|s| s.activities.clone())
             .unwrap_or_default();
 
-        let selected = activities
+        let found = activities
             .iter()
-            .position(|a| Some(&a.player_id) == self.selected_player.as_ref())
-            .unwrap_or(0);
-        if let Some(act) = activities.get(selected) {
-            self.selected_player = Some(act.player_id.clone());
+            .position(|a| Some(&a.player_id) == self.selected_player.as_ref());
+        // An open panel stays with its player, even after it stops.
+        let pinned = self.card.open.as_ref().map(|o| o.player_id.clone());
+        let selected = match (&pinned, found) {
+            (Some(_), None) => activities.len(),
+            _ => found.unwrap_or(0),
+        };
+        match activities.get(selected) {
+            Some(act) => self.selected_player = Some(act.player_id.clone()),
+            None => {
+                if pinned.is_some() {
+                    self.selected_player = pinned;
+                }
+            }
         }
 
         let narrow = ui.ctx().content_rect().width() <= 560.0;
@@ -44,7 +55,7 @@ impl View {
         } else {
             CARD_MAX.min(ui.available_width())
         };
-        let picker = activities.len() > 1;
+        let picker = activities.len() > 1 && selected < activities.len();
         let (row, _) = ui.allocate_exact_size(Vec2::new(card_width, HEADING_ROW), Sense::hover());
         let mut heading_ui = ui.new_child(
             UiBuilder::new()
@@ -125,6 +136,7 @@ impl View {
                     let chosen = self.selected_player.as_ref() == Some(&act.player_id);
                     if ui.selectable_label(chosen, label).clicked() {
                         self.selected_player = Some(act.player_id.clone());
+                        self.card.follow(&act.player_id, &act.player_name);
                     }
                 }
             });
@@ -172,6 +184,7 @@ impl View {
             .and_then(|u| self.cover_cache.get_or_load(ui.ctx(), u));
         let (icon, show_icon) = self.icon_texture(ui.ctx(), &act.player_id);
         let inner_width = card_width - 2.0 * (SPACE_12 + 1.0);
+        let mut part = None;
 
         let frame = card_frame(p).show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -187,6 +200,7 @@ impl View {
                 .truncate(),
             );
             self.mark("card_header", header.rect);
+            self.hot(ui, Part::Name, header.rect, p, &mut part);
             ui.add_space(SPACE_8);
 
             let (body, _) = ui.allocate_exact_size(Vec2::new(inner_width, COVER), Sense::hover());
@@ -196,12 +210,14 @@ impl View {
                 Some(texture) => paint_picture(ui, texture, cover_rect, tint, p),
                 None => theme::draw_player_icon(ui, cover_rect, &act.player_id, &act.player_name),
             }
+            self.hot(ui, Part::Cover, cover_rect, p, &mut part);
             if let (Some(_), Some(icon), true) = (&cover, &icon, show_icon) {
                 let badge = Rect::from_min_size(
                     cover_rect.max - Vec2::splat(BADGE - 6.0),
                     Vec2::splat(BADGE),
                 );
                 paint_picture(ui, icon, badge, tint, p);
+                self.hot(ui, Part::Icon, badge, p, &mut part);
             }
 
             let text = Rect::from_min_max(
@@ -211,17 +227,17 @@ impl View {
             let mut lines = Vec::new();
             if !act.details.is_empty() {
                 let font = theme::font_semibold(ui.ctx(), 15.0);
-                lines.push((&act.details, font, heading_color));
+                lines.push((Part::First, &act.details, font, heading_color));
             }
-            for line in [&act.state, &act.large_text] {
+            for (which, line) in [(Part::Second, &act.state), (Part::Third, &act.large_text)] {
                 if !line.is_empty() {
-                    lines.push((line, theme::font_regular(14.0), body_color));
+                    lines.push((which, line, theme::font_regular(14.0), body_color));
                 }
             }
             let bar_height = ui.fonts_mut(|f| f.row_height(&theme::font_regular(12.0)));
             let mut height: f32 = lines
                 .iter()
-                .map(|(_, font, _)| ui.fonts_mut(|f| f.row_height(font)) + SPACE_4)
+                .map(|(_, _, font, _)| ui.fonts_mut(|f| f.row_height(font)) + SPACE_4)
                 .sum();
             height += if pos_ms.is_some() {
                 bar_height
@@ -236,16 +252,17 @@ impl View {
             );
             column.spacing_mut().item_spacing = Vec2::ZERO;
             column.add_space(((COVER - height) / 2.0).max(0.0));
-            for (index, (line, font, color)) in lines.into_iter().enumerate() {
+            for (index, (which, line, font, color)) in lines.into_iter().enumerate() {
                 if index > 0 {
                     column.add_space(SPACE_4);
                 }
                 let shown = reorder_for_display(line);
-                column
-                    .add(
-                        egui::Label::new(RichText::new(shown.as_ref()).font(font).color(color))
-                            .truncate(),
-                    )
+                let response = column.add(
+                    egui::Label::new(RichText::new(shown.as_ref()).font(font).color(color))
+                        .truncate(),
+                );
+                let rect = Rect::from_x_y_ranges(text.x_range(), response.rect.y_range());
+                self.hot(&mut column, which, rect, p, &mut part)
                     .on_hover_text(shown.as_ref());
             }
             if let Some(pos) = pos_ms {
@@ -265,18 +282,26 @@ impl View {
                             p.dc_track,
                         );
                         self.mark("time_end", end);
+                        let rect = Rect::from_x_y_ranges(text.x_range(), end.y_range());
+                        self.hot(&mut column, Part::Time, rect, p, &mut part);
                     }
                     None => {
-                        column.label(
+                        let response = column.label(
                             RichText::new(format!("{} played", format_duration(pos)))
                                 .font(theme::font_regular(13.0))
                                 .color(elapsed_color),
                         );
+                        self.hot(&mut column, Part::Time, response.rect, p, &mut part);
                     }
                 }
             }
         });
         self.mark("card", frame.response.rect);
+        ui.add_space(SPACE_8);
+        self.draw_below_card(ui, card_width, act, p, &mut part);
+        if let Some(part) = part {
+            self.card.open(part, &act.player_id, &act.player_name);
+        }
     }
 
     pub(super) fn draw_open_now(&mut self, ui: &mut Ui, p: &Palette, actions: &mut Vec<UiAction>) {

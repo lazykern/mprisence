@@ -139,7 +139,7 @@ impl View {
         self.draw_notices(ui, edge, &palette, &mut actions);
 
         let status = self.tab == Tab::Status && !self.search.open;
-        let idle = self.idle().filter(|_| status);
+        let idle = self.idle().filter(|_| status && self.card.open.is_none());
         let footer = self.snapshot.status_message.clone().or_else(|| {
             (idle != Some(Idle::NoList))
                 .then(|| self.snapshot.problem.clone())
@@ -178,7 +178,7 @@ impl View {
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 Frame::new().inner_margin(margin).show(ui, |ui| {
-                                    self.draw_open_now(ui, &palette, &mut actions);
+                                    self.draw_inspector(ui, &palette, &mut actions);
                                 });
                             });
                     });
@@ -200,7 +200,7 @@ impl View {
                                     .rect_filled(line, CornerRadius::ZERO, palette.line);
                             }
                             Frame::new().inner_margin(margin).show(ui, |ui| {
-                                self.draw_open_now(ui, &palette, &mut actions);
+                                self.draw_inspector(ui, &palette, &mut actions);
                             });
                         });
                 }
@@ -211,7 +211,8 @@ impl View {
 
     /// With Discord closed the service publishes nothing, so there is no card to show.
     fn has_stage(&self) -> bool {
-        self.snapshot.discord_connected()
+        self.card.open.is_some()
+            || self.snapshot.discord_connected()
             || self
                 .snapshot
                 .state
@@ -376,6 +377,7 @@ impl View {
         self.leave_page(&palette, actions);
         self.tab = tab;
         self.search.close();
+        self.card.close();
         self.forms.ask = None;
         self.forms.open_editor = None;
         if tab == Tab::Settings {
