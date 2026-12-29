@@ -139,6 +139,7 @@ impl View {
                 ui.set_min_width(ui.available_width());
             });
 
+        crate::icons::set_players(ui.ctx(), &self.snapshot.icons);
         self.forms.observe_mode(&self.snapshot);
         self.draw_notices(ui, edge, &palette, &mut actions);
 

@@ -141,14 +141,14 @@ impl View {
             });
     }
 
-    fn icon_texture(&mut self, ctx: &Context, player_id: &str) -> (Option<TextureHandle>, bool) {
+    fn icon_texture(&self, ctx: &Context, player_id: &str) -> (Option<TextureHandle>, bool) {
         let Some(icon) = self.snapshot.icons.for_player(player_id) else {
             return (None, false);
         };
         let (url, show) = (icon.icon.clone(), icon.show_icon);
-        // Discord asset names cannot be fetched, so they keep the drawn stand-in.
+        // Discord asset names cannot be fetched.
         let texture = is_web_url(&url)
-            .then(|| self.cover_cache.get_or_load(ctx, &url))
+            .then(|| crate::icons::link(ctx, &url))
             .flatten();
         (texture, show)
     }
@@ -197,9 +197,14 @@ impl View {
             let (body, _) = ui.allocate_exact_size(Vec2::new(inner_width, COVER), Sense::hover());
             let cover_rect = Rect::from_min_size(body.min, Vec2::splat(COVER));
             self.mark("cover", cover_rect);
-            match cover.as_ref().or(icon.as_ref()) {
+            let (id, name) = (&act.player_id, &act.player_name);
+            match &cover {
                 Some(texture) => paint_picture(ui, texture, cover_rect, tint, p),
-                None => theme::draw_player_icon(ui, cover_rect, &act.player_id, &act.player_name),
+                None => {
+                    if !crate::icons::paint(ui, cover_rect, id, name, true, tint) {
+                        theme::draw_letter_tile(ui, cover_rect, id, name);
+                    }
+                }
             }
             if let (Some(_), Some(icon), true) = (&cover, &icon, show_icon) {
                 let badge = Rect::from_min_size(

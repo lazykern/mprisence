@@ -424,180 +424,37 @@ fn brighten(c: Color32, amt: f32) -> Color32 {
     Color32::from_rgb(f(c.r()), f(c.g()), f(c.b()))
 }
 
+/// The icon of a player or website, or a tile with its first letter.
 pub fn draw_player_icon(ui: &Ui, rect: Rect, player_id: &str, name: &str) {
-    let key = player_id
-        .split_once(':')
-        .map(|(_, k)| k)
-        .unwrap_or(player_id)
-        .to_ascii_lowercase();
-    let (bg, kind) = match key.as_str() {
-        "youtube_music" => (rgb(0xe8, 0x11, 0x2d), IconGlyph::YtMusic),
-        "youtube" => (rgb(0xe8, 0x11, 0x2d), IconGlyph::Play),
-        "vlc" => (rgb(0xff, 0xff, 0xff), IconGlyph::Vlc),
-        "mpv" => (rgb(0x5a, 0x24, 0x60), IconGlyph::Mpv),
-        "spotify" => (rgb(0x1e, 0xd7, 0x60), IconGlyph::Spotify),
-        "strawberry" => (rgb(0xff, 0xff, 0xff), IconGlyph::Strawberry),
-        "soundcloud" => (rgb(0xff, 0x5a, 0x1f), IconGlyph::Initial('S')),
-        "bandcamp" => (rgb(0x1f, 0x9b, 0xc1), IconGlyph::Initial('B')),
-        "tidal" => (rgb(0x11, 0x11, 0x11), IconGlyph::Initial('T')),
-        "deezer" => (rgb(0x15, 0x12, 0x17), IconGlyph::Initial('D')),
-        "apple_music" => (rgb(0xf2, 0x3b, 0x57), IconGlyph::Note),
-        "cmus" => (rgb(0x1d, 0x1f, 0x21), IconGlyph::Cmus),
-        "elisa" => (rgb(0x1c, 0x86, 0xc7), IconGlyph::Note),
-        "mpd" => (rgb(0x3a, 0x5f, 0x8a), IconGlyph::Initial('M')),
-        _ => (
-            hash_hue(&key),
-            IconGlyph::Initial(first_initial(name, &key)),
-        ),
-    };
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    if !crate::icons::paint(ui, rect, player_id, name, false, Color32::WHITE) {
+        draw_letter_tile(ui, rect, player_id, name);
+    }
+}
 
+pub fn draw_letter_tile(ui: &Ui, rect: Rect, player_id: &str, name: &str) {
+    let p = Palette::for_scheme(if ui.visuals().dark_mode {
+        ColorScheme::Dark
+    } else {
+        ColorScheme::Light
+    });
     let rounding = CornerRadius::same((rect.width() * 0.23).round() as u8);
     let painter = ui.painter();
-    painter.rect_filled(rect, rounding, bg);
-    painter.rect_stroke(
-        rect,
-        rounding,
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(128, 128, 128, 90)),
-        StrokeKind::Inside,
+    painter.rect_filled(rect, rounding, p.fill);
+    painter.rect_stroke(rect, rounding, Stroke::new(1.0, p.line), StrokeKind::Inside);
+    let key = player_id.rsplit(':').next().unwrap_or(player_id);
+    let initial = name
+        .chars()
+        .chain(key.chars())
+        .find(|c| c.is_alphanumeric())
+        .unwrap_or('?');
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        initial.to_uppercase(),
+        font_semibold(ui.ctx(), rect.width() * 0.50),
+        p.ink,
     );
-
-    let c = rect.center();
-    let s = rect.width() / 24.0;
-    let pt = |x: f32, y: f32| Pos2::new(rect.left() + x * s, rect.top() + y * s);
-
-    match kind {
-        IconGlyph::YtMusic => {
-            painter.circle_stroke(c, 6.3 * s, Stroke::new(1.4 * s, Color32::WHITE));
-            painter.add(egui::Shape::convex_polygon(
-                vec![pt(10.3, 9.0), pt(10.3, 15.0), pt(15.3, 12.0)],
-                Color32::WHITE,
-                Stroke::NONE,
-            ));
-        }
-        IconGlyph::Play => {
-            painter.add(egui::Shape::convex_polygon(
-                vec![pt(9.5, 7.8), pt(9.5, 16.2), pt(16.5, 12.0)],
-                Color32::WHITE,
-                Stroke::NONE,
-            ));
-        }
-        IconGlyph::Vlc => {
-            let orange = rgb(0xf0, 0x8a, 0x1c);
-            let dark_orange = rgb(0xd9, 0x6f, 0x0a);
-            painter.add(egui::Shape::convex_polygon(
-                vec![pt(9.7, 4.0), pt(14.3, 4.0), pt(15.2, 7.0), pt(8.8, 7.0)],
-                orange,
-                Stroke::NONE,
-            ));
-            painter.add(egui::Shape::convex_polygon(
-                vec![pt(8.3, 9.0), pt(15.7, 9.0), pt(16.7, 12.4), pt(7.3, 12.4)],
-                orange,
-                Stroke::NONE,
-            ));
-            painter.add(egui::Shape::convex_polygon(
-                vec![pt(6.8, 14.4), pt(17.2, 14.4), pt(18.1, 17.4), pt(5.9, 17.4)],
-                orange,
-                Stroke::NONE,
-            ));
-            painter.rect_filled(
-                Rect::from_min_max(pt(4.0, 18.6), pt(20.0, 21.0)),
-                CornerRadius::ZERO,
-                dark_orange,
-            );
-        }
-        IconGlyph::Mpv => {
-            painter.circle_filled(c, 7.5 * s, rgb(0xe9, 0xdc, 0xea));
-            painter.circle_filled(pt(12.6, 11.6), 5.0 * s, rgb(0x7d, 0x3f, 0x84));
-            painter.add(egui::Shape::convex_polygon(
-                vec![pt(11.0, 8.8), pt(11.0, 14.6), pt(15.6, 11.7)],
-                Color32::WHITE,
-                Stroke::NONE,
-            ));
-        }
-        IconGlyph::Spotify => {
-            let dark = rgb(0x0b, 0x1a, 0x10);
-            painter.line_segment([pt(6.0, 9.4), pt(18.0, 10.4)], Stroke::new(1.7 * s, dark));
-            painter.line_segment([pt(6.6, 12.7), pt(16.5, 13.7)], Stroke::new(1.6 * s, dark));
-            painter.line_segment([pt(7.2, 15.7), pt(14.9, 16.6)], Stroke::new(1.5 * s, dark));
-        }
-        IconGlyph::Strawberry => {
-            painter.circle_filled(pt(12.0, 13.2), 5.8 * s, rgb(0xd8, 0x22, 0x3a));
-            painter.add(egui::Shape::convex_polygon(
-                vec![pt(8.0, 7.5), pt(12.0, 9.2), pt(16.0, 7.5), pt(12.0, 4.5)],
-                rgb(0x3c, 0x8f, 0x3c),
-                Stroke::NONE,
-            ));
-            let seed = rgb(0xff, 0xe0, 0x8a);
-            painter.circle_filled(pt(9.8, 12.5), 0.7 * s, seed);
-            painter.circle_filled(pt(12.0, 12.5), 0.7 * s, seed);
-            painter.circle_filled(pt(14.2, 12.5), 0.7 * s, seed);
-            painter.circle_filled(pt(10.8, 15.2), 0.7 * s, seed);
-            painter.circle_filled(pt(13.2, 15.2), 0.7 * s, seed);
-        }
-        IconGlyph::Cmus => {
-            let green = rgb(0x8a, 0xbf, 0x6a);
-            let st = Stroke::new(1.7 * s, green);
-            painter.line_segment([pt(7.0, 9.0), pt(10.0, 12.0)], st);
-            painter.line_segment([pt(10.0, 12.0), pt(7.0, 15.0)], st);
-            painter.line_segment([pt(12.0, 15.5), pt(17.0, 15.5)], st);
-        }
-        IconGlyph::Note => {
-            painter.circle_filled(pt(9.5, 16.0), 2.3 * s, Color32::WHITE);
-            painter.line_segment(
-                [pt(11.3, 16.0), pt(11.3, 7.5)],
-                Stroke::new(1.6 * s, Color32::WHITE),
-            );
-            painter.line_segment(
-                [pt(11.3, 7.5), pt(16.5, 6.2)],
-                Stroke::new(2.0 * s, Color32::WHITE),
-            );
-        }
-        IconGlyph::Initial(ch) => {
-            painter.text(
-                c,
-                Align2::CENTER_CENTER,
-                ch.to_string(),
-                font_semibold(ui.ctx(), rect.width() * 0.50),
-                Color32::WHITE,
-            );
-        }
-    }
-}
-
-enum IconGlyph {
-    YtMusic,
-    Play,
-    Vlc,
-    Mpv,
-    Spotify,
-    Strawberry,
-    Cmus,
-    Note,
-    Initial(char),
-}
-
-fn first_initial(name: &str, fallback: &str) -> char {
-    name.chars()
-        .find(|c| !c.is_whitespace())
-        .or_else(|| fallback.chars().next())
-        .unwrap_or('?')
-        .to_ascii_uppercase()
-}
-
-fn hash_hue(key: &str) -> Color32 {
-    const HUES: [Color32; 8] = [
-        rgb(0x5b, 0x6f, 0xb5),
-        rgb(0xa0, 0x56, 0x7c),
-        rgb(0x3f, 0x82, 0x79),
-        rgb(0x9a, 0x6a, 0x2f),
-        rgb(0x6d, 0x5a, 0xa8),
-        rgb(0x4a, 0x7d, 0x46),
-        rgb(0xb0, 0x56, 0x4a),
-        rgb(0x3d, 0x7a, 0x9c),
-    ];
-    let mut h: usize = 0;
-    for ch in key.chars() {
-        h = (h * 31 + ch as usize) % 997;
-    }
-    HUES[h % HUES.len()]
 }

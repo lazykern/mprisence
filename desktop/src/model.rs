@@ -196,6 +196,30 @@ pub struct ImageReply {
 pub struct PlayerIcon {
     pub icon: String,
     pub show_icon: bool,
+    /// config.toml changes the link from the bundled one.
+    pub own: bool,
+}
+
+/// The icon links of the bundled players and websites.
+fn bundled_icons() -> &'static std::collections::HashMap<(String, String), String> {
+    static BUNDLED: std::sync::LazyLock<std::collections::HashMap<(String, String), String>> =
+        std::sync::LazyLock::new(|| {
+            let nothing = Path::new("/nonexistent/mprisence/config.toml");
+            let Ok(settings) = crate::store::read_file(nothing) else {
+                return Default::default();
+            };
+            settings
+                .entries()
+                .filter_map(|entry| match entry.path.as_slice() {
+                    [section, key, field] if field == "icon" => {
+                        let value = entry.effective.as_ref().unwrap_or(&entry.value);
+                        Some(((section.clone(), key.clone()), value.as_str()?.to_owned()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        });
+    &BUNDLED
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -218,12 +242,26 @@ impl PlayerIcons {
             let value = entry.effective.as_ref().unwrap_or(&entry.value);
             let slot = map.entry((section.clone(), key.clone())).or_default();
             match field.as_str() {
-                "icon" => slot.icon = value.as_str().unwrap_or_default().to_owned(),
+                "icon" => {
+                    slot.icon = value.as_str().unwrap_or_default().to_owned();
+                    let changed =
+                        || bundled_icons().get(&(section.clone(), key.clone())) != Some(&slot.icon);
+                    slot.own = entry.modified && key != "default" && changed();
+                }
                 "show_icon" => slot.show_icon = value.as_bool().unwrap_or(false),
                 _ => {}
             }
         }
         Self(map)
+    }
+
+    /// Whether this is a picture that players or websites without one of their own inherit.
+    pub fn is_default(&self, icon: &PlayerIcon) -> bool {
+        ["player", "web_player"].iter().any(|section| {
+            self.0
+                .get(&((*section).to_owned(), "default".to_owned()))
+                .is_some_and(|default| default.icon == icon.icon)
+        })
     }
 
     pub fn for_player(&self, player_id: &str) -> Option<&PlayerIcon> {

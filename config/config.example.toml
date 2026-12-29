@@ -277,7 +277,7 @@
 # [player.vlc]
 # match_patterns = ["vlc_media_player", "bus:vlc"]
 # app_id = "YOUR_DISCORD_APP_ID"
-# icon = "https://upload.wikimedia.org/wikipedia/commons/thumb/e/e6/VLC_Icon.svg/1200px-VLC_Icon.svg.png"
+# icon = "https://dl.flathub.org/media/org/videolan/VLC/c1c97dde88a22efc4a61b9737d318570/icons/128x128/org.videolan.VLC.png"
 # show_icon = true
 # allow_streaming = true
 # status_display_type = "details"

@@ -64,7 +64,7 @@ match_patterns = ["audacious"]
 name = "Audacious"
 ignore = false
 app_id = "1125084572166656031"
-icon = "https://upload.wikimedia.org/wikipedia/commons/thumb/3/32/Audacious-2.4-logo.svg/1200px-Audacious-2.4-logo.svg.png"
+icon = "https://dl.flathub.org/media/org/atheme/audacious/1a2174cb0c63790f9ed5e1d191c3d753/icons/128x128@2/org.atheme.audacious.png"
 
 [player.elisa]
 match_patterns = ["elisa"]
@@ -86,7 +86,7 @@ match_patterns = ["rhythmbox"]
 name = "Rhythmbox"
 ignore = false
 app_id = "1124770552754733056"
-icon = "https://upload.wikimedia.org/wikipedia/commons/thumb/e/e8/Rhythmbox_logo_3.4.4.svg/1200px-Rhythmbox_logo_3.4.4.svg.png"
+icon = "https://dl.flathub.org/media/org/gnome/Rhythmbox3.desktop/f0d93d98cf4a101151538b0d9f9e5009/icons/128x128@2/org.gnome.Rhythmbox3.desktop.png"
 allow_streaming = true
 
 [player.cmus]
@@ -100,7 +100,7 @@ match_patterns = ["vlc_media_player"]
 name = "VLC Media Player"
 ignore = false
 app_id = "1124968989538402334"
-icon = "https://upload.wikimedia.org/wikipedia/commons/thumb/e/e6/VLC_Icon.svg/1200px-VLC_Icon.svg.png"
+icon = "https://dl.flathub.org/media/org/videolan/VLC/c1c97dde88a22efc4a61b9737d318570/icons/128x128/org.videolan.VLC.png"
 allow_streaming = true
 
 [player.mpv]
@@ -140,7 +140,7 @@ match_patterns = ["strawberry"]
 name = "Strawberry"
 ignore = false
 app_id = "1126197744512536647"
-icon = "https://upload.wikimedia.org/wikipedia/commons/thumb/9/96/Strawberry-icon-1000px.png/800px-Strawberry-icon-1000px.png"
+icon = "https://dl.flathub.org/media/org/strawberrymusicplayer/strawberry/89842dfbeda78c0ef4513ed8c232bac3/icons/128x128/org.strawberrymusicplayer.strawberry.png"
 allow_streaming = true
 
 [player.amberol]
@@ -155,7 +155,7 @@ match_patterns = ["smplayer"]
 name = "SMPlayer"
 ignore = false
 app_id = "1125077752756834314"
-icon = "https://upload.wikimedia.org/wikipedia/commons/thumb/2/2f/SMPlayer_icon.svg/1200px-SMPlayer_icon.svg.png"
+icon = "https://dl.flathub.org/media/info/smplayer/SMPlayer/b400e11444ed456ef13c38bc7c732703/icons/128x128@2/info.smplayer.SMPlayer.png"
 
 [player.fooyin]
 match_patterns = ["fooyin"]
@@ -169,7 +169,7 @@ match_patterns = ["finamp"]
 name = "Finamp"
 ignore = false
 app_id = "1397542416201945221"
-icon = "https://raw.githubusercontent.com/UnicornsOnLSD/finamp/refs/heads/main/assets/icon/icon_foreground.png"
+icon = "https://dl.flathub.org/media/com/unicornsonlsd/finamp/230f3d4398a7cf62dc6afac7c42dc371/icons/128x128@2/com.unicornsonlsd.finamp.png"
 allow_streaming = true
 
 [player.supersonic]
@@ -193,7 +193,7 @@ match_patterns = ["io.m51.Gelly"]
 name = "Gelly"
 ignore = false
 app_id = "1485187543506096158"
-icon = "https://raw.githubusercontent.com/Fingel/gelly/main/resources/io.m51.Gelly.svg"
+icon = "https://dl.flathub.org/media/io/m51/Gelly/a39cc660f8681ebc3a105f1886876f6c/icons/128x128@2/io.m51.Gelly.png"
 allow_streaming = true
 
 [player.kew]
@@ -230,14 +230,14 @@ match_patterns = ["haruna"]
 name = "Haruna"
 ignore = false
 app_id = "1476992012132679751"
-icon = "https://apps.kde.org/app-icons/org.kde.haruna.svg"
+icon = "https://dl.flathub.org/media/org/kde/haruna/e7e8a33323906246d5e9558891fc2bdd/icons/128x128@2/org.kde.haruna.png"
 
 [player.euphonica]
 match_patterns = ["io.github.htkhiem.Euphonica"]
 name = "Euphonica"
 ignore = false
 app_id = "1435313000612630709"
-icon = "https://raw.githubusercontent.com/htkhiem/euphonica/refs/heads/main/data/icons/euphonica-hicolor.png"
+icon = "https://dl.flathub.org/media/io/github/htkhiem.Euphonica/0ae2cdd729d19eca92297abdffc4bece/icons/128x128@2/io.github.htkhiem.Euphonica.png"
 # icon = "https://i.ibb.co/LDwGSdG1/music-icon-4.png" # Icon by Blackstar1069
 # new icon
 
@@ -294,7 +294,7 @@ allow_streaming = true
 match_patterns = ["spotify"]
 name = "Spotify"
 ignore = true
-icon = "https://upload.wikimedia.org/wikipedia/commons/1/19/Spotify_logo_without_text.svg"
+icon = "https://raw.githubusercontent.com/lazykern/mprisence/main/assets/icons/web-player/spotify.png"
 allow_streaming = true
 
 [player.youtube_music]
@@ -302,7 +302,7 @@ match_patterns = ["*youtube_music*"]
 name = "YouTube Music"
 ignore = false
 app_id = "1125082278339559505"
-icon = "https://upload.wikimedia.org/wikipedia/commons/thumb/6/6a/Youtube_Music_icon.svg/768px-Youtube_Music_icon.svg.png"
+icon = "https://raw.githubusercontent.com/lazykern/mprisence/main/assets/icons/web-player/youtube-music.png"
 allow_streaming = true
 
 # Browsers are intentionally omitted. Known browsers and unmatched sources use

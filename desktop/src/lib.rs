@@ -5,6 +5,7 @@ pub mod catalog;
 pub mod controls;
 pub mod cover;
 pub mod fonts;
+pub mod icons;
 pub mod ipc;
 pub mod model;
 pub mod portal;

@@ -12,13 +12,15 @@ use serde::Serialize;
 use tokio::sync::Semaphore;
 use url::Url;
 
+use crate::cover::providers::USER_AGENT;
+
 pub const MAX_URL_LEN: usize = 300;
 const MAX_REDIRECTS: usize = 5;
 const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DIMENSION: u32 = 4096;
 const MAX_PIXELS: u64 = 16_777_216;
 const MAX_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
-const THUMB_MAX_PX: u32 = 96;
+const THUMB_MAX_PX: u32 = 192;
 const MAX_INLINE_GIF_BYTES: usize = 256 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONCURRENT_CHECKS: usize = 4;
@@ -241,7 +243,7 @@ fn inspect_and_thumbnail(bytes: &[u8]) -> Result<ImageCheckOutput, String> {
 async fn resolve_checked_addr(
     url: &Url,
     allow_local: bool,
-) -> Result<(String, SocketAddr), String> {
+) -> Result<(String, Vec<SocketAddr>), String> {
     let host = url
         .host_str()
         .ok_or_else(|| "Picture link must include a website address.".to_string())?
@@ -255,7 +257,7 @@ async fn resolve_checked_addr(
         if !allow_local && !is_public_ip(ip) {
             return Err("Picture links cannot point to a private or local address.".to_string());
         }
-        return Ok((host, SocketAddr::new(ip, port)));
+        return Ok((host, vec![SocketAddr::new(ip, port)]));
     }
 
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
@@ -268,7 +270,19 @@ async fn resolve_checked_addr(
     if !allow_local && addrs.iter().any(|a| !is_public_ip(a.ip())) {
         return Err("Picture links cannot point to a private or local address.".to_string());
     }
-    Ok((host, addrs[0]))
+    Ok((host, addrs))
+}
+
+/// Connects to the checked addresses only, moving to the next one when one does not answer.
+fn pinned_client(host: &str, addrs: &[SocketAddr], timeout: Duration) -> Result<Client, String> {
+    Client::builder()
+        .user_agent(USER_AGENT)
+        .redirect(Policy::none())
+        .timeout(timeout)
+        .connect_timeout(timeout / 2)
+        .resolve_to_addrs(host, addrs)
+        .build()
+        .map_err(|_| "Could not start picture check.".to_string())
 }
 
 async fn check_image_url_inner(
@@ -284,14 +298,8 @@ async fn check_image_url_inner(
 
     let work = async {
         for hop in 0..=MAX_REDIRECTS {
-            let (host, addr) = resolve_checked_addr(&url, allow_local).await?;
-            let client = Client::builder()
-                .redirect(Policy::none())
-                .timeout(timeout)
-                .connect_timeout(timeout)
-                .resolve(&host, addr)
-                .build()
-                .map_err(|_| "Could not start picture check.".to_string())?;
+            let (host, addrs) = resolve_checked_addr(&url, allow_local).await?;
+            let client = pinned_client(&host, &addrs, timeout)?;
 
             let mut resp = client.get(url.clone()).send().await.map_err(|e| {
                 if e.is_timeout() {
@@ -506,11 +514,65 @@ mod tests {
         assert!(!too_big.ok && too_big.error.unwrap().contains("larger"));
     }
 
+    #[tokio::test]
+    async fn a_dead_first_address_falls_over_to_the_next() {
+        let limit = Duration::from_secs(4);
+        for dead in ["192.0.2.1", "2001:db8::1"] {
+            let url = serve_once("200 OK", "", tiny_png()).await;
+            let port = Url::parse(&url).unwrap().port().unwrap();
+            let addrs = [
+                SocketAddr::new(dead.parse().unwrap(), port),
+                SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port),
+            ];
+            let client = pinned_client("picture.test", &addrs, limit).unwrap();
+            let started = std::time::Instant::now();
+            let reply = client
+                .get(format!("http://picture.test:{port}/img"))
+                .send()
+                .await
+                .unwrap();
+            assert!(reply.status().is_success(), "{dead}");
+            assert!(started.elapsed() < limit * 3 / 4, "{dead}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_request_names_the_app_and_the_thumbnail_is_192_px() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/img", listener.local_addr().unwrap());
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::new(400, 400))
+            .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+            .unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 1024];
+            let read = sock.read(&mut req).await.unwrap();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                png.len()
+            );
+            sock.write_all(head.as_bytes()).await.unwrap();
+            sock.write_all(&png).await.unwrap();
+            String::from_utf8_lossy(&req[..read]).into_owned()
+        });
+        let out = check_image_url_inner(&url, true, MAX_IMAGE_BYTES, Duration::from_secs(3)).await;
+        let request = server.await.unwrap();
+        assert!(
+            request.contains(&format!("user-agent: {USER_AGENT}\r\n")),
+            "{request}"
+        );
+        let preview = out.preview_data_url.unwrap();
+        let encoded = preview.strip_prefix("data:image/png;base64,").unwrap();
+        let thumb = image::load_from_memory(&BASE64.decode(encoded).unwrap()).unwrap();
+        assert_eq!((thumb.width(), thumb.height()), (192, 192));
+    }
+
     async fn check_redirect_hop(
         hop_url: &Url,
         allow_local: bool,
         block_redirect_to_local: bool,
-    ) -> Result<(String, SocketAddr), String> {
+    ) -> Result<(String, Vec<SocketAddr>), String> {
         resolve_checked_addr(hop_url, allow_local && !block_redirect_to_local).await
     }
 
