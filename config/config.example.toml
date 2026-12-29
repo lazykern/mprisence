@@ -350,6 +350,7 @@
 # app_id = "YOUR_DISCORD_APP_ID"
 # icon = "https://example.com/last-fm.png"
 # ignore = false
+# title_suffix = " | Last.fm" # Empty or blank turns title matching off for this website, including the " | <name>" fallback.
 
 # Bundled `[web_player.*]` keys + patterns (override any by writing
 # the same key in this file):

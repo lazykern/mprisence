@@ -725,10 +725,12 @@ impl Config {
     }
 
     /// Try to match a web_player config by checking if the title ends with a
-    /// configured `title_suffix` (or ` | <name>` as fallback). Operates on
-    /// the merged per-key map so user-only entries that lack a suffix still
-    /// inherit the bundled one.  Returns the matching layer and the suffix
-    /// that matched (so it can be stripped from the displayed title).
+    /// configured `title_suffix` (or ` | <name>` as fallback). An empty or
+    /// blank `title_suffix` turns title matching off for that website,
+    /// including the ` | <name>` fallback. Operates on the merged per-key map
+    /// so user-only entries that lack a suffix still inherit the bundled one.
+    /// Returns the matching layer and the suffix that matched (so it can be
+    /// stripped from the displayed title).
     pub fn match_web_player_by_title_suffix(
         &self,
         title: &str,
@@ -736,7 +738,7 @@ impl Config {
         // First pass: explicit title_suffix field.
         for (key, layer) in &self.merged_web_player {
             if let Some(suffix) = &layer.title_suffix {
-                if title.ends_with(suffix.as_str()) {
+                if !suffix.trim().is_empty() && title.ends_with(suffix.as_str()) {
                     return Some((key.clone(), layer.clone(), suffix.clone()));
                 }
             }
@@ -744,6 +746,13 @@ impl Config {
 
         // Second pass: fallback to " | <name>" pattern.
         for (key, layer) in &self.merged_web_player {
+            if layer
+                .title_suffix
+                .as_deref()
+                .is_some_and(|suffix| suffix.trim().is_empty())
+            {
+                continue;
+            }
             if let Some(name) = &layer.name {
                 let suffix = format!(" | {}", name);
                 if title.ends_with(&suffix) {
@@ -2074,6 +2083,7 @@ pub struct WebPlayerConfigLayer {
     /// Optional title suffix used to infer this web_player when `xesam:url` is
     /// absent (e.g. Chrome native MPRIS).  Example: `" | YouTube Music"`.
     /// When matched, the suffix is stripped from the displayed title.
+    /// An empty or blank value turns title matching off, including the ` | <name>` fallback.
     #[serde(default)]
     pub title_suffix: Option<String>,
 
@@ -2591,6 +2601,97 @@ mod web_player_tests {
             None,
         );
         assert!(!unknown.config.ignore);
+    }
+
+    #[test]
+    fn blank_title_suffix_disables_title_matching_and_overrides_bundled() {
+        let mut cfg = Config::default();
+        cfg.bundled_web_player.insert(
+            "youtube_music".into(),
+            WebPlayerConfigLayer {
+                match_pattern: Some("music.youtube.com".into()),
+                title_suffix: Some(" | YouTube Music".into()),
+                name: Some("YouTube Music".into()),
+                ignore: Some(false),
+                ..Default::default()
+            },
+        );
+        cfg.bundled_web_player.insert(
+            "soundcloud".into(),
+            WebPlayerConfigLayer {
+                match_pattern: Some("soundcloud.com".into()),
+                name: Some("SoundCloud".into()),
+                ignore: Some(false),
+                ..Default::default()
+            },
+        );
+        cfg.user_web_player.insert(
+            "youtube_music".into(),
+            WebPlayerConfigLayer {
+                title_suffix: Some("".into()),
+                ..Default::default()
+            },
+        );
+        cfg.rebuild_merged_web_player();
+
+        assert!(
+            cfg.match_web_player_by_title_suffix("Song | YouTube Music")
+                .is_none(),
+            "empty user title_suffix must override bundled suffix and disable | <name> fallback"
+        );
+        assert!(
+            cfg.match_web_player_by_title_suffix("Any Song").is_none(),
+            "empty title_suffix must not match every title"
+        );
+
+        // Blank (whitespace-only) title_suffix behaves the same way.
+        cfg.user_web_player.insert(
+            "youtube_music".into(),
+            WebPlayerConfigLayer {
+                title_suffix: Some("   ".into()),
+                ..Default::default()
+            },
+        );
+        cfg.rebuild_merged_web_player();
+        assert!(
+            cfg.match_web_player_by_title_suffix("Song | YouTube Music")
+                .is_none(),
+            "blank title_suffix must disable title matching and fallback"
+        );
+        assert!(
+            cfg.match_web_player_by_title_suffix("Song   ").is_none(),
+            "blank title_suffix must not match trailing spaces"
+        );
+
+        // No title_suffix at all keeps the " | <name>" fallback.
+        let matched = cfg
+            .match_web_player_by_title_suffix("Track | SoundCloud")
+            .expect("missing title_suffix should keep | <name> fallback");
+        assert_eq!(matched.0, "soundcloud");
+        assert_eq!(matched.2, " | SoundCloud");
+
+        // Non-empty explicit title_suffix still matches its suffix and fallback.
+        cfg.bundled_web_player.insert(
+            "custom".into(),
+            WebPlayerConfigLayer {
+                match_pattern: Some("custom.example".into()),
+                title_suffix: Some(" - Custom".into()),
+                name: Some("Custom".into()),
+                ignore: Some(false),
+                ..Default::default()
+            },
+        );
+        cfg.rebuild_merged_web_player();
+        let explicit = cfg
+            .match_web_player_by_title_suffix("Track - Custom")
+            .expect("non-empty title_suffix should match");
+        assert_eq!(explicit.0, "custom");
+        assert_eq!(explicit.2, " - Custom");
+        let fallback = cfg
+            .match_web_player_by_title_suffix("Track | Custom")
+            .expect("non-empty title_suffix keeps existing | <name> fallback");
+        assert_eq!(fallback.0, "custom");
+        assert_eq!(fallback.2, " | Custom");
     }
 
     /// The same URL, with the toggle on, still gets the website identity.
