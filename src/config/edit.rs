@@ -1,7 +1,7 @@
 use crate::utils::normalize_player_identity;
 use std::{
     collections::HashSet,
-    fs::{self, File},
+    fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -189,6 +189,14 @@ fn edit_config_atomic(
     path: &Path,
     mutate: impl FnOnce(&mut DocumentMut) -> Result<(), String>,
 ) -> Result<(), String> {
+    edit_config_atomic_inner(path, mutate, |_| {})
+}
+
+fn edit_config_atomic_inner(
+    path: &Path,
+    mutate: impl FnOnce(&mut DocumentMut) -> Result<(), String>,
+    on_open: impl FnOnce(&Path),
+) -> Result<(), String> {
     let target = if fs::symlink_metadata(path).is_ok() {
         fs::canonicalize(path).map_err(|e| format!("Could not resolve config.toml link: {e}"))?
     } else {
@@ -227,9 +235,24 @@ fn edit_config_atomic(
         .unwrap_or("config.toml");
     let tmp = parent.join(format!(".{name}.{}.{nanos}.tmp", std::process::id()));
 
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        perms.as_ref().map(|p| p.mode() & 0o777).unwrap_or(0o600)
+    };
+
     let write_res = (|| {
-        let mut file = File::create(&tmp)
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(mode);
+        }
+        let mut file = opts
+            .open(&tmp)
             .map_err(|e| format!("Could not write config.toml (is the folder read-only?): {e}"))?;
+        on_open(&tmp);
         file.write_all(doc.to_string().as_bytes())
             .map_err(|e| format!("Could not write config.toml: {e}"))?;
         file.sync_all()
@@ -334,6 +357,53 @@ mod tests {
         fs::write(&real, bad).unwrap();
         assert!(set_source_ignore(&link, SourceKind::Player, "vlc", false).is_err());
         assert_eq!(fs::read(&real).unwrap(), bad);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temp_file_uses_original_or_0600_mode_while_writing() {
+        use std::os::unix::fs::PermissionsExt;
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("mprisence-mode-test-{unique}"));
+        fs::create_dir_all(&dir).unwrap();
+
+        let new_cfg = dir.join("new.toml");
+        let mut seen_new = None;
+        edit_config_atomic_inner(
+            &new_cfg,
+            |doc| {
+                doc["interval"] = toml_edit::value(2000);
+                Ok(())
+            },
+            |tmp| seen_new = Some(fs::metadata(tmp).unwrap().permissions().mode() & 0o777),
+        )
+        .unwrap();
+        assert_eq!(seen_new, Some(0o600));
+        assert_eq!(
+            fs::metadata(&new_cfg).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        fs::set_permissions(&new_cfg, fs::Permissions::from_mode(0o640)).unwrap();
+        let mut seen_existing = None;
+        edit_config_atomic_inner(
+            &new_cfg,
+            |doc| {
+                doc["interval"] = toml_edit::value(3000);
+                Ok(())
+            },
+            |tmp| seen_existing = Some(fs::metadata(tmp).unwrap().permissions().mode() & 0o777),
+        )
+        .unwrap();
+        assert_eq!(seen_existing, Some(0o640));
+        assert_eq!(
+            fs::metadata(&new_cfg).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
