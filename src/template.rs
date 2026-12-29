@@ -22,6 +22,7 @@ use crate::{
 /// including player state and media metadata.
 #[derive(Debug, Clone, Serialize)]
 pub struct RenderContext {
+    pub player_id: String,
     pub player: String,
     pub player_bus_name: String,
     pub status: Option<String>,
@@ -37,12 +38,14 @@ pub struct RenderContext {
 
 impl RenderContext {
     pub fn new(
+        player_id: String,
         player: &Player,
         playback_status: PlaybackStatus,
         metadata: MediaMetadata,
         name_override: Option<&str>,
     ) -> Self {
         Self::from_parts(
+            player_id,
             name_override
                 .unwrap_or_else(|| player.identity())
                 .to_string(),
@@ -54,6 +57,7 @@ impl RenderContext {
     }
 
     fn from_parts(
+        player_id: String,
         player: String,
         player_bus_name: String,
         playback_status: PlaybackStatus,
@@ -61,6 +65,7 @@ impl RenderContext {
         metadata: MediaMetadata,
     ) -> Self {
         Self {
+            player_id,
             player,
             player_bus_name,
             status: Some(format!("{:?}", playback_status)),
@@ -76,12 +81,27 @@ impl RenderContext {
 pub struct PreviewLine {
     pub text: Option<String>,
     pub error: Option<String>,
+    pub line: Option<usize>,
+    pub column: Option<usize>,
 }
 
 pub fn sample_context() -> RenderContext {
+    sample_context_for_player(None)
+}
+
+pub fn sample_context_for_player(player_id: Option<&str>) -> RenderContext {
+    let pid = player_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("player:example_player");
+    let bus = pid
+        .split_once(':')
+        .map(|(_, rest)| rest)
+        .unwrap_or("example_player");
     RenderContext::from_parts(
+        pid.to_string(),
         "Example Player".to_string(),
-        "example_player".to_string(),
+        bus.to_string(),
         PlaybackStatus::Playing,
         Some(0.75),
         MediaMetadata {
@@ -115,15 +135,35 @@ pub fn render_preview_lines(lines: &[String], context: &RenderContext) -> Vec<Pr
     register_template_helpers(&mut hb);
     lines
         .iter()
-        .map(|tpl| match hb.render_template(tpl, context) {
-            Ok(text) => PreviewLine {
-                text: Some(text),
-                error: None,
-            },
-            Err(err) => PreviewLine {
-                text: None,
-                error: Some(err.to_string()),
-            },
+        .enumerate()
+        .map(|(idx, tpl)| {
+            let name = format!("preview_{idx}");
+            if let Err(err) = hb.register_template_string(&name, tpl) {
+                let (line, column) = match err.pos() {
+                    Some((l, c)) => (Some(l), Some(c)),
+                    None => (None, None),
+                };
+                return PreviewLine {
+                    text: None,
+                    error: Some(err.to_string()),
+                    line,
+                    column,
+                };
+            }
+            match hb.render(&name, context) {
+                Ok(text) => PreviewLine {
+                    text: Some(text),
+                    error: None,
+                    line: None,
+                    column: None,
+                },
+                Err(err) => PreviewLine {
+                    text: None,
+                    line: err.line_no,
+                    column: err.column_no,
+                    error: Some(err.to_string()),
+                },
+            }
         })
         .collect()
 }
@@ -396,6 +436,7 @@ impl TemplateManager {
 
     pub fn render_activity_texts(
         &self,
+        player_id: &str,
         player: &Player,
         playback_status: PlaybackStatus,
         metadata: MediaMetadata,
@@ -404,7 +445,13 @@ impl TemplateManager {
         trace!("Creating activity texts for player: {}", player.identity());
 
         debug!("Creating render context with player and metadata information");
-        let render_context = RenderContext::new(player, playback_status, metadata, name_override);
+        let render_context = RenderContext::new(
+            player_id.to_string(),
+            player,
+            playback_status,
+            metadata,
+            name_override,
+        );
 
         Ok(self.render_context_texts(&render_context))
     }
@@ -424,6 +471,7 @@ mod tests {
 
     fn test_context() -> RenderContext {
         RenderContext {
+            player_id: "player:spotify".into(),
             player: "Spotify Desktop".into(),
             player_bus_name: "spotify".into(),
             status: Some("Playing".into()),
@@ -436,6 +484,34 @@ mod tests {
                 ..MediaMetadata::default()
             },
         }
+    }
+
+    #[test]
+    fn player_id_distinguishes_youtube_music_app_and_website() {
+        let tpl = "{{#if (eq player_id \"player:youtube_music\")}}app{{else if (eq player_id \"web:youtube_music\")}}web{{else}}other{{/if}}";
+        let app_ctx = super::sample_context_for_player(Some("player:youtube_music"));
+        let web_ctx = super::sample_context_for_player(Some("web:youtube_music"));
+        assert_eq!(render(tpl, &app_ctx), "app");
+        assert_eq!(render(tpl, &web_ctx), "web");
+    }
+
+    #[test]
+    fn preview_reports_line_and_column_and_isolates_errors() {
+        let ctx = super::sample_context();
+        let lines = vec![
+            "{{{title}}}".to_string(),
+            "ok\n{{#if title}}unclosed".to_string(),
+            "{{regex_is_match pattern=\"(\" on=title}}".to_string(),
+            "{{{album}}}".to_string(),
+        ];
+        let out = super::render_preview_lines(&lines, &ctx);
+        assert_eq!(out[0].text.as_deref(), Some("Sample Track"));
+        assert!(out[0].error.is_none() && out[0].line.is_none() && out[0].column.is_none());
+        assert!(out[1].text.is_none() && out[1].error.is_some());
+        assert!(out[1].line.is_some() && out[1].column.is_some());
+        assert!(out[2].text.is_none() && out[2].error.is_some());
+        assert_eq!(out[3].text.as_deref(), Some("Sample Album"));
+        assert!(out[3].error.is_none());
     }
 
     #[test]
@@ -524,6 +600,7 @@ mod tests {
         let metadata = MetadataSource::from_mpris_with_override(Metadata::from(data), None)
             .to_media_metadata();
         RenderContext::from_parts(
+            "player:mpv".into(),
             "mpv".into(),
             "mpv".into(),
             PlaybackStatus::Playing,

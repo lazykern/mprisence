@@ -1,4 +1,5 @@
 use std::{
+    collections::{HashMap, HashSet},
     fs,
     path::Path,
     sync::{mpsc, Arc},
@@ -23,6 +24,8 @@ use crate::{
         edit::config_path,
         load_config_from_file, settings, ConfigManager,
     },
+    discord::DiscordActivityStatus,
+    image_check, pattern_test,
     player::listing::discover_players,
     players,
     presence::PublishedActivity,
@@ -37,6 +40,7 @@ pub const INTERFACE_NAME: &str = "io.github.lazykern.mprisence1";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ActivitySnapshot {
+    pub player_id: String,
     pub player_name: String,
     pub activity_type: String,
     pub details: String,
@@ -47,6 +51,9 @@ pub struct ActivitySnapshot {
     pub position_ms: Option<u64>,
     pub duration_ms: Option<u64>,
     pub playback_state: String,
+    /// Discord's latest response to SET_ACTIVITY ("waiting", "accepted", or "refused").
+    pub discord_status: Option<String>,
+    pub discord_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -73,7 +80,14 @@ struct SharedState {
     published: Vec<PublishedActivity>,
     last_state_sig: String,
     last_players_sig: Option<String>,
-    preview_context: Option<RenderContext>,
+    preview_contexts: HashMap<String, RenderContext>,
+    preview_order: Vec<String>,
+    seen_players: HashSet<String>,
+}
+
+enum PlayerOp {
+    GetPlayers,
+    TestPattern(String, String),
 }
 
 enum WriteOp {
@@ -128,7 +142,16 @@ fn activity_from_published(p: &PublishedActivity, live_position: bool) -> Activi
             }
         }
     }
+    let (discord_status, discord_error) = match &p.discord_status {
+        Some(DiscordActivityStatus::Waiting) => (Some("waiting".to_string()), None),
+        Some(DiscordActivityStatus::Accepted) => (Some("accepted".to_string()), None),
+        Some(DiscordActivityStatus::Refused(reason)) => {
+            (Some("refused".to_string()), Some(reason.clone()))
+        }
+        None => (None, None),
+    };
     ActivitySnapshot {
+        player_id: p.player_id.clone(),
         player_name: p.player_name.clone(),
         activity_type: p.activity_type.clone(),
         details: p.details.clone(),
@@ -139,6 +162,8 @@ fn activity_from_published(p: &PublishedActivity, live_position: bool) -> Activi
         position_ms,
         duration_ms: p.duration_ms,
         playback_state: p.playback_state.clone(),
+        discord_status,
+        discord_error,
     }
 }
 
@@ -266,17 +291,29 @@ impl DbusHandle {
         let _ = self.conn.send(sig);
     }
 
+    pub fn record_seen_players(&self, ids: impl IntoIterator<Item = String>) {
+        let mut st = self.shared.lock();
+        st.seen_players.extend(ids);
+    }
+
     pub fn update_state(
         &self,
         discord_connected: bool,
         published: Vec<PublishedActivity>,
-        preview_context: Option<RenderContext>,
+        preview_contexts: Vec<RenderContext>,
     ) {
         let emit = {
             let mut st = self.shared.lock();
             st.discord_connected = discord_connected;
             st.published = published;
-            st.preview_context = preview_context;
+            st.preview_contexts.clear();
+            st.preview_order.clear();
+            for ctx in preview_contexts {
+                let id = ctx.player_id.clone();
+                st.seen_players.insert(id.clone());
+                st.preview_order.push(id.clone());
+                st.preview_contexts.insert(id, ctx);
+            }
             let sig = serde_json::to_string(&build_state_output(&st, false)).unwrap_or_default();
             if sig != st.last_state_sig {
                 st.last_state_sig = sig;
@@ -336,6 +373,47 @@ impl DbusHandle {
     }
 }
 
+#[derive(Serialize)]
+struct PreviewOutput {
+    format: u8,
+    source: &'static str,
+    is_live: bool,
+    player_id: Option<String>,
+    lines: Vec<template::PreviewLine>,
+}
+
+fn build_preview(shared: &SharedState, player_id: Option<&str>, lines: &[String]) -> PreviewOutput {
+    let requested = player_id.map(str::trim).filter(|s| !s.is_empty());
+    let (ctx, is_live, used_id) = match requested {
+        Some(pid) => match shared.preview_contexts.get(pid) {
+            Some(live) => (live.clone(), true, Some(pid.to_string())),
+            None => (
+                template::sample_context_for_player(Some(pid)),
+                false,
+                Some(pid.to_string()),
+            ),
+        },
+        None => {
+            if let Some(first_id) = shared.preview_order.first() {
+                if let Some(live) = shared.preview_contexts.get(first_id) {
+                    (live.clone(), true, Some(first_id.clone()))
+                } else {
+                    (template::sample_context(), false, None)
+                }
+            } else {
+                (template::sample_context(), false, None)
+            }
+        }
+    };
+    PreviewOutput {
+        format: 1,
+        source: if is_live { "live" } else { "example" },
+        is_live,
+        player_id: used_id,
+        lines: template::render_preview_lines(lines, &ctx),
+    }
+}
+
 pub fn start_server(conn: Arc<SyncConnection>, cfg_manager: Arc<ConfigManager>) -> DbusHandle {
     let path = config_path();
     let mut initial = SharedState {
@@ -348,7 +426,9 @@ pub fn start_server(conn: Arc<SyncConnection>, cfg_manager: Arc<ConfigManager>) 
         published: Vec::new(),
         last_state_sig: String::new(),
         last_players_sig: None,
-        preview_context: None,
+        preview_contexts: HashMap::new(),
+        preview_order: Vec::new(),
+        seen_players: HashSet::new(),
     };
     initial.last_state_sig =
         serde_json::to_string(&build_state_output(&initial, false)).unwrap_or_default();
@@ -359,12 +439,14 @@ pub fn start_server(conn: Arc<SyncConnection>, cfg_manager: Arc<ConfigManager>) 
         shared: shared.clone(),
     };
 
-    let (players_tx, players_rx) = mpsc::channel::<oneshot::Sender<Result<String, String>>>();
+    let (players_tx, players_rx) =
+        mpsc::channel::<(PlayerOp, oneshot::Sender<Result<String, String>>)>();
     let cfg_players = cfg_manager.clone();
+    let shared_players = shared.clone();
     let _ = thread::Builder::new()
         .name("mprisence-dbus-players".to_string())
         .spawn(move || {
-            while let Ok(reply) = players_rx.recv() {
+            while let Ok((op, reply)) = players_rx.recv() {
                 let res = (|| -> Result<String, String> {
                     let p = config_path();
                     let (cfg, config_error, config_error_line) = match load_config_from_file(&p) {
@@ -375,13 +457,36 @@ pub fn start_server(conn: Arc<SyncConnection>, cfg_manager: Arc<ConfigManager>) 
                         }
                     };
                     let (entries, _) = discover_players(&cfg)?;
-                    let out = players::PlayersOutput {
-                        format: 1,
-                        players: players::list_players_with_builtins(&cfg, &entries),
-                        config_error,
-                        config_error_line,
+                    let seen_snapshot = {
+                        let mut st = shared_players.lock();
+                        for entry in entries
+                            .iter()
+                            .filter(|e| !e.is_duplicate && !e.is_suppressed)
+                        {
+                            let id = players::source_id_for_listed(&cfg, &entries, entry);
+                            st.seen_players.insert(id);
+                        }
+                        st.seen_players.clone()
                     };
-                    to_json(&out)
+                    match op {
+                        PlayerOp::GetPlayers => {
+                            let out = players::PlayersOutput {
+                                format: 1,
+                                players: players::list_players_with_builtins_and_seen(
+                                    &cfg,
+                                    &entries,
+                                    Some(&seen_snapshot),
+                                ),
+                                config_error,
+                                config_error_line,
+                            };
+                            to_json(&out)
+                        }
+                        PlayerOp::TestPattern(kind, pattern) => {
+                            let out = pattern_test::test_pattern(&cfg, &entries, &kind, &pattern)?;
+                            to_json(&out)
+                        }
+                    }
                 })();
                 let _ = reply.send(res);
             }
@@ -522,21 +627,45 @@ pub fn start_server(conn: Arc<SyncConnection>, cfg_manager: Arc<ConfigManager>) 
             Ok((json,))
         });
 
-        let ptx = players_tx;
+        let ptx = players_tx.clone();
         b.method_with_cr_async("GetPlayers", (), ("json",), move |mut ctx, _, (): ()| {
             let (tx, rx) = oneshot::channel();
-            let send_res = ptx.send(tx);
+            let send_res = ptx.send((PlayerOp::GetPlayers, tx));
             async move {
                 if send_res.is_err() {
                     return ctx.reply(Err(json_err("Player worker stopped.".to_string())));
                 }
-                let res = rx
-                    .await
-                    .map_err(|_| json_err("Player worker stopped.".to_string()))
-                    .and_then(|r| r.map(|j| (j,)).map_err(json_err));
-                ctx.reply(res)
+                ctx.reply(wait_worker(rx, "Player worker stopped.").await)
             }
         });
+
+        let ptx_pat = players_tx;
+        b.method_with_cr_async(
+            "TestPattern",
+            ("kind", "pattern"),
+            ("json",),
+            move |mut ctx, _, (kind, pattern): (String, String)| {
+                let (tx, rx) = oneshot::channel();
+                let send_res = ptx_pat.send((PlayerOp::TestPattern(kind, pattern), tx));
+                async move {
+                    if send_res.is_err() {
+                        return ctx.reply(Err(json_err("Player worker stopped.".to_string())));
+                    }
+                    ctx.reply(wait_worker(rx, "Player worker stopped.").await)
+                }
+            },
+        );
+
+        b.method_with_cr_async(
+            "CheckImageUrl",
+            ("url",),
+            ("json",),
+            |mut ctx, _, (url,): (String,)| async move {
+                let out = image_check::check_image_url(&url).await;
+                let res = to_json(&out).map(|j| (j,)).map_err(json_err);
+                ctx.reply(res)
+            },
+        );
 
         let cfg_get = cfg_manager.clone();
         b.method("GetSettings", (), ("json",), move |_, _, (): ()| {
@@ -635,20 +764,19 @@ pub fn start_server(conn: Arc<SyncConnection>, cfg_manager: Arc<ConfigManager>) 
             ("lines",),
             ("json",),
             move |_, _, (lines,): (Vec<String>,)| {
-                let ctx = st_prev
-                    .lock()
-                    .preview_context
-                    .clone()
-                    .unwrap_or_else(template::sample_context);
-                #[derive(Serialize)]
-                struct Out {
-                    format: u8,
-                    lines: Vec<template::PreviewLine>,
-                }
-                let out = Out {
-                    format: 1,
-                    lines: template::render_preview_lines(&lines, &ctx),
-                };
+                let out = build_preview(&st_prev.lock(), None, &lines);
+                let json = to_json(&out).map_err(json_err)?;
+                Ok((json,))
+            },
+        );
+
+        let st_prev_p = shared.clone();
+        b.method(
+            "PreviewTextForPlayer",
+            ("player_id", "lines"),
+            ("json",),
+            move |_, _, (player_id, lines): (String, Vec<String>)| {
+                let out = build_preview(&st_prev_p.lock(), Some(&player_id), &lines);
                 let json = to_json(&out).map_err(json_err)?;
                 Ok((json,))
             },
@@ -666,4 +794,43 @@ pub fn start_server(conn: Arc<SyncConnection>, cfg_manager: Arc<ConfigManager>) 
     );
 
     handle
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_discord_activity_status_to_state_fields() {
+        let base = PublishedActivity {
+            player_id: "player:vlc".into(),
+            player_name: "VLC".into(),
+            activity_type: "listening".into(),
+            details: "Song".into(),
+            state: "Artist".into(),
+            large_text: String::new(),
+            small_text: String::new(),
+            cover_url: None,
+            position_base_ms: None,
+            position_at: None,
+            duration_ms: None,
+            playback_state: "playing".into(),
+            discord_status: Some(DiscordActivityStatus::Waiting),
+        };
+        let waiting = activity_from_published(&base, false);
+        assert_eq!(waiting.discord_status.as_deref(), Some("waiting"));
+        assert_eq!(waiting.discord_error, None);
+
+        let mut acc = base.clone();
+        acc.discord_status = Some(DiscordActivityStatus::Accepted);
+        let accepted = activity_from_published(&acc, false);
+        assert_eq!(accepted.discord_status.as_deref(), Some("accepted"));
+        assert_eq!(accepted.discord_error, None);
+
+        let mut refu = base;
+        refu.discord_status = Some(DiscordActivityStatus::Refused("Unknown app".into()));
+        let refused = activity_from_published(&refu, false);
+        assert_eq!(refused.discord_status.as_deref(), Some("refused"));
+        assert_eq!(refused.discord_error.as_deref(), Some("Unknown app"));
+    }
 }

@@ -63,7 +63,7 @@ struct CompiledPlayerPattern {
 }
 
 impl CompiledPattern {
-    fn matches(&self, candidate: &str) -> bool {
+    pub(crate) fn matches(&self, candidate: &str) -> bool {
         match self {
             CompiledPattern::Exact(key) => key == candidate,
             CompiledPattern::Wildcard(re) | CompiledPattern::Regex(re) => re.is_match(candidate),
@@ -692,7 +692,7 @@ impl Config {
         }
     }
 
-    fn try_compile_pattern(pattern: &str) -> Result<CompiledPattern, String> {
+    pub(crate) fn try_compile_pattern(pattern: &str) -> Result<CompiledPattern, String> {
         if is_regex_pattern(pattern) {
             let raw = if let Some(stripped) = pattern.strip_prefix("re:") {
                 stripped
@@ -971,7 +971,7 @@ struct MatchedPlayerPattern {
     rank: (u8, u8, usize),
 }
 
-fn parse_match_target(pattern: &str) -> (Option<PlayerMatchTarget>, &str) {
+pub(crate) fn parse_match_target(pattern: &str) -> (Option<PlayerMatchTarget>, &str) {
     if let Some(body) = pattern.strip_prefix("identity:") {
         (Some(PlayerMatchTarget::Identity), body)
     } else if let Some(body) = pattern.strip_prefix("bus:") {
@@ -981,7 +981,7 @@ fn parse_match_target(pattern: &str) -> (Option<PlayerMatchTarget>, &str) {
     }
 }
 
-fn matches_normalized_pattern(pattern: &str, candidate: &str) -> bool {
+pub(crate) fn matches_normalized_pattern(pattern: &str, candidate: &str) -> bool {
     let normalized = if is_regex_pattern(pattern) {
         pattern.to_string()
     } else {
@@ -1020,11 +1020,11 @@ fn match_compiled_player_pattern(
     })
 }
 
-fn is_wildcard_pattern(s: &str) -> bool {
+pub(crate) fn is_wildcard_pattern(s: &str) -> bool {
     !is_regex_pattern(s) && (s.contains('*') || s.contains('?'))
 }
 
-fn is_regex_pattern(s: &str) -> bool {
+pub(crate) fn is_regex_pattern(s: &str) -> bool {
     (s.starts_with("re:") && s.len() > 3) || (s.starts_with('/') && s.ends_with('/') && s.len() > 2)
 }
 
@@ -2320,13 +2320,34 @@ impl WebPlayerConfig {
     }
 }
 
-fn url_host_for_match(url: &str) -> String {
+pub(crate) fn url_host_for_match(url: &str) -> String {
     if let Ok(parsed) = Url::parse(url) {
         if let Some(host) = parsed.host_str() {
             return host.to_string();
         }
     }
     url.to_string()
+}
+
+pub(crate) fn web_pattern_score(
+    compiled: &CompiledPattern,
+    raw: &str,
+    url_host: &str,
+) -> Option<(u8, usize)> {
+    match compiled {
+        CompiledPattern::Exact(p) if p == url_host => Some((3, raw.len())),
+        CompiledPattern::Regex(_) if compiled.matches(url_host) => Some((2, raw.len())),
+        CompiledPattern::Wildcard(_) if compiled.matches(url_host) => {
+            Some((1, pattern_specificity(raw)))
+        }
+        _ => {
+            if !is_regex_pattern(raw) && !is_wildcard_pattern(raw) && url_host.contains(raw) {
+                Some((0, raw.len()))
+            } else {
+                None
+            }
+        }
+    }
 }
 
 fn is_http_url(url: &str) -> bool {
@@ -3142,22 +3163,7 @@ fn find_matching_web_player_entry(
             let raw_patterns = layer.effective_patterns();
             let raw = raw_patterns.get(idx).copied().unwrap_or("");
 
-            let score: Option<(u8, usize)> = match compiled {
-                CompiledPattern::Exact(p) if p == url_host => Some((3, raw.len())),
-                CompiledPattern::Regex(_) if compiled.matches(url_host) => Some((2, raw.len())),
-                CompiledPattern::Wildcard(_) if compiled.matches(url_host) => {
-                    Some((1, pattern_specificity(raw)))
-                }
-                _ => {
-                    // Fallback: contains match (only for non-regex, non-wildcard strings)
-                    if !is_regex_pattern(raw) && !is_wildcard_pattern(raw) && url_host.contains(raw)
-                    {
-                        Some((0, raw.len()))
-                    } else {
-                        None
-                    }
-                }
-            };
+            let score = web_pattern_score(compiled, raw, url_host);
 
             let Some(score) = score else { continue };
 
