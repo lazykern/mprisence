@@ -453,6 +453,7 @@ fn a_saved_key_closes_its_input() {
         .click();
     harness.run();
     let input = harness.get_by_role_and_label(Role::PasswordInput, "ImgBB key");
+    assert!(input.accesskit_node().is_focused(), "ready to type into");
     input.type_text("abc123");
     harness.run();
     harness
