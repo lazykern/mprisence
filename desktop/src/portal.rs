@@ -50,6 +50,18 @@ pub fn read_initial_theme(conn: &Connection, timeout: Duration) -> Option<ColorS
     None
 }
 
+/// One text setting from the portal.
+pub fn read_string(conn: &Connection, ns: &str, key: &str, timeout: Duration) -> Option<String> {
+    let proxy = conn.with_proxy(PORTAL_DEST, PORTAL_PATH, timeout);
+    let (value,): (Variant<Box<dyn RefArg>>,) =
+        proxy.method_call(PORTAL_IFACE, "ReadOne", (ns, key)).ok()?;
+    value
+        .0
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+}
+
 fn parse_color_scheme(arg: &dyn RefArg) -> Option<ColorScheme> {
     let raw = arg.as_u64()?;
     match raw {

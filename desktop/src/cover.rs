@@ -112,24 +112,36 @@ fn load_picture(url: &str) -> Option<ColorImage> {
 }
 
 pub fn load_through_service(conn: &Connection, url: &str) -> Option<ColorImage> {
+    decode_reply(&check_image_url(conn, url)?)
+}
+
+fn check_image_url(conn: &Connection, url: &str) -> Option<String> {
     let proxy = conn.with_proxy(service::BUS_NAME, dbus_api::OBJECT_PATH, CHECK_TIMEOUT);
     let (json,): (String,) = proxy
         .method_call(dbus_api::INTERFACE_NAME, "CheckImageUrl", (url,))
         .ok()?;
-    decode_reply(&json)
+    Some(json)
+}
+
+/// The preview bytes of a web picture, checked and fetched by the service.
+pub fn fetch_through_service(conn: &Connection, url: &str) -> Option<Vec<u8>> {
+    reply_bytes(&check_image_url(conn, url)?)
 }
 
 pub fn decode_reply(json: &str) -> Option<ColorImage> {
+    decode_and_downscale(&reply_bytes(json)?)
+}
+
+fn reply_bytes(json: &str) -> Option<Vec<u8>> {
     let reply: ImageReply = serde_json::from_str(json).ok()?;
     let data = reply.preview_data_url.filter(|_| reply.ok)?;
     let (_, encoded) = data.strip_prefix("data:")?.split_once(";base64,")?;
-    let bytes = base64::engine::general_purpose::STANDARD
+    base64::engine::general_purpose::STANDARD
         .decode(encoded)
-        .ok()?;
-    decode_and_downscale(&bytes)
+        .ok()
 }
 
-fn local_path(url: &str) -> Option<PathBuf> {
+pub(crate) fn local_path(url: &str) -> Option<PathBuf> {
     if url.starts_with("file://") {
         Url::parse(url).ok()?.to_file_path().ok()
     } else if url.starts_with('/') {
