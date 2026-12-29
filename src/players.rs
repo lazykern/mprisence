@@ -442,7 +442,19 @@ pub fn add_source(
             false,
             &bundled,
         )?;
-        return Ok(format!("Added {name} ({slug})."));
+        let site_seen = live.iter().any(|e| {
+            e.url
+                .as_deref()
+                .and_then(|u| parse_website_host(u).ok())
+                .is_some_and(|h| h == host)
+        });
+        let msg = format!("Added {name} ({slug}).");
+        if site_seen {
+            return Ok(msg);
+        }
+        return Ok(format!(
+            "{msg}\nMost websites also need the browser extension with \"Other websites\" turned on."
+        ));
     }
 
     Err("Specify --player or --website.".to_string())
