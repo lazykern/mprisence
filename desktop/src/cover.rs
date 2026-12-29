@@ -179,4 +179,18 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn a_gif_shows_its_first_frame() {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
+            for colour in [[255, 0, 0, 255], [0, 0, 255, 255]] {
+                let frame = image::RgbaImage::from_pixel(8, 8, image::Rgba(colour));
+                encoder.encode_frame(image::Frame::new(frame)).unwrap();
+            }
+        }
+        let image = decode_and_downscale(&bytes).unwrap();
+        assert_eq!(image[(0, 0)], egui::Color32::RED);
+    }
 }

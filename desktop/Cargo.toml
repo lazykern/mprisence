@@ -22,7 +22,7 @@ eframe = { version = "0.38.1", default-features = false, features = [
 egui = { version = "0.38.1", default-features = false, features = ["default_fonts"] }
 dbus = "0.9.12"
 dbus-crossroads = "0.5.3"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 log = "0.4.34"
 env_logger = "0.11.11"
 serde = { version = "1.0.229", features = ["derive"] }
