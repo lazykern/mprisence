@@ -1463,3 +1463,28 @@ fn tab_meets_the_cover_arrows_as_they_are_drawn() {
     // The last source has no later place, so only the arrow that works is met.
     assert_eq!(met.first(), Some(&"earlier"));
 }
+
+#[test]
+fn turn_on_in_a_panel_asks_for_the_players_section() {
+    let mut snap = playing();
+    snap.state.as_mut().unwrap().activities = vec![activity("player:newapp", "New App")];
+    let mut page = Page::with(snap, FILE, Part::Name);
+    page.button("Turn on New App");
+    assert!(page.actions.borrow().iter().any(|a| matches!(
+        a,
+        UiAction::TogglePlayer { id, shown: true } if id == "player:newapp"
+    )));
+}
+
+#[test]
+fn the_website_settings_button_opens_that_website() {
+    let mut snap = website();
+    snap.settings = Some(settings_from(FILE).1);
+    let (mut harness, _actions) = harness(snap, 480.0);
+    harness
+        .get_by_role_and_label(Role::Button, "Website settings")
+        .click();
+    harness.run();
+    assert!(harness.state().tab == Tab::Players);
+    assert_eq!(harness.state().players.previewed(), Some(WEBSITE));
+}
