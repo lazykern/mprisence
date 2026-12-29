@@ -12,7 +12,7 @@ use mprisence::config::{config_error_with_line, edit::config_path, load_config_f
 use mprisence::{autostart, dbus_api, service};
 use serde::de::DeserializeOwned;
 
-use crate::app::players::{backend, Action as PlayersRequest, Reply as PlayersReply_};
+use crate::app::players::{backend, Action as PlayersRequest, Reply as PageReply};
 use crate::model::{
     BrokenConfig, ConfigFile, PlayerIcons, PlayerRow, PlayersReply, ServiceConnection, ServiceState,
 };
@@ -287,7 +287,7 @@ pub enum BackendEvent {
         error: Option<(&'static str, String)>,
     },
     Error(String),
-    Players(PlayersReply_),
+    Players(PageReply),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

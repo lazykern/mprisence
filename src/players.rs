@@ -11,7 +11,10 @@ use crate::{
             edit_config_atomic, insert_source_entry, load_config_fresh, parse_website_host,
             set_source_ignore, SourceKind,
         },
-        schema::{Config, SourceRoute},
+        schema::{
+            is_regex_pattern, is_wildcard_pattern, parse_match_target, Config, PlayerMatchTarget,
+            SourceRoute,
+        },
         settings::{validate_app_id, validate_icon, validate_name},
     },
     player::{
@@ -309,8 +312,7 @@ pub fn list_players(cfg: &Config, entries: &[ListedPlayer]) -> Vec<PlayerItem> {
         let name = resolved
             .and_then(|c| c.name.clone())
             .unwrap_or_else(|| key.clone());
-        let allowed =
-            !scoped_only || cfg.is_source_allowed(key, key, std::slice::from_ref(key), None);
+        let allowed = closed_player_allowed(cfg, key);
         let (blocked_reason, blocked_option) = if !allowed {
             (Some(BLOCKED_ALLOWED_PLAYERS), Some("allowed_players"))
         } else {
@@ -428,8 +430,7 @@ pub fn list_players_with_builtins_and_seen(
                     r.and_then(|c| c.name.clone())
                         .unwrap_or_else(|| key.clone()),
                     r.is_some_and(|c| c.ignore),
-                    !scoped_only
-                        || cfg.is_source_allowed(&key, &key, std::slice::from_ref(&key), None),
+                    closed_player_allowed(cfg, &key),
                 )
             };
             let (blocked_reason, blocked_option) = if is_web && !cfg.web_player_enabled {
@@ -1009,6 +1010,43 @@ fn allowed_players_only_scoped_keys(cfg: &Config) -> bool {
         .all(|p| p.starts_with("player:") || p.starts_with("web_player:"))
 }
 
+/// Whether `allowed_players` lets through a player that is not open, going by its key and
+/// match patterns. A wildcard or regular expression there leaves its names unknown, and
+/// an unknown name is not called blocked.
+fn closed_player_allowed(cfg: &Config, key: &str) -> bool {
+    let keys = [key.to_string()];
+    if cfg.is_source_allowed("", "", &keys, None) {
+        return true;
+    }
+    let mut unknown_names = false;
+    let patterns = cfg
+        .merged_player
+        .get(key)
+        .map(|layer| layer.effective_patterns())
+        .unwrap_or_default();
+    for pattern in std::iter::once(key).chain(patterns) {
+        let (target, name) = parse_match_target(pattern);
+        if is_wildcard_pattern(name) || is_regex_pattern(name) {
+            unknown_names = true;
+            continue;
+        }
+        let identity = if target == Some(PlayerMatchTarget::Bus) {
+            ""
+        } else {
+            name
+        };
+        let bus = if target == Some(PlayerMatchTarget::Identity) {
+            ""
+        } else {
+            name
+        };
+        if cfg.is_source_allowed(identity, bus, &keys, None) {
+            return true;
+        }
+    }
+    unknown_names && !allowed_players_only_scoped_keys(cfg)
+}
+
 fn ensure_player_allowed(cfg: &Config, live: &[ListedPlayer], key: &str) -> Result<(), String> {
     if cfg.allowed_players.is_empty() {
         return Ok(());
@@ -1023,9 +1061,7 @@ fn ensure_player_allowed(cfg: &Config, live: &[ListedPlayer], key: &str) -> Resu
             Err(BLOCKED_ALLOWED_PLAYERS.to_string())
         };
     }
-    if allowed_players_only_scoped_keys(cfg)
-        && !cfg.is_source_allowed(key, key, &[key.to_string()], None)
-    {
+    if !closed_player_allowed(cfg, key) {
         return Err(BLOCKED_ALLOWED_PLAYERS.to_string());
     }
     Ok(())
@@ -1208,6 +1244,37 @@ fn resolve_target_id(cfg: &Config, live: &[ListedPlayer], input: &str) -> Result
 #[cfg(test)]
 mod tests {
     use super::is_shared_pattern;
+
+    #[test]
+    fn a_closed_player_is_blocked_by_what_its_settings_say() {
+        let mut cfg = crate::config::load_default_config().unwrap();
+        cfg.precompile_patterns();
+        let mut blocked = |allowed: &str, id: &str| {
+            cfg.allowed_players = vec![allowed.to_string()];
+            super::list_players_with_builtins(&cfg, &[])
+                .into_iter()
+                .find(|item| item.id == id)
+                .unwrap()
+                .blocked_option
+                .is_some()
+        };
+
+        assert!(!blocked("vlc", "player:vlc"));
+        assert!(blocked("vlc", "player:amberol"));
+        assert!(!blocked("VLC Media Player", "player:vlc"));
+        assert!(blocked("identity:vlc*", "player:amberol"));
+        assert!(!blocked("*amber*", "player:amberol"));
+        assert!(blocked("*amber*", "player:vlc"));
+        assert!(!blocked("re:^vlc_.*", "player:vlc"));
+        assert!(blocked("re:^vlc_.*", "player:amberol"));
+
+        // Its own pattern is a wildcard, so its names are not known.
+        assert!(!blocked("vlc", "player:youtube_music"));
+        assert!(blocked("player:vlc", "player:youtube_music"));
+        // A plain name may be the browser a website plays in.
+        assert!(!blocked("vlc", "web:soundcloud"));
+        assert!(blocked("player:vlc", "web:soundcloud"));
+    }
 
     #[test]
     fn reports_no_details_and_seen_since_start() {

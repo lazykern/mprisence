@@ -104,6 +104,10 @@ fn notes(ui: &mut Ui, page: &mut PlayersPage, rows: &mut Rows, all: &[Source]) {
             page.to_allowed = true;
         }
     }
+    if all.iter().any(|s| s.blocked == Some(Block::Other)) {
+        let text = "Your settings keep some greyed players off Discord.";
+        widgets::note(ui, text, None, &p);
+    }
 }
 
 fn cell(ui: &mut Ui, page: &mut PlayersPage, rows: &mut Rows, source: &Source) {
@@ -117,7 +121,7 @@ fn cell(ui: &mut Ui, page: &mut PlayersPage, rows: &mut Rows, source: &Source) {
         let name = format!("{} settings", source.spoken);
         let dim = source.blocked.is_some();
         if widgets::name_button(ui, &source.label, &name, dim, &p) {
-            page.open_source(&source.id);
+            page.open_settings(&source.id);
         }
     });
 }
@@ -196,7 +200,7 @@ fn setup(
                 page.field = None;
             }
             if controls::button(ui, "All settings", "All settings", true, &p) {
-                page.open_source(&s.id);
+                page.open_settings(&s.id);
             }
         });
     });

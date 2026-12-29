@@ -2,7 +2,7 @@
 
 use egui::{Ui, Vec2};
 
-use super::sources::{sources, Block, Source};
+use super::sources::{find, Block, Source};
 use super::{allow, before, fields, patterns, widgets, Action, PlayersPage, Sub};
 use crate::app::rows::Rows;
 use crate::catalog::{lookup, Setting};
@@ -117,6 +117,9 @@ fn notes(ui: &mut Ui, page: &mut PlayersPage, rows: &mut Rows, source: &Source) 
                     rows.actions.push(action);
                 }
             }
+        }
+        Some(Block::Other) => {
+            widgets::note(ui, "Your settings keep this off Discord.", None, &p);
         }
         None => {}
     }
@@ -238,20 +241,7 @@ pub fn show(ui: &mut Ui, page: &mut PlayersPage, rows: &mut Rows, covers: &mut C
     };
     let (id, website, all_of_them) = (id.clone(), *website, *all_of_them);
     ui.set_max_width(ui.available_width().min(WIDTH));
-    let source = id
-        .as_ref()
-        .and_then(|id| sources(rows.snapshot).into_iter().find(|s| s.id == *id));
-    let word = if website { "Website" } else { "Player" };
-    let title = if all_of_them && id.is_none() {
-        format!("Every {}", word.to_lowercase())
-    } else {
-        format!("{word} settings")
-    };
-    if widgets::page_head(ui, &title, &p) {
-        rows.commit_numbers();
-        page.leave();
-        return;
-    }
+    let source = id.as_ref().and_then(|id| find(rows.snapshot, id));
     if let Some(source) = &source {
         let only = format!("Only {}", source.label);
         let each = format!("Every {}", source.word());

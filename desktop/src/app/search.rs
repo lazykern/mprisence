@@ -29,8 +29,8 @@ const OFTEN: [&str; 6] = [
 pub struct Search {
     pub open: bool,
     pub text: String,
-    /// The player or website whose settings are unfolded.
-    pub expanded: Option<String>,
+    /// The player or website whose settings were asked for.
+    pub leads: Option<String>,
     all: bool,
 }
 
@@ -437,29 +437,13 @@ fn source_row(
         }
         let (icon, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
         theme::draw_player_icon(ui, icon, &source.id, &source.label);
-        let open = search.expanded.as_ref() == Some(&source.id);
         let label = reorder_for_display(&source.label).into_owned();
         let title = marked(ui, &label, tokens, &p);
         let name = format!("{} settings", source.label);
         if entry(ui, title, source.word(), Some(&name), &p) {
-            search.expanded = (!open).then(|| source.id.clone());
+            search.leads = Some(source.id.clone());
         }
     });
-    if search.expanded.as_ref() == Some(&source.id) {
-        ui.indent(&source.id, |ui| {
-            for setting in of_source(source) {
-                let Some(field) = setting.key.rsplit('.').next() else {
-                    continue;
-                };
-                let path = source.path(field);
-                if crate::catalog::has_no_control(&path) || field == "ignore" {
-                    continue;
-                }
-                let name = format!("{}: {}", source.label, setting.label);
-                rows.row(ui, setting, &path, &name);
-            }
-        });
-    }
 }
 
 fn subheading(ui: &mut Ui, rows: &Rows, title: &str) {

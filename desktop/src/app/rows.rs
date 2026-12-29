@@ -4,6 +4,7 @@ use egui::{Align, Id, Layout, RichText, Shape, Ui, Vec2};
 use serde_json::{json, Value};
 
 use super::forms::{Ask, Forms};
+use super::players::patterns;
 use crate::catalog::{Kind, Needs, Setting};
 use crate::controls::{self, Field, Mark};
 use crate::model::{shorten_home, AppSnapshot, TrayStatus, UiAction};
@@ -80,7 +81,7 @@ impl Rows<'_> {
                 .is_some_and(|s| self.needs_met(s, setting.needs, path))
     }
 
-    fn submit(&mut self, changes: Vec<Change>, text: &str, undoable: bool) {
+    pub(crate) fn submit(&mut self, changes: Vec<Change>, text: &str, undoable: bool) {
         if let Some(settings) = self.snapshot.settings.as_ref() {
             let action = self.forms.submit(settings, changes, text, undoable);
             self.actions.push(action);
@@ -640,19 +641,11 @@ impl Rows<'_> {
             .map(|_| [&path[..2], &["match_pattern".to_string()]].concat())
             .filter(|p| settings.entry(p).is_some_and(|e| e.modified));
         let enabled = self.enabled(setting, path);
-        let allowed = setting.key == "allowed_players";
-        let p = self.p;
-        if allowed && items.is_empty() && self.forms.open_editor.as_deref() != Some(path) {
-            ui.horizontal_wrapped(|ui| {
-                ui.label("All players and websites");
-                let label = "Allow only some";
-                if controls::button(ui, label, label, enabled, &p) {
-                    self.forms.open(path);
-                }
-                self.reset_button(ui, setting, path, name);
-            });
+        if setting.key == "allowed_players" {
+            patterns::allowed(ui, self, setting, path, name, items);
             return;
         }
+        let p = self.p;
         let mut next = None;
         let chips = |ui: &mut Ui| {
             for (i, item) in items.iter().enumerate() {
@@ -721,25 +714,9 @@ impl Rows<'_> {
             more.push(text.trim().to_string());
             next = Some(more);
         }
-        if allowed && self.forms.ask == Some(Ask::AllowAll) {
-            controls::hint(ui, "With no names left, every player is allowed.", &p);
-            ui.horizontal_wrapped(|ui| {
-                if controls::primary(ui, "Allow all", "Allow all players", enabled, &p) {
-                    self.forms.ask = None;
-                    self.submit(vec![Change::reset(path)], "Allowed players changed", true);
-                }
-                if controls::button(ui, "Keep", "Keep the allowed players", true, &p) {
-                    self.forms.ask = None;
-                }
-            });
-        }
         let Some(next) = next else {
             return;
         };
-        if allowed && next.is_empty() {
-            self.forms.ask = Some(Ask::AllowAll);
-            return;
-        }
         let mut changes = vec![Change::set(path, next)];
         if let Some(single) = single {
             changes.push(Change::reset(&single));

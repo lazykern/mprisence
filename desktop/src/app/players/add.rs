@@ -164,10 +164,6 @@ fn open_now(ui: &mut Ui, rows: &mut Rows, fresh: &[&Source]) {
 pub fn show(ui: &mut Ui, page: &mut PlayersPage, rows: &mut Rows) {
     let p = rows.p;
     ui.set_max_width(ui.available_width().min(WIDTH));
-    if widgets::page_head(ui, "Add a player or website", &p) {
-        page.leave();
-        return;
-    }
     if let Some(error) = &page.error {
         controls::error_line(ui, error, &p);
     }
@@ -260,7 +256,7 @@ pub fn show(ui: &mut Ui, page: &mut PlayersPage, rows: &mut Rows) {
     let pressed = controls::primary(ui, "Add", "Add", ready, &p);
     ui.add_space(SPACE_12);
     if let Some(id) = open {
-        page.open_source(&id);
+        page.open_settings(&id);
     } else if (pressed || entered) && ready {
         submit(page, rows, &all);
     }

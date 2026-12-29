@@ -6,7 +6,7 @@ mod detail;
 mod fields;
 mod list;
 pub mod pattern;
-mod patterns;
+pub(crate) mod patterns;
 pub mod sources;
 mod widgets;
 
@@ -19,6 +19,7 @@ use crate::model::UiAction;
 use crate::store::{key, Change};
 
 pub use backend::{Action, Reply};
+pub use patterns::AllowedHelp;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum Filter {
@@ -82,7 +83,9 @@ impl PlayersPage {
         };
     }
 
-    fn open_source(&mut self, id: &str) {
+    /// Opens the settings of one player or website, named as the service names it.
+    /// The caller switches to the Players tab first.
+    pub fn open_settings(&mut self, id: &str) {
         self.leave();
         self.preview = Some(id.to_string());
         self.sub = Sub::Source {
@@ -103,6 +106,41 @@ impl PlayersPage {
     /// Waits until the player has something to preview.
     pub fn take_preview(&mut self, has: impl Fn(&str) -> bool) -> Option<String> {
         self.preview.take_if(|id| has(id))
+    }
+
+    /// Whether a title and a way back stay above the page.
+    pub fn has_head(&self) -> bool {
+        !matches!(self.sub, Sub::List)
+    }
+
+    /// The part of an inner page that stays in place while the rest scrolls.
+    pub fn head(&mut self, ui: &mut Ui, rows: &mut Rows) {
+        ui.spacing_mut().item_spacing = egui::Vec2::new(8.0, 4.0);
+        let title = match &self.sub {
+            Sub::List => return,
+            Sub::Add(_) => "Add a player or website".to_string(),
+            Sub::Source {
+                id: None,
+                website,
+                every: true,
+            } => format!("Every {}", if *website { "website" } else { "player" }),
+            Sub::Source { website, .. } => {
+                format!("{} settings", if *website { "Website" } else { "Player" })
+            }
+        };
+        if widgets::page_head(ui, &title, &rows.p) {
+            rows.commit_numbers();
+            self.leave();
+        }
+    }
+
+    /// Tells one inner page from another, so each starts at its top.
+    pub fn page_id(&self) -> egui::Id {
+        match &self.sub {
+            Sub::Source { id, every, .. } => egui::Id::unique(("source", id, every)),
+            Sub::Add(_) => egui::Id::unique("add"),
+            Sub::List => egui::Id::unique("list"),
+        }
     }
 
     /// Returns true when the person asked for the allowed players.
@@ -149,7 +187,13 @@ impl PlayersPage {
                 kind,
                 pattern,
                 result,
-            } => self.tests.answered(kind, pattern, result),
+            } => {
+                forms
+                    .allowed
+                    .tests
+                    .answered(kind, pattern.clone(), result.clone());
+                self.tests.answered(kind, pattern, result);
+            }
             Reply::TurnedOn {
                 asked,
                 label,
@@ -165,7 +209,7 @@ impl PlayersPage {
             },
             Reply::Added(result) => match result {
                 Ok(_) if !matches!(self.sub, Sub::Add(_)) => {}
-                Ok(added) if added.already_exists => self.open_source(&added.id),
+                Ok(added) if added.already_exists => self.open_settings(&added.id),
                 Ok(added) => {
                     let label = match &self.sub {
                         Sub::Add(form) => Some(form.sent.clone()),

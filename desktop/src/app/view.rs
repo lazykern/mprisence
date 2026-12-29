@@ -19,6 +19,8 @@ use crate::theme::{self, Palette, SPACE_12, SPACE_4, SPACE_8};
 
 pub const HEADING_ROW: f32 = 28.0;
 const WIDE_FROM: f32 = 820.0;
+/// From this height a narrow window keeps the preview above an inner page.
+const PIN_PREVIEW_FROM: f32 = 560.0;
 const STAGE_WIDE: f32 = 350.0;
 
 pub struct View {
@@ -379,6 +381,7 @@ impl View {
         self.search.close();
         self.forms.ask = None;
         self.forms.open_editor = None;
+        self.forms.allowed.close();
         if tab == Tab::Settings {
             actions.push(UiAction::ReadStartup);
         }
@@ -404,23 +407,56 @@ impl View {
         self.forms.hit = Some(path);
     }
 
-    /// Search results, Players and Settings: one scrolling column.
+    /// Search results, Players and Settings: one scrolling column, under the head of an
+    /// inner page of Players.
     fn draw_page(&mut self, ui: &mut Ui, edge: f32, p: &Palette, actions: &mut Vec<UiAction>) {
+        let players = !self.search.open && self.tab == Tab::Players;
+        let narrow = players && ui.ctx().content_rect().width() < WIDE_FROM;
+        let headed = players && self.players.has_head();
+        // A short window has no room to keep the preview in place as well.
+        let pinned = narrow && headed && ui.available_height() >= PIN_PREVIEW_FROM;
+        let side = edge as i8;
+        if headed {
+            let margin = Margin {
+                left: side,
+                right: side,
+                top: SPACE_12 as i8,
+                bottom: 0,
+            };
+            Frame::new().inner_margin(margin).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if pinned {
+                    self.draw_player_preview(ui, p);
+                }
+                let mut rows = Rows {
+                    forms: &mut self.forms,
+                    snapshot: &self.snapshot,
+                    p: *p,
+                    actions,
+                };
+                self.players.head(ui, &mut rows);
+            });
+        }
         let salt = if self.search.open {
-            "search_scroll"
+            Id::unique("search_scroll")
         } else if self.tab == Tab::Settings {
-            "settings_scroll"
+            Id::unique("settings_scroll")
         } else {
-            "players_scroll"
+            self.players.page_id()
         };
         ScrollArea::vertical()
             .id_salt(salt)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let margin = Margin::symmetric(edge as i8, SPACE_12 as i8);
+                let top = if headed { 0 } else { SPACE_12 as i8 };
+                let margin = Margin {
+                    left: side,
+                    right: side,
+                    top,
+                    bottom: SPACE_12 as i8,
+                };
                 Frame::new().inner_margin(margin).show(ui, |ui| {
-                    let players = !self.search.open && self.tab == Tab::Players;
-                    if players && ui.ctx().content_rect().width() < WIDE_FROM {
+                    if narrow && !pinned {
                         self.draw_player_preview(ui, p);
                     }
                     let mut rows = Rows {
@@ -429,7 +465,8 @@ impl View {
                         p: *p,
                         actions,
                     };
-                    if !self.search.open && self.tab == Tab::Players {
+                    if players {
+                        let shown = self.players.page_id();
                         let asked = self.players.show(ui, &mut rows, &mut self.cover_cache);
                         let state = self.snapshot.state.as_ref();
                         let has = |id: &str| {
@@ -441,10 +478,19 @@ impl View {
                         if asked {
                             self.show_allowed(actions);
                         }
+                        // The head of another page is drawn above what has just been drawn.
+                        if self.players.page_id() != shown {
+                            ui.ctx().request_discard("another inner page");
+                        }
                         return;
                     }
                     if self.search.open {
-                        if let Some(path) = search::show(ui, &mut rows, &mut self.search) {
+                        let found = search::show(ui, &mut rows, &mut self.search);
+                        if let Some(id) = self.search.leads.take() {
+                            self.open_tab(Tab::Players, actions);
+                            self.players.open_settings(&id);
+                            ui.ctx().request_discard("another inner page");
+                        } else if let Some(path) = found {
                             self.open_tab(Tab::Settings, actions);
                             self.forms.reveal = Some(path.clone());
                             self.forms.hit = Some(path);

@@ -782,3 +782,63 @@ fn turning_on_an_entry_that_was_there_offers_no_undo() {
     assert!(page.harness.query_by_label_contains("added").is_none());
     assert!(page.harness.query_by_label("Undo").is_none());
 }
+
+#[test]
+fn a_block_the_app_does_not_know_is_still_said() {
+    let mut rows = many();
+    let mut odd = row("player:odd", "Odd one");
+    odd.blocked_option = Some("something_new".into());
+    rows.push(odd);
+    let mut page = page_sized(OWN, rows, 700.0);
+    page.harness
+        .get_by_label("Your settings keep some greyed players off Discord.");
+    let check = page
+        .harness
+        .get_by_role_and_label(Role::CheckBox, "Show Odd one on Discord");
+    assert!(check.accesskit_node().is_disabled());
+    page.button("Odd one settings");
+    page.harness
+        .get_by_label("Your settings keep this off Discord.");
+}
+
+#[test]
+fn a_search_result_leads_to_the_settings_of_that_player() {
+    let mut page = page_sized(OWN, many(), 700.0);
+    page.harness.key_press_modifiers(Modifiers::COMMAND, Key::F);
+    page.harness.run();
+    page.harness
+        .get_by_label("Find a player or setting")
+        .type_text("vlc");
+    page.harness.run();
+    page.button("VLC media player settings");
+    page.harness
+        .get_by_role_and_label(Role::CheckBox, "Show this player");
+    assert!(!page.harness.state().search.open);
+}
+
+#[test]
+fn the_page_head_stays_while_the_settings_scroll() {
+    let mut page = page_sized(OWN, many(), 700.0);
+    page.harness.set_size(egui::vec2(700.0, 600.0));
+    page.harness.run();
+    page.button("VLC media player settings");
+    let at = |page: &Page, role: Role, name: &str| {
+        let node = page.harness.get_by_role_and_label(role, name);
+        node.rect().top()
+    };
+    let (head, first) = (
+        at(&page, Role::Button, "Back to Players"),
+        at(&page, Role::CheckBox, "Show this player"),
+    );
+    page.harness.hover_at(egui::pos2(350.0, 500.0));
+    page.harness.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -200.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+        modifiers: Modifiers::default(),
+    });
+    page.harness.run();
+    assert_eq!(at(&page, Role::Button, "Back to Players"), head);
+    assert!(at(&page, Role::CheckBox, "Show this player") < first);
+}

@@ -8,6 +8,9 @@ pub enum Target {
     Any,
     Identity,
     Bus,
+    /// A saved player or website, as only the allowed players name one.
+    Player,
+    Website,
 }
 
 impl Target {
@@ -18,6 +21,8 @@ impl Target {
             Self::Any => "Player or D-Bus name",
             Self::Identity => "Player name",
             Self::Bus => "D-Bus name",
+            Self::Player => "Saved player",
+            Self::Website => "Saved website",
         }
     }
 
@@ -26,6 +31,8 @@ impl Target {
             Self::Any => "",
             Self::Identity => "identity:",
             Self::Bus => "bus:",
+            Self::Player => "player:",
+            Self::Website => "web_player:",
         }
     }
 }
@@ -90,6 +97,20 @@ fn literal(regex: &str) -> Option<String> {
         }
     }
     (!out.is_empty()).then_some(out)
+}
+
+/// An entry of `allowed_players`, which may also name a saved player or website.
+pub fn parse_allowed(entry: &str) -> Parts {
+    let saved = [Target::Player, Target::Website]
+        .into_iter()
+        .find_map(|t| Some((t, entry.strip_prefix(t.prefix())?)));
+    match saved {
+        Some((target, body)) => Parts {
+            target,
+            ..parse(body, false)
+        },
+        None => parse(entry, false),
+    }
 }
 
 pub fn parse(pattern: &str, website: bool) -> Parts {
@@ -267,15 +288,15 @@ fn broken(x: &str) -> Option<(String, Option<(&'static str, String)>)> {
     Some((message, Some(("Add )", format!("{x})")))))
 }
 
-/// The pattern in words: what it looks at, how, and the text.
-pub fn words(pattern: &str, website: bool) -> String {
-    let parts = parse(pattern, website);
+/// The pattern in words: what it looks at and how, then the text itself.
+pub fn words(parts: &Parts, website: bool) -> (String, String) {
     let subject = match parts.target {
         _ if website => "Address",
         Target::Any => "Name",
         target => target.label(),
     };
-    format!("{subject} {} {}", parts.how.said(), parts.text)
+    let lead = format!("{subject} {} ", parts.how.said());
+    (lead, parts.text.clone())
 }
 
 /// A pattern whose matches are worth naming.
@@ -306,8 +327,15 @@ mod tests {
             assert_eq!(parse(&again, website), parts, "{pattern} became {again}");
         }
         assert_eq!(parse(r"re:^a\.b$", true).text, "a.b");
-        assert_eq!(words("bus:vlc", false), "D-Bus name is vlc");
-        assert_eq!(words("nts.live", true), "Address contains nts.live");
+        let said = |pattern: &str, website: bool| {
+            let (lead, value) = words(&parse(pattern, website), website);
+            lead + &value
+        };
+        assert_eq!(said("bus:vlc", false), "D-Bus name is vlc");
+        assert_eq!(said("nts.live", true), "Address contains nts.live");
+        for entry in ["player:vlc", "web_player:you*", "identity:vlc", "vlc"] {
+            assert_eq!(parse_allowed(entry).make(false), entry);
+        }
     }
 
     #[test]

@@ -10,6 +10,8 @@ use crate::store::{key, Settings};
 pub enum Block {
     AllowedList,
     WebsitesOff,
+    /// A block this app has no words of its own for.
+    Other,
 }
 
 #[derive(Debug, Clone)]
@@ -103,7 +105,9 @@ pub fn sources(snapshot: &AppSnapshot) -> Vec<Source> {
                 blocked: match row.blocked_option.as_deref() {
                     Some("allowed_players") => Some(Block::AllowedList),
                     Some("web_player_enabled") => Some(Block::WebsitesOff),
-                    _ => None,
+                    // Online music leaves the player ticked, as its own row says.
+                    Some("allow_streaming") | None => None,
+                    Some(_) => Some(Block::Other),
                 },
                 built_in: row.built_in == Some(true),
                 unseen: row.seen_since_start == Some(false),
@@ -123,6 +127,15 @@ pub fn sources(snapshot: &AppSnapshot) -> Vec<Source> {
         };
     }
     out
+}
+
+/// One player or website, from the settings when the service does not list it.
+pub fn find(snapshot: &AppSnapshot, id: &str) -> Option<Source> {
+    let listed = sources(snapshot).into_iter().find(|s| s.id == id);
+    listed.or_else(|| {
+        let settings = snapshot.settings.as_ref()?;
+        from_settings(settings).into_iter().find(|s| s.id == id)
+    })
 }
 
 /// The id of every player and website the settings name.

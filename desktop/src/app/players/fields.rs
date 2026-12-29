@@ -15,12 +15,17 @@ const LINK_MAX: usize = 300;
 
 /// A label beside whatever `add` draws.
 pub fn labelled(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
+    labelled_at(ui, label, 5.0, add);
+}
+
+/// `top` lines the label up with what is beside it.
+fn labelled_at(ui: &mut Ui, label: &str, top: f32, add: impl FnOnce(&mut Ui)) {
     ui.horizontal_top(|ui| {
         ui.set_min_height(32.0);
         let width = label_width(ui);
         ui.allocate_ui_with_layout(Vec2::new(width, 28.0), Layout::top_down(Align::Min), |ui| {
             ui.set_width(width);
-            ui.add_space(5.0);
+            ui.add_space(top);
             ui.add(egui::Label::new(label).wrap());
         });
         ui.vertical(add);
@@ -357,8 +362,10 @@ fn edit_line(
     save
 }
 
+const PICTURE: f32 = 40.0;
+
 fn preview(ui: &mut Ui, covers: &mut CoverCache, source: &Source, link: &str) {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(PICTURE), Sense::hover());
     let texture = is_web_url(link)
         .then(|| covers.get_or_load(ui.ctx(), link))
         .flatten();
@@ -391,7 +398,8 @@ pub fn picture(
     let editing = page.field.as_ref().is_some_and(|f| f.path == path);
     let (mut edit, mut remove) = (false, false);
     let mut save = None;
-    labelled(ui, label, |ui| {
+    let top = if editing { 5.0 } else { (PICTURE - 20.0) / 2.0 };
+    labelled_at(ui, label, top, |ui| {
         if editing {
             let words = ("Picture link", "https://", "");
             save = edit_line(ui, page, rows, path, words, true, set);
