@@ -8,7 +8,7 @@ use crate::{
     player::{
         bridge_browser, canonical_player_bus_name, is_mprisence_web_bridge_bus,
         is_playerctld_no_active_error, merge_url_duplicates, select_richest_player,
-        should_suppress_native, Player, PlayerFinder,
+        should_suppress_native, BridgedSource, Player, PlayerFinder,
     },
     utils::normalize_player_identity,
 };
@@ -76,6 +76,16 @@ fn resolve_player(
     (resolution, allowed)
 }
 
+fn normalized_title(title: Option<&str>, suffix: Option<&str>) -> Option<String> {
+    let title = title?;
+    let stripped = match suffix {
+        Some(s) => title.strip_suffix(s).map(str::trim_end).unwrap_or(title),
+        None => title,
+    };
+    let trimmed = stripped.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 /// Single source of truth for which live players are shown on Discord.
 /// Filters ignored and disallowed players before merging URL duplicates and
 /// suppressing bridged native browser endpoints.
@@ -123,7 +133,7 @@ pub fn select_active_players(config: &Config) -> Result<SelectionResult, String>
     }
 
     let merged = merge_url_duplicates(shown_candidates);
-    let bridged_sources: Vec<(String, String)> = merged
+    let bridged_sources: Vec<BridgedSource> = merged
         .values()
         .flatten()
         .filter(|p| is_mprisence_web_bridge_bus(p.bus_name()))
@@ -131,7 +141,20 @@ pub fn select_active_players(config: &Config) -> Result<SelectionResult, String>
             let metadata = p.get_metadata().ok()?;
             let browser = bridge_browser(&metadata)?;
             let url = metadata.url().map(|s| s.to_string())?;
-            Some((browser, url))
+            let raw_title = metadata.title().map(|s| s.to_string());
+            let (resolution, _) = resolve_player(
+                config,
+                p.identity(),
+                &canonical_player_bus_name(p.bus_name()),
+                Some(&url),
+                raw_title.as_deref(),
+            );
+            let title = normalized_title(raw_title.as_deref(), resolution.title_suffix.as_deref());
+            Some(BridgedSource {
+                browser,
+                url,
+                title,
+            })
         })
         .collect();
 
@@ -141,11 +164,30 @@ pub fn select_active_players(config: &Config) -> Result<SelectionResult, String>
         let drop_group = !bridged_sources.is_empty()
             && players.iter().all(|p| {
                 let canon = canonical_player_bus_name(p.bus_name());
-                let native_url = p
-                    .get_metadata()
-                    .ok()
+                let metadata = p.get_metadata().ok();
+                let native_url = metadata
+                    .as_ref()
                     .and_then(|m| m.url().map(|s| s.to_string()));
-                should_suppress_native(&canon, native_url.as_deref(), &bridged_sources)
+                let native_raw_title = metadata
+                    .as_ref()
+                    .and_then(|m| m.title().map(|s| s.to_string()));
+                let (resolution, _) = resolve_player(
+                    config,
+                    p.identity(),
+                    &canon,
+                    native_url.as_deref(),
+                    native_raw_title.as_deref(),
+                );
+                let native_title = normalized_title(
+                    native_raw_title.as_deref(),
+                    resolution.title_suffix.as_deref(),
+                );
+                should_suppress_native(
+                    &canon,
+                    native_url.as_deref(),
+                    native_title.as_deref(),
+                    &bridged_sources,
+                )
             });
         if drop_group {
             suppressed.extend(players);
@@ -196,10 +238,15 @@ fn to_listed(
         url.as_deref(),
         title.as_deref(),
     );
-    let web_player_match = resolution
-        .web_player_key
-        .as_ref()
-        .and_then(|_| config.matched_web_player_for_url(url.as_deref()));
+    let web_player_match = resolution.web_player_key.as_ref().and_then(|_| {
+        config
+            .matched_web_player_for_url(url.as_deref())
+            .or_else(|| {
+                config
+                    .matched_web_player_for_title_without_patterns(title.as_deref())
+                    .map(|(k, v, _)| (k, v))
+            })
+    });
 
     ListedPlayer {
         id,
