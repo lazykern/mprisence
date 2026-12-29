@@ -105,7 +105,10 @@ impl View {
                 let pos_ms = self.snapshot.live_position_ms(act, now);
                 self.draw_discord_card(ui, card_width, act, pos_ms, dimmed, p);
             }
-            None => draw_empty_card(ui, card_width, p),
+            None => match self.example_activity() {
+                Some(act) => self.draw_discord_card(ui, card_width, &act, None, false, p),
+                None => draw_empty_card(ui, card_width, p),
+            },
         }
     }
 
@@ -169,6 +172,8 @@ impl View {
         dimmed: bool,
         p: &Palette,
     ) {
+        let (act, notes) = self.card_shown(act);
+        let act = &act;
         let heading_color = if dimmed { p.dc_dimmed_ink } else { p.dc_ink };
         let body_color = if dimmed { p.dc_dimmed_ink } else { p.dc_dim };
         let elapsed_color = if dimmed { p.dc_dim } else { p.dc_elapsed };
@@ -191,6 +196,7 @@ impl View {
             ui.set_width(inner_width);
 
             let header = format!("{} {}", activity_verb(&act.activity_type), act.player_name);
+            let example = self.example_shown(&act.player_id);
             let header = ui.add(
                 egui::Label::new(
                     RichText::new(reorder_for_display(&header).as_ref())
@@ -201,6 +207,13 @@ impl View {
             );
             self.mark("card_header", header.rect);
             self.hot(ui, Part::Name, header.rect, p, &mut part);
+            if example {
+                ui.label(
+                    RichText::new("Example")
+                        .font(theme::font_regular(13.0))
+                        .color(body_color),
+                );
+            }
             ui.add_space(SPACE_8);
 
             let (body, _) = ui.allocate_exact_size(Vec2::new(inner_width, COVER), Sense::hover());
@@ -264,6 +277,16 @@ impl View {
                 let rect = Rect::from_x_y_ranges(text.x_range(), response.rect.y_range());
                 self.hot(&mut column, which, rect, p, &mut part)
                     .on_hover_text(shown.as_ref());
+                for note in notes.of(which) {
+                    column.add(
+                        egui::Label::new(
+                            RichText::new(*note)
+                                .font(theme::font_regular(12.0))
+                                .color(body_color),
+                        )
+                        .wrap(),
+                    );
+                }
             }
             if let Some(pos) = pos_ms {
                 column.add_space(SPACE_4);
@@ -294,6 +317,11 @@ impl View {
                         self.hot(&mut column, Part::Time, response.rect, p, &mut part);
                     }
                 }
+            }
+            // Longer than the cover when lines carry notes.
+            let under = column.min_rect().bottom() - body.bottom();
+            if under > 0.0 {
+                ui.add_space(under);
             }
         });
         self.mark("card", frame.response.rect);

@@ -136,6 +136,7 @@ impl View {
             });
 
         self.forms.observe_mode(&self.snapshot);
+        self.request_preview(&mut actions);
         self.draw_notices(ui, edge, &palette, &mut actions);
 
         let status = self.tab == Tab::Status && !self.search.open;
@@ -356,6 +357,9 @@ impl View {
         let row_shown = self.tab == Tab::Settings && !self.search.open;
         self.snapshot.status_message = result.as_ref().err().filter(|_| !row_shown).cloned();
         let by_service = self.snapshot.is_running();
+        if result.is_ok() {
+            self.card.restored();
+        }
         self.forms.restored(result, can_undo, by_service);
     }
 

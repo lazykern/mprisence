@@ -5,9 +5,21 @@ use egui::{
     UiBuilder, Vec2, WidgetInfo,
 };
 
+pub mod lines;
+mod piece_view;
+pub mod pieces;
+pub mod preview;
+mod samples;
+mod shown;
 pub mod template;
+mod text;
 
+use self::lines::Line;
+use self::pieces::{At, Piece};
+use super::rows::Rows;
 use super::view::{View, HEADING_ROW};
+use std::collections::BTreeMap;
+
 use mprisence::config::schema::DEFAULT_PLAYER_APP_ID;
 
 use crate::bidi::reorder_for_display;
@@ -15,8 +27,7 @@ use crate::controls;
 use crate::model::{ActivityInfo, UiAction};
 use crate::theme::{self, Palette, SPACE_4, SPACE_8};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Action {}
+pub use preview::{Action, Reply};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Part {
@@ -85,10 +96,39 @@ pub struct Panel {
     pub player_name: String,
 }
 
+/// A line, and the player it is written for. None stands for every player.
+pub type Target = (Line, Option<String>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    ReadyMade,
+    Pieces,
+    Code,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Picker {
+    Add,
+    Change,
+}
+
 #[derive(Debug, Default)]
 pub struct CardEditor {
     pub open: Option<Panel>,
     focus_back: bool,
+    /// Which line is being edited when picked. Until then it is the one in use.
+    every: Option<bool>,
+    steps: BTreeMap<Target, Step>,
+    /// Text typed and not saved, kept until the file holds it.
+    drafts: BTreeMap<Target, String>,
+    /// The pieces of one text, kept so an emptied piece does not vanish.
+    pieces: Option<(Target, String, Vec<Piece>)>,
+    chosen: Option<At>,
+    picker: Option<Picker>,
+    query: String,
+    /// The text field of a piece was left in this frame.
+    left_field: bool,
+    pub preview: preview::Cache,
 }
 
 impl CardEditor {
@@ -99,18 +139,50 @@ impl CardEditor {
             player_name: player_name.to_string(),
         });
         self.focus_back = true;
+        self.leave_line();
+        self.every = None;
     }
 
     pub fn close(&mut self) {
         self.open = None;
+        self.leave_line();
+    }
+
+    /// Before another line or player shows.
+    fn leave_line(&mut self) {
+        self.chosen = None;
+        self.picker = None;
+        self.pieces = None;
+        self.query.clear();
+    }
+
+    /// The defaults replaced the file, so nothing typed belongs to it.
+    pub fn restored(&mut self) {
+        self.drafts.clear();
+        self.leave_line();
+    }
+
+    pub fn reply(&mut self, reply: Reply) {
+        match reply {
+            Reply::Preview { ticket, result } => self.preview.answer(ticket, result),
+            Reply::Picture { .. } => {}
+        }
     }
 
     pub fn follow(&mut self, player_id: &str, player_name: &str) {
+        self.leave_line();
+        self.every = None;
         if let Some(panel) = self.open.as_mut() {
             panel.player_id = player_id.to_string();
             panel.player_name = player_name.to_string();
         }
     }
+}
+
+/// The open panel with what it reads and writes.
+struct Editor<'a> {
+    card: &'a mut CardEditor,
+    rows: Rows<'a>,
 }
 
 impl View {
@@ -142,12 +214,32 @@ impl View {
             self.card.close();
             return;
         }
-        ui.add_space(SPACE_4);
-        ui.label(
-            RichText::new(panel.player_name)
-                .font(theme::font_regular(13.0))
-                .color(p.dim),
-        );
+        ui.add_space(SPACE_8);
+        let mut editor = Editor {
+            card: &mut self.card,
+            rows: Rows {
+                forms: &mut self.forms,
+                snapshot: &self.snapshot,
+                p: *p,
+                actions,
+            },
+        };
+        let line = match panel.part {
+            Part::First => Some(Line::First),
+            Part::Second => Some(Line::Second),
+            Part::Third => Some(Line::Third),
+            _ => None,
+        };
+        match line {
+            Some(line) => editor.line_panel(ui, line, &panel),
+            None => {
+                ui.label(
+                    RichText::new(panel.player_name)
+                        .font(theme::font_regular(13.0))
+                        .color(p.dim),
+                );
+            }
+        }
     }
 
     /// Makes a painted part of the card a button.
@@ -244,6 +336,7 @@ impl View {
                 }
             }
         });
+        self.draw_unsaved(ui, width, act, p);
     }
 
     fn badge_shown(&self, act: &ActivityInfo) -> bool {

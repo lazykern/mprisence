@@ -75,7 +75,7 @@ fn is_regional_indicator(ch: char) -> bool {
 
 /// Normalizes a Discord activity line or hover text to satisfy Discord's
 /// 2..=128 UTF-16 code unit limits and omit whitespace-only strings.
-fn normalize_discord_text(text: &str) -> String {
+pub fn normalize_discord_text(text: &str) -> String {
     if text.trim().is_empty() {
         return String::new();
     }

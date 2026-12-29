@@ -254,7 +254,9 @@ pub fn parse(source: &str) -> Result<Vec<Node>, Mistake> {
                 let named = if kind.is_empty() { "that" } else { &kind };
                 let fix = closest(&kind, &BLOCKS).map(|good| {
                     let raw = source[j..after].replacen(&kind, good, 1);
-                    let text = format!("{}{raw}{}", &source[..j], &source[after..]);
+                    let rest = source[after..]
+                        .replace(&format!("{{{{/{kind}}}}}"), &format!("{{{{/{good}}}}}"));
+                    let text = format!("{}{raw}{rest}", &source[..j]);
                     (format!("Use #{good}"), text)
                 });
                 return Err(Mistake {
@@ -549,7 +551,7 @@ pub fn unknown_names(
 }
 
 /// The known name that was most likely meant, only when it is close.
-pub fn near(word: &str, known: &BTreeSet<&str>) -> Option<String> {
+pub fn near<'a>(word: &str, known: impl IntoIterator<Item = &'a str>) -> Option<String> {
     let parts = |s: &str| -> Vec<String> {
         s.to_lowercase()
             .split(['_', '.'])
@@ -569,8 +571,7 @@ pub fn near(word: &str, known: &BTreeSet<&str>) -> Option<String> {
             - 0.3 * shared as f32 / wanted.len().max(have.len()) as f32
     };
     let best = known
-        .iter()
-        .filter(|x| !matches!(**x, "this" | "anitomy"))
+        .into_iter()
         .min_by(|a, b| score(a).total_cmp(&score(b)))?;
     let y = tail(best);
     (distance(word, &y) as f32 <= 0.4 * word.len().max(y.len()) as f32).then(|| best.to_string())
