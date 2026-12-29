@@ -1,10 +1,16 @@
-use log::{debug, error, info, trace};
+use log::{debug, error, info, trace, warn};
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use handlebars::{handlebars_helper, no_escape, Handlebars};
-use handlebars_misc_helpers::regex_helpers;
+use handlebars::{
+    no_escape, Context, Handlebars, Helper, HelperDef, RenderContext as HbRenderContext,
+    RenderError, RenderErrorReason, ScopedJson,
+};
 use mpris::PlaybackStatus;
+use regex::Regex;
 use serde::Serialize;
+use serde_json::{Map, Value};
 
 use crate::player::Player;
 use crate::{
@@ -68,6 +74,7 @@ impl RenderContext {
 
 pub struct TemplateManager {
     handlebars: Handlebars<'static>,
+    warned_lines: [AtomicBool; 4],
 }
 
 #[derive(Debug, Clone)]
@@ -78,15 +85,150 @@ pub struct ActivityTexts {
     pub small_text: String,
 }
 
-handlebars_helper!(eq: |x: str, y: str| x == y);
-handlebars_helper!(contains: |haystack: str, needle: str| haystack.contains(needle));
-handlebars_helper!(icontains: |haystack: str, needle: str| haystack.to_lowercase().contains(&needle.to_lowercase()));
+fn value_to_text<'a>(
+    value: Option<&'a Value>,
+    helper: &'static str,
+    param: &'static str,
+) -> Result<Cow<'a, str>, RenderError> {
+    match value {
+        None | Some(Value::Null) => Ok(Cow::Borrowed("")),
+        Some(Value::String(s)) => Ok(Cow::Borrowed(s.as_str())),
+        Some(Value::Number(n)) => Ok(Cow::Owned(n.to_string())),
+        Some(Value::Bool(b)) => Ok(Cow::Borrowed(if *b { "true" } else { "false" })),
+        Some(other) => Err(RenderErrorReason::ParamTypeMismatchForName(
+            helper,
+            param.to_string(),
+            format!("expected string, number, boolean, or null, found {other}"),
+        )
+        .into()),
+    }
+}
+
+fn param_text<'rc>(
+    h: &'rc Helper<'rc>,
+    index: usize,
+    helper: &'static str,
+    param: &'static str,
+) -> Result<Cow<'rc, str>, RenderError> {
+    value_to_text(h.param(index).map(|v| v.value()), helper, param)
+}
+
+fn hash_text<'rc>(
+    h: &'rc Helper<'rc>,
+    name: &'static str,
+    helper: &'static str,
+) -> Result<Cow<'rc, str>, RenderError> {
+    value_to_text(h.hash_get(name).map(|v| v.value()), helper, name)
+}
+
+struct EqHelper;
+
+impl HelperDef for EqHelper {
+    fn call_inner<'reg: 'rc, 'rc>(
+        &self,
+        h: &Helper<'rc>,
+        _: &'reg Handlebars,
+        _: &'rc Context,
+        _: &mut HbRenderContext<'reg, 'rc>,
+    ) -> Result<ScopedJson<'reg>, RenderError> {
+        let x = param_text(h, 0, "eq", "x")?;
+        let y = param_text(h, 1, "eq", "y")?;
+        Ok(ScopedJson::Derived(Value::Bool(x == y)))
+    }
+}
+
+struct ContainsHelper;
+
+impl HelperDef for ContainsHelper {
+    fn call_inner<'reg: 'rc, 'rc>(
+        &self,
+        h: &Helper<'rc>,
+        _: &'reg Handlebars,
+        _: &'rc Context,
+        _: &mut HbRenderContext<'reg, 'rc>,
+    ) -> Result<ScopedJson<'reg>, RenderError> {
+        let haystack = param_text(h, 0, "contains", "haystack")?;
+        let needle = param_text(h, 1, "contains", "needle")?;
+        Ok(ScopedJson::Derived(Value::Bool(
+            haystack.contains(&*needle),
+        )))
+    }
+}
+
+struct IContainsHelper;
+
+impl HelperDef for IContainsHelper {
+    fn call_inner<'reg: 'rc, 'rc>(
+        &self,
+        h: &Helper<'rc>,
+        _: &'reg Handlebars,
+        _: &'rc Context,
+        _: &mut HbRenderContext<'reg, 'rc>,
+    ) -> Result<ScopedJson<'reg>, RenderError> {
+        let haystack = param_text(h, 0, "icontains", "haystack")?;
+        let needle = param_text(h, 1, "icontains", "needle")?;
+        Ok(ScopedJson::Derived(Value::Bool(
+            haystack.to_lowercase().contains(&needle.to_lowercase()),
+        )))
+    }
+}
+
+struct RegexIsMatchHelper;
+
+impl HelperDef for RegexIsMatchHelper {
+    fn call_inner<'reg: 'rc, 'rc>(
+        &self,
+        h: &Helper<'rc>,
+        _: &'reg Handlebars,
+        _: &'rc Context,
+        _: &mut HbRenderContext<'reg, 'rc>,
+    ) -> Result<ScopedJson<'reg>, RenderError> {
+        let on = hash_text(h, "on", "regex_is_match")?;
+        let pattern = hash_text(h, "pattern", "regex_is_match")?;
+        let re = Regex::new(&pattern).map_err(|err| RenderErrorReason::Other(err.to_string()))?;
+        Ok(ScopedJson::Derived(Value::Bool(re.is_match(&on))))
+    }
+}
+
+struct RegexCapturesHelper;
+
+impl HelperDef for RegexCapturesHelper {
+    fn call_inner<'reg: 'rc, 'rc>(
+        &self,
+        h: &Helper<'rc>,
+        _: &'reg Handlebars,
+        _: &'rc Context,
+        _: &mut HbRenderContext<'reg, 'rc>,
+    ) -> Result<ScopedJson<'reg>, RenderError> {
+        let on = hash_text(h, "on", "regex_captures")?;
+        let pattern = hash_text(h, "pattern", "regex_captures")?;
+        let re = Regex::new(&pattern).map_err(|err| RenderErrorReason::Other(err.to_string()))?;
+        if let Some(caps) = re.captures(&on) {
+            let collected = re
+                .capture_names()
+                .filter_map(|v| {
+                    v.and_then(|name| {
+                        caps.name(name)
+                            .map(|m| (name.to_string(), Value::String(m.as_str().to_string())))
+                    })
+                })
+                .chain(caps.iter().enumerate().filter_map(|(i, mm)| {
+                    mm.map(|m| (format!("_{i}"), Value::String(m.as_str().to_string())))
+                }))
+                .collect::<Map<_, _>>();
+            Ok(ScopedJson::Derived(Value::Object(collected)))
+        } else {
+            Ok(ScopedJson::Derived(Value::Null))
+        }
+    }
+}
 
 fn register_template_helpers(handlebars: &mut Handlebars<'static>) {
-    handlebars.register_helper("eq", Box::new(eq));
-    handlebars.register_helper("contains", Box::new(contains));
-    handlebars.register_helper("icontains", Box::new(icontains));
-    regex_helpers::register(handlebars);
+    handlebars.register_helper("eq", Box::new(EqHelper));
+    handlebars.register_helper("contains", Box::new(ContainsHelper));
+    handlebars.register_helper("icontains", Box::new(IContainsHelper));
+    handlebars.register_helper("regex_is_match", Box::new(RegexIsMatchHelper));
+    handlebars.register_helper("regex_captures", Box::new(RegexCapturesHelper));
 }
 
 impl TemplateManager {
@@ -125,7 +267,10 @@ impl TemplateManager {
             })?;
 
         debug!("Template manager initialization completed successfully");
-        Ok(Self { handlebars })
+        Ok(Self {
+            handlebars,
+            warned_lines: std::array::from_fn(|_| AtomicBool::new(false)),
+        })
     }
 
     /// Create a TemplateManager from raw template strings (tests, config UI preview).
@@ -146,7 +291,10 @@ impl TemplateManager {
         handlebars.register_template_string("large_text", large_text)?;
         handlebars.register_template_string("small_text", small_text)?;
 
-        Ok(Self { handlebars })
+        Ok(Self {
+            handlebars,
+            warned_lines: std::array::from_fn(|_| AtomicBool::new(false)),
+        })
     }
 
     pub fn render(
@@ -161,6 +309,35 @@ impl TemplateManager {
         })
     }
 
+    fn render_line(&self, index: usize, template_name: &str, context: &RenderContext) -> String {
+        trace!("Rendering template: {}", template_name);
+        match self.handlebars.render(template_name, context) {
+            Ok(rendered) => rendered,
+            Err(err) => {
+                if !self.warned_lines[index].swap(true, Ordering::Relaxed) {
+                    warn!("Failed to render template '{template_name}': {err}");
+                }
+                String::new()
+            }
+        }
+    }
+
+    pub(crate) fn render_context_texts(&self, render_context: &RenderContext) -> ActivityTexts {
+        trace!("Rendering all activity text templates");
+        let details = self.render_line(0, "details", render_context);
+        let state = self.render_line(1, "state", render_context);
+        let large_text = self.render_line(2, "large_text", render_context);
+        let small_text = self.render_line(3, "small_text", render_context);
+
+        trace!("Activity text rendering completed successfully");
+        ActivityTexts {
+            details,
+            state,
+            large_text,
+            small_text,
+        }
+    }
+
     pub fn render_activity_texts(
         &self,
         player: &Player,
@@ -173,19 +350,7 @@ impl TemplateManager {
         debug!("Creating render context with player and metadata information");
         let render_context = RenderContext::new(player, playback_status, metadata, name_override);
 
-        trace!("Rendering all activity text templates");
-        let details = self.render("details", &render_context)?;
-        let state_text = self.render("state", &render_context)?;
-        let large_text = self.render("large_text", &render_context)?;
-        let small_text = self.render("small_text", &render_context)?;
-
-        trace!("Activity text rendering completed successfully");
-        Ok(ActivityTexts {
-            details,
-            state: state_text,
-            large_text,
-            small_text,
-        })
+        Ok(self.render_context_texts(&render_context))
     }
 }
 
@@ -533,19 +698,160 @@ mod tests {
 
     #[test]
     fn invalid_regex_returns_template_error() {
-        let manager =
-            TemplateManager::new_raw("{{regex_is_match pattern=\"(\" on=player}}", "", "", "")
-                .expect("template manager should initialize");
+        for template in [
+            "{{regex_is_match pattern=\"(\" on=player}}",
+            "{{regex_captures pattern=\"(\" on=player}}",
+        ] {
+            let manager =
+                TemplateManager::new_raw(template, "", "", "").expect("template manager init");
 
-        let err = manager
-            .render("details", &test_context())
-            .expect_err("invalid regex should fail");
+            let err = manager
+                .render("details", &test_context())
+                .expect_err("invalid regex should fail");
 
-        match err {
-            TemplateError::HandlebarsRender(render_err) => {
-                assert!(render_err.to_string().contains("regex parse error"));
+            match err {
+                TemplateError::HandlebarsRender(render_err) => {
+                    assert!(render_err.to_string().contains("regex parse error"));
+                }
+                other => panic!("unexpected template error: {other:?}"),
             }
-            other => panic!("unexpected template error: {other:?}"),
         }
+    }
+
+    #[test]
+    fn helpers_treat_missing_and_null_as_empty_text() {
+        let context = test_context(); // album is None
+        let cases = [
+            ("{{#if (contains album \"Live\")}}Live{{else}}no{{/if}}", "no"),
+            (
+                "{{#if (icontains album \"live\")}}Live{{else}}no{{/if}}",
+                "no",
+            ),
+            (
+                "{{#if (eq album \"\")}}empty{{else}}non-empty{{/if}}",
+                "empty",
+            ),
+            (
+                "{{#if (eq missing_var \"\")}}empty{{else}}no{{/if}}",
+                "empty",
+            ),
+            ("{{#if (eq album)}}empty{{else}}no{{/if}}", "empty"),
+            (
+                "{{#if (eq album null)}}empty{{else}}no{{/if}}",
+                "empty",
+            ),
+            (
+                "{{#if (regex_is_match pattern=\"Live\" on=album)}}Live{{else}}no{{/if}}",
+                "no",
+            ),
+            (
+                "{{#if (regex_is_match pattern=\"^$\" on=album)}}empty{{else}}no{{/if}}",
+                "empty",
+            ),
+            (
+                "{{#with (regex_captures pattern=\"^(?<name>.+)$\" on=album)}}{{name}}{{else}}none{{/with}}",
+                "none",
+            ),
+            (
+                "{{#if (regex_is_match pattern=missing_var on=player)}}match{{else}}no{{/if}}",
+                "match",
+            ),
+        ];
+
+        for (template, expected) in cases {
+            assert_eq!(render(template, &context), expected, "{template}");
+        }
+    }
+
+    #[test]
+    fn helpers_format_numbers_and_booleans_as_text() {
+        let mut context = test_context();
+        context.metadata.track_number = Some(8);
+        context.metadata.track_total = Some(18);
+        context.volume = Some(0.5);
+
+        let cases = [
+            ("{{#if (eq track_number 8)}}yes{{else}}no{{/if}}", "yes"),
+            ("{{#if (eq track_number \"8\")}}yes{{else}}no{{/if}}", "yes"),
+            ("{{#if (eq track_number 9)}}yes{{else}}no{{/if}}", "no"),
+            ("{{#if (eq volume \"0.5\")}}yes{{else}}no{{/if}}", "yes"),
+            ("{{#if (eq true \"true\")}}yes{{else}}no{{/if}}", "yes"),
+            ("{{#if (eq false \"false\")}}yes{{else}}no{{/if}}", "yes"),
+            (
+                "{{#if (contains track_total \"8\")}}yes{{else}}no{{/if}}",
+                "yes",
+            ),
+            (
+                "{{#if (icontains track_total 1)}}yes{{else}}no{{/if}}",
+                "yes",
+            ),
+            ("{{#if (contains true \"ru\")}}yes{{else}}no{{/if}}", "yes"),
+            ("{{#if (icontains false \"AL\")}}yes{{else}}no{{/if}}", "yes"),
+            (
+                "{{#if (regex_is_match pattern=\"^8$\" on=track_number)}}yes{{else}}no{{/if}}",
+                "yes",
+            ),
+            (
+                "{{#if (regex_is_match pattern=\"^true$\" on=true)}}yes{{else}}no{{/if}}",
+                "yes",
+            ),
+            (
+                "{{#with (regex_captures pattern=\"^(?<n>\\\\d+)$\" on=track_number)}}{{n}}{{/with}}",
+                "8",
+            ),
+            (
+                "{{#with (regex_captures pattern=\"^(?<b>true)$\" on=true)}}{{b}}{{/with}}",
+                "true",
+            ),
+        ];
+
+        for (template, expected) in cases {
+            assert_eq!(render(template, &context), expected, "{template}");
+        }
+    }
+
+    #[test]
+    fn documented_eq_status_example_renders() {
+        let example = include_str!("../config/config.example.toml")
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("#   Example: ")
+                    .filter(|rest| rest.contains("(eq status "))
+            })
+            .expect("config.example.toml should document an eq status example");
+
+        let playing = test_context();
+        let mut paused = test_context();
+        paused.status = Some("Paused".into());
+
+        assert_eq!(render(example, &playing), "Playing", "{example}");
+        assert_eq!(render(example, &paused), "", "{example}");
+    }
+
+    #[test]
+    fn render_context_texts_isolates_failing_line_and_marks_warned_once() {
+        let manager = TemplateManager::new_raw(
+            "{{{title}}}",
+            "{{{artist_display}}}",
+            "{{regex_is_match pattern=\"(\" on=player}}",
+            "{{{player}}}",
+        )
+        .expect("template manager init");
+        let context = test_context();
+
+        let first = manager.render_context_texts(&context);
+        assert_eq!(first.details, "Song Title");
+        assert_eq!(first.state, "Artist Name");
+        assert_eq!(first.large_text, "");
+        assert_eq!(first.small_text, "Spotify Desktop");
+        assert!(manager.warned_lines[2].load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!manager.warned_lines[0].load(std::sync::atomic::Ordering::Relaxed));
+
+        let second = manager.render_context_texts(&context);
+        assert_eq!(second.details, "Song Title");
+        assert_eq!(second.large_text, "");
+
+        // Direct render() still returns the error for preview/inspection callers.
+        assert!(manager.render("large_text", &context).is_err());
     }
 }

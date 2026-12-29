@@ -57,7 +57,7 @@
 # Available Handlebars Helpers:
 # - Built-in Helpers: https://handlebarsjs.com/guide/builtin-helpers.html
 # - eq: Compare two values for equality
-#   Example: {{#if (eq status "playing")}}Playing{{/if}}
+#   Example: {{#if (eq status "Playing")}}Playing{{/if}}
 # - contains: Check whether one string contains another
 #   Example: {{#if (contains player "Spotify")}}Spotify{{/if}}
 # - icontains: Check whether one string contains another, case-insensitively
@@ -350,6 +350,7 @@
 # app_id = "YOUR_DISCORD_APP_ID"
 # icon = "https://example.com/last-fm.png"
 # ignore = false
+# title_suffix = " | Last.fm" # Empty or blank turns title matching off for this website, including the " | <name>" fallback.
 
 # Bundled `[web_player.*]` keys + patterns (override any by writing
 # the same key in this file):
