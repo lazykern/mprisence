@@ -319,6 +319,9 @@ impl Editor<'_> {
     fn leave_typing(&mut self, ui: &Ui, target: &Target) {
         let left = std::mem::take(&mut self.card.left_field);
         ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        if let Some(draft) = self.card.drafts.get_mut(target) {
+            draft.typed &= !self.card.escaped;
+        }
         // Only text typed into a piece is saved by leaving its field.
         let typed = self.card.drafts.get(target).is_some_and(|d| d.typed);
         if !left || !typed || self.rows.readonly() {

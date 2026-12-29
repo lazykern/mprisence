@@ -1,5 +1,7 @@
 //! Text typed and not saved: what it was typed over, and what happens to it.
 
+use std::time::Duration;
+
 use serde_json::Value;
 
 use egui::{Context, Id, RichText, Ui, ViewportCommand};
@@ -8,6 +10,7 @@ use super::lines::{self, Line};
 use super::text::{compose, cut_off, stored};
 use super::{CardEditor, Editor, Part, Target};
 use crate::app::forms::Forms;
+use crate::app::rows::Rows;
 use crate::app::view::View;
 use crate::controls;
 use crate::model::{AppSnapshot, UiAction};
@@ -31,12 +34,20 @@ pub(super) struct GivenUp {
     pub left: Option<String>,
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 pub(super) enum Closing {
     #[default]
     No,
+    /// Saving what leaving a field saves, since closing leaves it.
+    Flushing {
+        failures: u64,
+    },
+    Saving {
+        tickets: Vec<u64>,
+        failures: u64,
+        asked: bool,
+    },
     Asking,
-    Saving(u64),
     Leaving,
 }
 
@@ -240,32 +251,120 @@ impl View {
 
     /// Every line as it would be written, unless one of the drafts cannot be.
     fn all_drafts(&self, unsaved: &[Unsaved]) -> Option<Vec<(Line, String)>> {
-        if !self.snapshot.config.writable || self.snapshot.config.unreadable() {
+        if self.snapshot.config.readonly() {
             return None;
         }
-        let mut lines: Vec<(Line, String)> = Vec::new();
-        for Unsaved { target, text, .. } in unsaved {
-            let configured = self.configured(target.0)?;
-            let whole = lines
-                .iter()
-                .find(|(l, _)| *l == target.0)
-                .map_or_else(|| configured.clone(), |(_, w)| w.clone());
-            if !self.card.can_save(text)
-                || self.card.conflicted(&configured, target)
-                || cut_off(&whole, target, text)
-                || (target.1.is_some() && lines::unjoin(&whole).by_hand)
-            {
+        let mut lines = Vec::new();
+        for item in unsaved {
+            if !self.card.can_save(&item.text) {
                 return None;
             }
-            let next = compose(&whole, target, text);
-            lines.retain(|(l, _)| *l != target.0);
-            lines.push((target.0, next));
+            self.put_draft(&mut lines, item)?;
         }
         Some(lines)
     }
 
-    /// Asks before the window takes unsaved text with it. A killed process is
-    /// not asked.
+    /// Puts one draft into the line it is for, if it can be written.
+    fn put_draft(&self, lines: &mut Vec<(Line, String)>, item: &Unsaved) -> Option<()> {
+        let Unsaved { target, text, .. } = item;
+        let configured = self.configured(target.0)?;
+        let whole = lines
+            .iter()
+            .find(|(l, _)| *l == target.0)
+            .map_or_else(|| configured.clone(), |(_, w)| w.clone());
+        if self.card.conflicted(&configured, target)
+            || cut_off(&whole, target, text)
+            || (target.1.is_some() && lines::unjoin(&whole).by_hand)
+        {
+            return None;
+        }
+        let next = compose(&whole, target, text);
+        lines.retain(|(l, _)| *l != target.0);
+        lines.push((target.0, next));
+        Some(())
+    }
+
+    /// Drafts that leaving their field would have saved.
+    fn left_by_closing(&self) -> Vec<Unsaved> {
+        if self.snapshot.config.readonly() {
+            return Vec::new();
+        }
+        let mut unsaved = self.unsaved();
+        unsaved.retain(|item| self.card.drafts.get(&item.target).is_some_and(|d| d.typed));
+        unsaved
+    }
+
+    fn leave_fields(&mut self, typed: Vec<Unsaved>, p: &Palette, actions: &mut Vec<UiAction>) {
+        let mut lines = Vec::new();
+        let mut sent = Vec::new();
+        for item in typed {
+            // What does not go now waits for the question, not for the next blur.
+            if let Some(draft) = self.card.drafts.get_mut(&item.target) {
+                draft.typed = false;
+            }
+            // The same check as leaving the field.
+            if self.card.problem(&item.text).is_none()
+                && self.put_draft(&mut lines, &item).is_some()
+            {
+                sent.push(item);
+            }
+        }
+        if !sent.is_empty() {
+            let held: Vec<_> = sent
+                .iter()
+                .map(|item| {
+                    let whole = self.configured(item.target.0).unwrap_or_default();
+                    stored(&whole, &item.target)
+                })
+                .collect();
+            let said = match lines.as_slice() {
+                [(line, _)] => format!("{} changed", line.label()),
+                _ => "Card text changed".to_string(),
+            };
+            if let Some(ticket) = self.write_lines(lines, said, true, actions) {
+                for (Unsaved { target, text, .. }, base) in sent.into_iter().zip(held) {
+                    let draft = Draft {
+                        text: text.clone(),
+                        base,
+                        typed: false,
+                    };
+                    self.card.drafts.insert(target.clone(), draft);
+                    self.card.sent.push((ticket, target, text));
+                }
+            }
+        }
+        Rows {
+            forms: &mut self.forms,
+            snapshot: &self.snapshot,
+            p: *p,
+            actions,
+        }
+        .commit_numbers();
+    }
+
+    fn write_lines(
+        &mut self,
+        lines: Vec<(Line, String)>,
+        said: String,
+        undoable: bool,
+        actions: &mut Vec<UiAction>,
+    ) -> Option<u64> {
+        let settings = self.snapshot.settings.as_ref()?;
+        let changes = lines
+            .into_iter()
+            .map(|(line, text)| Change::set(&line.path(), text))
+            .collect();
+        let action = self.forms.submit(settings, changes, said, undoable);
+        let ticket = match action {
+            UiAction::Write { ticket, .. } => Some(ticket),
+            _ => None,
+        };
+        actions.push(action);
+        ticket
+    }
+
+    /// Closing leaves the field being typed in, so what that saves is written
+    /// first, and the question covers the rest. A killed process is not asked.
     pub(in crate::app) fn guard_close(
         &mut self,
         ctx: &Context,
@@ -273,41 +372,89 @@ impl View {
         actions: &mut Vec<UiAction>,
     ) {
         let asked = ctx.input(|i| i.viewport().close_requested());
-        match self.card.closing {
-            Closing::Leaving => {}
-            // A second close goes through, so a write that hangs cannot hold the window.
-            Closing::Saving(_) if asked => self.card.closing = Closing::Leaving,
-            Closing::Saving(ticket) => {
-                if !self.forms.waiting(ticket) {
-                    let failed = Line::ALL
-                        .iter()
-                        .any(|l| self.forms.errors.contains_key(&l.path()));
-                    if failed {
-                        self.card.closing = Closing::No;
-                    } else {
-                        self.card.closing = Closing::Leaving;
-                        ctx.send_viewport_cmd(ViewportCommand::Close);
+        if asked {
+            match self.card.closing {
+                Closing::No => {
+                    self.card.closing = Closing::Flushing {
+                        failures: self.forms.failures,
+                    };
+                }
+                // A second close goes through, so a write that hangs cannot hold the window.
+                Closing::Flushing { .. } | Closing::Saving { .. } => {
+                    self.card.closing = Closing::Leaving;
+                }
+                Closing::Asking | Closing::Leaving => {}
+            }
+        }
+        if let Closing::Saving {
+            ref tickets,
+            failures,
+            asked: by_question,
+        } = self.card.closing
+        {
+            if !tickets.iter().any(|t| self.forms.waiting(*t)) {
+                // The question's own Save failing leaves its error in view.
+                self.card.closing = if by_question && failures != self.forms.failures {
+                    Closing::No
+                } else {
+                    Closing::Flushing { failures }
+                };
+            }
+        }
+        if let Closing::Flushing { failures } = self.card.closing {
+            let typed = self.left_by_closing();
+            // The engine has to have read a text before it counts as valid.
+            let read = |item: &Unsaved| self.card.preview.get(&item.text).is_some();
+            if self.card.preview.gave_up() || typed.iter().all(read) {
+                self.leave_fields(typed, p, actions);
+                let tickets = self.forms.unanswered();
+                let left = !self.unsaved().is_empty() || !self.unsaved_fields().is_empty();
+                self.card.closing = if !tickets.is_empty() {
+                    Closing::Saving {
+                        tickets,
+                        failures,
+                        asked: false,
                     }
+                } else if left {
+                    Closing::Asking
+                } else if asked || failures != self.forms.failures {
+                    // A close with nothing to wait for goes through.
+                    Closing::No
+                } else {
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    Closing::Leaving
+                };
+                if asked && matches!(self.card.closing, Closing::No) {
+                    return;
                 }
             }
-            Closing::No | Closing::Asking => {
+        }
+        match self.card.closing {
+            Closing::No | Closing::Leaving => {}
+            Closing::Flushing { .. } | Closing::Saving { .. } => {
+                if asked {
+                    ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                }
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+            Closing::Asking => {
                 let unsaved = self.unsaved();
                 let fields = self.unsaved_fields();
                 if unsaved.is_empty() && fields.is_empty() {
                     self.card.closing = Closing::No;
                     return;
                 }
-                if asked {
-                    ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                if asked || !self.card.shown_question {
+                    if asked {
+                        ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                    }
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
-                    self.card.closing = Closing::Asking;
                 }
-                if matches!(self.card.closing, Closing::Asking) {
-                    self.ask_to_close(ctx, p, &unsaved, &fields, actions);
-                }
+                self.ask_to_close(ctx, p, &unsaved, &fields, actions);
             }
         }
+        self.card.shown_question = matches!(self.card.closing, Closing::Asking);
     }
 
     fn ask_to_close(
@@ -338,18 +485,15 @@ impl View {
                 cancel = controls::button(ui, "Cancel", "Keep the window open", true, p);
             });
         });
-        if let (true, Some(lines), Some(settings)) =
-            (save, changes, self.snapshot.settings.as_ref())
-        {
-            let changes = lines
-                .into_iter()
-                .map(|(line, text)| Change::set(&line.path(), text))
-                .collect();
-            let action = self.forms.submit(settings, changes, "Saved", false);
-            if let UiAction::Write { ticket, .. } = action {
-                self.card.closing = Closing::Saving(ticket);
+        if let (true, Some(lines)) = (save, changes) {
+            let failures = self.forms.failures;
+            if let Some(ticket) = self.write_lines(lines, "Saved".into(), false, actions) {
+                self.card.closing = Closing::Saving {
+                    tickets: vec![ticket],
+                    failures,
+                    asked: true,
+                };
             }
-            actions.push(action);
         } else if discard {
             self.card.closing = Closing::Leaving;
             ctx.send_viewport_cmd(ViewportCommand::Close);

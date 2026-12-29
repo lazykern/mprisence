@@ -198,6 +198,7 @@ pub struct CardEditor {
     /// What an Undo of that write gives back.
     given_up: Option<(u64, Vec<GivenUp>)>,
     closing: Closing,
+    shown_question: bool,
     /// The pieces of one text, kept so an emptied piece does not vanish.
     pieces: Option<(Target, String, Vec<Piece>)>,
     chosen: Option<At>,

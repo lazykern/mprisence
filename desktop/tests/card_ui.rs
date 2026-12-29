@@ -1622,6 +1622,224 @@ fn leaving_a_piece_after_a_broken_file_writes_nothing() {
     assert_eq!(page.file(), mended);
 }
 
+impl Page {
+    /// Closes the window and answers writes until it goes quiet. Says whether
+    /// that close went through or the window asked to close itself.
+    fn close_window(&mut self, refuse: bool) -> bool {
+        let root = egui::ViewportId::ROOT;
+        let events = &mut self.harness.input_mut().viewports;
+        events.entry(root).or_default().events = vec![egui::ViewportEvent::Close];
+        let mut cancelled = false;
+        let mut closed = false;
+        for frame in 0..8 {
+            self.harness.step();
+            let sent = &self.harness.output().viewport_output[&root].commands;
+            cancelled |= frame == 0 && sent.contains(&egui::ViewportCommand::CancelClose);
+            closed |= sent.contains(&egui::ViewportCommand::Close);
+            let events = &mut self.harness.input_mut().viewports;
+            events.entry(root).or_default().events.clear();
+            let asked: Vec<_> = self.actions.borrow_mut().drain(..).collect();
+            for action in asked {
+                match action {
+                    UiAction::Write { ticket, changes } => {
+                        let result = if refuse {
+                            Err("disk full".to_string())
+                        } else {
+                            store::write(None, &self.config, &changes)
+                        };
+                        let view = self.harness.state_mut();
+                        view.forms.written(ticket, result);
+                        view.snapshot.settings = Some(read_file(&self.config).unwrap());
+                        view.forms.refreshed();
+                    }
+                    UiAction::Card(action) => {
+                        let reply = preview::run(None, action);
+                        self.harness.state_mut().card.reply(reply);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        !cancelled || closed
+    }
+
+    fn asks(&self) -> bool {
+        self.harness
+            .query_by_label("Keep the window open")
+            .is_some()
+    }
+
+    fn type_and_stay(&mut self, label: &str, text: &str) {
+        self.field(label).focus();
+        self.settle();
+        self.harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        self.field(label).type_text(text);
+        self.settle();
+    }
+
+    fn number_setting(&mut self) {
+        self.harness.state_mut().tab = Tab::Settings;
+        self.settle();
+    }
+
+    fn depth(&self) -> Option<i64> {
+        let table: toml::Table = toml::from_str(&self.file()).unwrap();
+        table.get("cover")?.get("local_search_depth")?.as_integer()
+    }
+}
+
+const DEPTH: &str = "Look for covers up to";
+
+#[test]
+fn closing_saves_a_text_piece_and_then_closes() {
+    for connection in [ServiceConnection::Running, ServiceConnection::Stopped] {
+        let mut page = Page::new(FILE, Part::First);
+        page.harness.state_mut().snapshot.connection = connection;
+        page.settle();
+        page.button("Pieces");
+        page.button("Add text");
+        page.type_and_stay("Text", " live");
+        assert!(page.close_window(false), "{connection:?}");
+        assert!(!page.asks());
+        assert_eq!(page.template("details"), "{{{title}}} live");
+    }
+}
+
+#[test]
+fn closing_saves_a_compare_value() {
+    let file = FILE.replace("{{{title}}}", "{{#if (eq album \\\"a\\\")}}x{{/if}}");
+    let mut page = Page::new(&file, Part::First);
+    page.button("Pieces");
+    page.button("If album is \u{201c}a\u{201d}");
+    page.type_and_stay("Text to compare", "b");
+    assert!(page.close_window(false));
+    assert_eq!(page.template("details"), "{{#if (eq album \"b\")}}x{{/if}}");
+}
+
+#[test]
+fn closing_saves_a_valid_number_and_asks_about_an_invalid_one() {
+    for (typed, saved) in [("3", Some(3)), ("many", None)] {
+        let mut page = Page::new(FILE, Part::First);
+        page.number_setting();
+        page.type_and_stay(DEPTH, typed);
+        assert_eq!(page.close_window(false), saved.is_some(), "{typed}");
+        assert_eq!(page.asks(), saved.is_none());
+        assert_eq!(page.depth(), saved);
+    }
+}
+
+#[test]
+fn closing_writes_what_leaving_saves_and_asks_about_the_rest() {
+    let mut page = Page::new(FILE, Part::Second);
+    page.button("Code");
+    page.type_into("Second line code", "mine");
+    page.number_setting();
+    page.type_and_stay(DEPTH, "3");
+    assert!(!page.close_window(false));
+    assert!(page.asks());
+    assert_eq!(page.depth(), Some(3));
+    assert_eq!(page.template("state"), "{{{artist_display}}}");
+    page.harness.get_by_label("Second line");
+    // Save is only offered when nothing typed outside the card is left.
+    page.harness
+        .get_by_role_and_label(Role::Button, "Save and close");
+}
+
+#[test]
+fn closing_asks_when_the_write_fails() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Pieces");
+    page.button("Add text");
+    page.type_and_stay("Text", " live");
+    assert!(!page.close_window(true));
+    assert!(page.asks());
+    assert_eq!(page.template("details"), "{{{title}}}text");
+}
+
+#[test]
+fn escape_then_closing_does_not_save_the_field() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Pieces");
+    page.button("Add text");
+    page.type_and_stay("Text", " live");
+    page.harness.key_press(Key::Escape);
+    page.settle();
+    assert!(!page.close_window(false));
+    assert!(page.asks());
+    assert_eq!(page.template("details"), "{{{title}}}text");
+}
+
+#[test]
+fn a_second_close_gets_past_a_write_that_hangs() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Pieces");
+    page.button("Add text");
+    page.type_and_stay("Text", " live");
+    let first = page.ask_and_hang();
+    assert!(first.contains(&egui::ViewportCommand::CancelClose));
+    let second = page.ask_and_hang();
+    assert!(!second.contains(&egui::ViewportCommand::CancelClose));
+}
+
+impl Page {
+    /// One close that nothing answers.
+    fn ask_and_hang(&mut self) -> Vec<egui::ViewportCommand> {
+        let root = egui::ViewportId::ROOT;
+        let events = &mut self.harness.input_mut().viewports;
+        events.entry(root).or_default().events = vec![egui::ViewportEvent::Close];
+        self.harness.step();
+        let sent = self.harness.output().viewport_output[&root]
+            .commands
+            .clone();
+        let events = &mut self.harness.input_mut().viewports;
+        events.entry(root).or_default().events.clear();
+        self.harness.step();
+        sent
+    }
+}
+
+#[test]
+fn closing_saves_like_leaving_when_the_preview_fails() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Pieces");
+    page.button("Add text");
+    page.field("Text").focus();
+    page.settle();
+    page.field("Text").type_text(" live");
+    for _ in 0..4 {
+        page.harness.step();
+        let asked: Vec<_> = page.actions.borrow_mut().drain(..).collect();
+        for action in asked {
+            if let UiAction::Card(preview::Action::Preview { ticket, .. }) = action {
+                let result = Err("no answer".to_string());
+                let reply = preview::Reply::Preview { ticket, result };
+                page.harness.state_mut().card.reply(reply);
+            }
+        }
+    }
+    assert!(page.close_window(false));
+    assert!(!page.asks());
+    assert_eq!(page.template("details"), "{{{title}}}text live");
+}
+
+#[test]
+fn a_piece_saved_by_closing_can_be_undone_after_cancel() {
+    let mut page = Page::new(FILE, Part::Second);
+    page.button("Code");
+    page.type_into("Second line code", "mine");
+    page.button("Back");
+    page.click(Role::Button, &Part::First.change_label());
+    page.button("Pieces");
+    page.button("Add text");
+    page.type_and_stay("Text", " live");
+    assert!(!page.close_window(false));
+    assert_eq!(page.template("details"), "{{{title}}} live");
+    page.button("Keep the window open");
+    page.button("Undo");
+    assert_eq!(page.template("details"), "{{{title}}}text");
+    assert_eq!(page.template("state"), "{{{artist_display}}}");
+}
+
 #[test]
 fn closing_names_a_typed_field_and_never_its_text() {
     let mut page = Page::new(FILE, Part::Name);
