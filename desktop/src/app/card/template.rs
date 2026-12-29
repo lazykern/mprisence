@@ -465,7 +465,8 @@ fn distance(a: &str, b: &str) -> usize {
 
 fn closest<'a>(word: &str, list: &[&'a str]) -> Option<&'a str> {
     let best = list.iter().min_by_key(|x| distance(word, x))?;
-    (!word.is_empty() && distance(word, best) <= 2).then_some(*best)
+    let off = distance(word, best);
+    (!word.is_empty() && off <= 2 && off * 2 <= word.len().max(best.len())).then_some(*best)
 }
 
 /// Value names the line asks for that no track has.

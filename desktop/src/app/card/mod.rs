@@ -143,6 +143,10 @@ pub struct CardEditor {
     /// The friends list choice is for every player.
     friends_every: bool,
     pub preview: preview::Cache,
+    /// The preview is in its own column, so the other tracks go under the card.
+    pub beside: bool,
+    samples: Option<Target>,
+    sample: Option<usize>,
 }
 
 impl CardEditor {
@@ -170,6 +174,8 @@ impl CardEditor {
         self.picker = None;
         self.pieces = None;
         self.query.clear();
+        self.samples = None;
+        self.sample = None;
     }
 
     /// The defaults replaced the file, so nothing typed belongs to it.
@@ -258,6 +264,7 @@ impl View {
             Part::Third => Some(Line::Third),
             _ => None,
         };
+        let before = editor.card.samples.take();
         let mut cover_files = false;
         match (line, panel.part) {
             (Some(line), _) => editor.line_panel(ui, line, &panel),
@@ -266,6 +273,12 @@ impl View {
             (None, Part::Icon) => editor.icon_panel(ui, &panel, &mut self.cover_cache),
             (None, Part::Time) => editor.time_panel(ui),
             (None, _) => editor.friends_panel(ui, &panel, &shown),
+        }
+        if self.card.samples.is_none() {
+            self.card.sample = None;
+        }
+        if self.card.samples != before {
+            ui.ctx().request_repaint();
         }
         if cover_files {
             self.open_tab(Tab::Settings, actions);
@@ -287,6 +300,14 @@ impl View {
         response.widget_info(|| WidgetInfo::labeled(Role::Button, true, part.change_label()));
         controls::named(ui, &response, &part.change_label());
         let chosen = self.card.open.as_ref().is_some_and(|o| o.part == part);
+        if !matches!(part, Part::Cover | Part::Icon) {
+            let fill = if chosen {
+                p.ac.gamma_multiply(0.14)
+            } else {
+                p.ink.gamma_multiply(0.05)
+            };
+            ui.painter().rect_filled(rect, 4.0, fill);
+        }
         if chosen || response.hovered() {
             let color = if chosen { p.ac } else { p.edge };
             ui.painter().rect_stroke(
@@ -390,27 +411,35 @@ impl View {
         self.hot(ui, Part::Friends, row, p, clicked);
 
         ui.add_space(SPACE_4);
-        ui.horizontal_wrapped(|ui| {
-            ui.set_max_width(width);
-            ui.spacing_mut().item_spacing = Vec2::splat(SPACE_4);
-            controls::hint(ui, "Click any part to change it.", p);
-            let missing = [
-                (Part::First, act.details.is_empty()),
-                (Part::Second, act.state.is_empty()),
-                (Part::Third, act.large_text.is_empty()),
-                (Part::Icon, !self.badge_shown(act)),
-                (Part::Time, act.position_ms.is_none()),
-            ];
-            if missing.iter().any(|(_, gone)| *gone) {
+        controls::hint(ui, "Click any part to change it.", p);
+        let missing = [
+            (Part::First, act.details.is_empty()),
+            (Part::Second, act.state.is_empty()),
+            (Part::Third, act.large_text.is_empty()),
+            (Part::Icon, !self.badge_shown(act)),
+            (Part::Time, act.position_ms.is_none()),
+        ];
+        if missing.iter().any(|(_, gone)| *gone) {
+            ui.add_space(SPACE_4);
+            ui.horizontal_wrapped(|ui| {
+                ui.set_max_width(width);
+                ui.spacing_mut().item_spacing = Vec2::splat(SPACE_4);
                 controls::hint(ui, "Not on the card now", p);
                 for (part, gone) in missing {
                     if gone && controls::button(ui, part.title(), &part.change_label(), true, p) {
                         *clicked = Some(part);
                     }
                 }
-            }
-        });
+            });
+        }
         self.draw_unsaved(ui, width, act, p);
+        if let Some(target) = self.card.samples.clone().filter(|_| self.card.beside) {
+            let whole = self.configured(target.0).unwrap_or_default();
+            ui.add_space(SPACE_8);
+            ui.allocate_ui(Vec2::new(width, 0.0), |ui| {
+                self.card.draw_samples(ui, width, &whole, &target, p);
+            });
+        }
     }
 
     fn badge_shown(&self, act: &ActivityInfo) -> bool {

@@ -24,6 +24,7 @@ const COVER_GAP: f32 = SPACE_12;
 impl View {
     pub(super) fn draw_stage(&mut self, ui: &mut Ui, wide: bool, now: Instant, p: &Palette) {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
+        self.card.beside = wide;
         let activities: Vec<ActivityInfo> = self
             .snapshot
             .state
@@ -196,7 +197,7 @@ impl View {
             ui.set_width(inner_width);
 
             let header = format!("{} {}", activity_verb(&act.activity_type), act.player_name);
-            let example = self.example_shown(&act.player_id);
+            let example = self.example_label(&act.player_id);
             let header = ui.add(
                 egui::Label::new(
                     RichText::new(reorder_for_display(&header).as_ref())
@@ -207,9 +208,9 @@ impl View {
             );
             self.mark("card_header", header.rect);
             self.hot(ui, Part::Name, header.rect, p, &mut part);
-            if example {
+            if let Some(said) = example {
                 ui.label(
-                    RichText::new("Example")
+                    RichText::new(said)
                         .font(theme::font_regular(13.0))
                         .color(body_color),
                 );

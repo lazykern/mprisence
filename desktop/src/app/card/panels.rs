@@ -1,7 +1,7 @@
 //! The panels that are not text lines: name, cover, player icon, time and the
 //! friends list.
 
-use egui::{Id, RichText, Role, Ui, Vec2, WidgetInfo};
+use egui::{Id, RichText, Ui, Vec2};
 
 use super::lines::Line;
 use super::{preview, Action, Editor, Panel};
@@ -432,18 +432,22 @@ impl Editor<'_> {
                 });
             });
             controls::hint(ui, about, &p);
-            ui.indent(("card_source", id), |ui| {
-                for dotted in *keys {
-                    let shown = checked || dotted.ends_with("api_key");
-                    let litter = !dotted.ends_with("litter_hours") || self.litter();
-                    if shown && litter {
+            let shown: Vec<&str> = keys
+                .iter()
+                .copied()
+                .filter(|dotted| checked || dotted.ends_with("api_key"))
+                .filter(|dotted| !dotted.ends_with("litter_hours") || self.litter())
+                .collect();
+            if !shown.is_empty() {
+                ui.indent(("card_source", id), |ui| {
+                    for dotted in shown {
                         self.row(ui, &key(dotted));
                     }
-                }
-                if checked && id == "imgbb" && !self.has_key() {
-                    controls::hint(ui, "ImgBB is skipped until you add a key.", &p);
-                }
-            });
+                    if checked && id == "imgbb" && !self.has_key() {
+                        controls::hint(ui, "ImgBB is skipped until you add a key.", &p);
+                    }
+                });
+            }
             ui.add_space(SPACE_4);
         }
         let filtered: Vec<String> = next_order
@@ -480,7 +484,6 @@ impl Editor<'_> {
     }
 
     pub(super) fn friends_panel(&mut self, ui: &mut Ui, panel: &Panel, act: &ActivityInfo) {
-        let p = self.rows.p;
         let Some(own) = self.own_section(ui, panel) else {
             return;
         };
@@ -518,22 +521,7 @@ impl Editor<'_> {
         ];
         for (value, label, sample) in options {
             let chosen = current == value;
-            let response = ui
-                .add_enabled_ui(writable, |ui| ui.radio(chosen, label))
-                .inner;
-            response
-                .widget_info(|| WidgetInfo::selected(Role::RadioButton, writable, chosen, label));
-            ui.indent(("card_friends", value), |ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(reorder_for_display(&sample).as_ref())
-                            .font(theme::font_regular(13.0))
-                            .color(p.dim),
-                    )
-                    .truncate(),
-                );
-            });
-            if response.clicked() && !chosen {
+            if self.option(ui, label, &sample, chosen, writable) && !chosen {
                 if let Some(settings) = self.rows.snapshot.settings.as_ref() {
                     let changes = vec![Change::set(&path, value)];
                     let said = "Friends list text changed";

@@ -13,6 +13,7 @@ use crate::controls;
 use crate::store::{Change, Settings};
 use crate::theme::{self, Palette, SPACE_12, SPACE_4, SPACE_8};
 
+const TWO_COLUMNS: f32 = 480.0;
 const VIDEO_LABEL: &str = "Use show and episode for video files";
 const ANITOMY: &str = "anitomy is what mprisence reads from the name of a video file.";
 
@@ -568,7 +569,14 @@ impl Editor<'_> {
     }
 
     /// One radio row: the words and what they give on this track.
-    fn option(&self, ui: &mut Ui, label: &str, sample: &str, chosen: bool, enabled: bool) -> bool {
+    pub(super) fn option(
+        &self,
+        ui: &mut Ui,
+        label: &str,
+        sample: &str,
+        chosen: bool,
+        enabled: bool,
+    ) -> bool {
         let p = self.p();
         let sense = if enabled {
             Sense::click()
@@ -794,12 +802,22 @@ impl Editor<'_> {
             }
             any = true;
             self.heading(ui, group);
-            for (name, label) in found {
-                let now = self.card.preview.text(&probe(name)).unwrap_or_default();
-                if row(ui, label, now, name, enabled, &p) {
-                    picked = Some(*name);
+            let columns = if ui.available_width() >= TWO_COLUMNS {
+                2
+            } else {
+                1
+            };
+            let each = found.len().div_ceil(columns);
+            ui.columns(columns, |uis| {
+                for (ui, part) in uis.iter_mut().zip(found.chunks(each)) {
+                    for (name, label) in part {
+                        let now = self.card.preview.text(&probe(name)).unwrap_or_default();
+                        if row(ui, label, now, name, enabled, &p) {
+                            picked = Some(*name);
+                        }
+                    }
                 }
-            }
+            });
         }
         if !any {
             controls::hint(ui, "No value matches.", &p);

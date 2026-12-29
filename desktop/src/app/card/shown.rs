@@ -3,6 +3,7 @@
 use egui::{Ui, Vec2};
 
 use super::lines::{self, Line};
+use super::samples;
 use super::text::{normalized, stored};
 use super::{Part, Target};
 use crate::app::view::View;
@@ -11,7 +12,7 @@ use crate::model::{ActivityInfo, UiAction};
 use crate::store::Change;
 use crate::theme::{Palette, SPACE_4};
 
-const LONG: &str = "Shortened to 128 characters, the most Discord takes.";
+pub(super) const LONG: &str = "Shortened to 128 characters, the most Discord takes.";
 
 /// The words under each line of the card.
 #[derive(Debug, Default)]
@@ -169,12 +170,17 @@ impl View {
             // Only the text that applies to this player counts as unsaved here.
             let unsaved = effective(&drafted, &act.player_id) != effective(&whole, &act.player_id);
             let source = if unsaved { &drafted } else { &whole };
-            let rendered = self.card.preview.text(source);
+            let sampled = self.card.sample.and_then(|index| {
+                samples::render(index, &act.player_id, &act.player_name, source.clone())
+            });
+            let rendered = sampled
+                .as_deref()
+                .or_else(|| self.card.preview.text(source));
             if unsaved {
                 notes.0[i].push("Not saved");
             }
             if let Some(text) = rendered {
-                if unsaved || example {
+                if unsaved || example || sampled.is_some() {
                     *field = normalized(text);
                 }
                 if text.encode_utf16().count() > 128 {
@@ -183,6 +189,14 @@ impl View {
             }
         }
         (shown, notes)
+    }
+
+    /// What the card says it shows when it is not what is being sent.
+    pub(in crate::app) fn example_label(&self, player: &str) -> Option<String> {
+        match self.card.sample {
+            Some(index) => Some(format!("Example: {}", samples::label(index))),
+            None => self.example_shown(player).then(|| "Example".to_string()),
+        }
     }
 
     /// Unsaved lines that have no place on the card.

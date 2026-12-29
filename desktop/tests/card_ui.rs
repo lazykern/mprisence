@@ -213,6 +213,38 @@ impl Page {
 }
 
 #[test]
+fn another_track_shows_on_the_card_until_the_line_is_left() {
+    for width in [1000.0, 480.0] {
+        let (config, settings) = settings_from(FILE);
+        let mut snap = playing();
+        snap.settings = Some(settings);
+        let (mut harness, actions) = harness(snap, width);
+        answer(&mut harness, &actions);
+        harness
+            .get_by_role_and_label(Role::Button, &Part::First.change_label())
+            .click();
+        answer(&mut harness, &actions);
+        harness
+            .get_by_role_and_label(Role::Button, "Pieces")
+            .click();
+        answer(&mut harness, &actions);
+        harness.get_by_label("With other tracks");
+        harness
+            .get_by_role_and_label(Role::Button, "Few details: track_07")
+            .click();
+        answer(&mut harness, &actions);
+        harness.get_by_label("Example: Few details");
+        harness
+            .get_by_role_and_label(Role::Button, "Ready-made")
+            .click();
+        answer(&mut harness, &actions);
+        assert!(harness.query_by_label("Example: Few details").is_none());
+        assert!(harness.query_by_label("With other tracks").is_none());
+        let _ = std::fs::remove_file(&config);
+    }
+}
+
+#[test]
 fn a_ready_made_choice_is_written() {
     let mut page = Page::new(FILE, Part::First);
     page.click(Role::RadioButton, "Album: Sample Album");
@@ -555,10 +587,10 @@ fn the_time_panel_writes_both_options() {
 #[test]
 fn the_friends_panel_writes_for_one_player_or_every_player() {
     let mut page = Page::new(PANELS, Part::Friends);
-    page.click(Role::RadioButton, "Second line");
+    page.click(Role::RadioButton, "Second line: YOASOBI");
     page.holds("player.vlc.status_display_type", "state");
     page.button("Change it for every player");
-    page.click(Role::RadioButton, "First line");
+    page.click(Role::RadioButton, "First line: 夜に駆ける");
     page.holds("player.default.status_display_type", "details");
     page.holds("player.vlc.status_display_type", "state");
     page.all_comments(&[]);
@@ -706,7 +738,8 @@ fn a_mistake_is_said_without_a_card_too() {
     std::fs::remove_file(config).unwrap();
 }
 
-const LONG_NAME: &str = "เครื่องเล่นเพลง ของฉัน 夜に駆ける 🎧✨ with a very long name that never ends anywhere at all";
+const LONG_NAME: &str =
+    "เครื่องเล่นเพลง ของฉัน 夜に駆ける 🎧✨ with a very long name that never ends anywhere at all";
 
 fn long_names() -> AppSnapshot {
     let mut snap = playing();
@@ -736,9 +769,15 @@ fn assert_inside(harness: &Harness<'static, View>, width: f32, what: &str) {
         for node in harness.query_all_by_role(role) {
             let rect = node.rect();
             let name = node.accesskit_node().label();
-            assert!(rect.right() <= width + 0.5, "{what} {width} {name:?} {rect:?}");
+            assert!(
+                rect.right() <= width + 0.5,
+                "{what} {width} {name:?} {rect:?}"
+            );
             if rect.top() > harness.state().layout["card_back"].bottom() && width <= 700.0 {
-                assert!(rect.left() >= left - 8.5, "{what} {width} {name:?} {rect:?}");
+                assert!(
+                    rect.left() >= left - 8.5,
+                    "{what} {width} {name:?} {rect:?}"
+                );
             }
         }
     }
