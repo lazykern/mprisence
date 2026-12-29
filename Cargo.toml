@@ -43,7 +43,9 @@ figment = { version = "0.10.19", features = ["toml"] }
 handlebars = "6.4.4"
 log = "0.4.34"
 mime_guess = "2.0.5"
-dbus = "0.9.12"
+dbus = { version = "0.9.12", features = ["futures"] }
+dbus-crossroads = "0.5.3"
+libc = "0.2"
 mpris = "2.1.0"
 notify = "8.2.0"
 parking_lot = "0.12"
@@ -51,7 +53,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 smallvec = "1.16"
 smol_str = "0.3.6"
 thiserror = "2.0.21"
-tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "process", "io-std", "signal"] }
+tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "process", "io-std", "net", "signal"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 toml = "1.1.6"
 url = "2.5.8"
@@ -67,7 +69,6 @@ futures = "0.3.34"
 base64 = "0.23.1"
 lofty = "0.25.4"
 semver = "1.0.28"
-walkdir = "2.5.0"
 regex = "1"
 catbox = { package = "catbox-rs", version = "0.9.3", default-features = false, features = ["rustls-tls"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }

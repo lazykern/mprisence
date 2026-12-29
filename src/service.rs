@@ -3,12 +3,18 @@ use std::{
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
 
-use dbus::blocking::{stdintf::org_freedesktop_dbus::RequestNameReply, Connection};
+use dbus::{
+    blocking::Connection,
+    channel::{BusType, Channel},
+    nonblock::{stdintf::org_freedesktop_dbus::RequestNameReply, NonblockReply, SyncConnection},
+};
 use log::warn;
+use tokio::sync::Notify;
 
 use crate::autostart;
 
@@ -65,22 +71,42 @@ pub fn exec_daemon() -> Result<(), String> {
     Err(format!("Could not start {}: {err}", daemon.display()))
 }
 
-pub fn claim_bus_name() -> Option<Connection> {
-    let conn = match Connection::new_session() {
-        Ok(conn) => conn,
+pub async fn claim_bus_name() -> Option<Arc<SyncConnection>> {
+    let mut channel = match Channel::get_private(BusType::Session) {
+        Ok(ch) => ch,
         Err(err) => {
             warn!("Failed to connect to session bus to claim {BUS_NAME}: {err}");
             return None;
         }
     };
-    match conn.request_name(BUS_NAME, false, false, true) {
+    channel.set_watch_enabled(true);
+    let mut raw_conn = SyncConnection::from(channel);
+    raw_conn.set_timeout_maker(Some(|timeout| {
+        Box::pin(tokio::time::sleep_until(timeout.into()))
+    }));
+    let notify = Arc::new(Notify::new());
+    let waker_notify = notify.clone();
+    raw_conn.set_waker(Some(Box::new(move || {
+        waker_notify.notify_one();
+        Ok(())
+    })));
+    let conn = Arc::new(raw_conn);
+    let drive_conn = conn.clone();
+    let res_handle = tokio::spawn(async move {
+        if let Err(err) = crate::dbus_io::drive_dbus(drive_conn, notify).await {
+            warn!("Lost session bus connection: {err}");
+        }
+    });
+    match conn.request_name(BUS_NAME, false, false, true).await {
         Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => Some(conn),
         Ok(_) => {
             warn!("D-Bus name {BUS_NAME} is already taken by another instance");
+            res_handle.abort();
             None
         }
         Err(err) => {
             warn!("Failed to claim D-Bus name {BUS_NAME}: {err}");
+            res_handle.abort();
             None
         }
     }

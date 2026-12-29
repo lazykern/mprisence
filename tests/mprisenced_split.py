@@ -18,17 +18,34 @@ import dbus.service
 from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 
-DBusGMainLoop(set_as_default=True)
 PROPERTIES = "org.freedesktop.DBus.Properties"
 PLAYER = "org.mpris.MediaPlayer2.Player"
 ROOT = "org.mpris.MediaPlayer2"
+_GLIB_ML = None
+
+
+def _run_on_glib(fn):
+    done = threading.Event()
+    result = {}
+
+    def wrapper():
+        try:
+            result["val"] = fn()
+        except BaseException as exc:
+            result["err"] = exc
+        finally:
+            done.set()
+        return False
+
+    GLib.idle_add(wrapper)
+    done.wait()
+    if "err" in result:
+        raise result["err"]
+    return result.get("val")
 
 
 class FakePlayer(dbus.service.Object):
     def __init__(self, bus_suffix, identity):
-        self.conn = dbus.bus.BusConnection(os.environ["DBUS_SESSION_BUS_ADDRESS"])
-        self.name = dbus.service.BusName(f"org.mpris.MediaPlayer2.{bus_suffix}", self.conn)
-        super().__init__(self.conn, "/org/mpris/MediaPlayer2")
         self.identity = identity
         self.props = {
             "Identity": identity,
@@ -46,9 +63,23 @@ class FakePlayer(dbus.service.Object):
             ),
         }
 
+        def setup():
+            self.conn = dbus.bus.BusConnection(
+                os.environ["DBUS_SESSION_BUS_ADDRESS"], mainloop=_GLIB_ML
+            )
+            self.name = dbus.service.BusName(f"org.mpris.MediaPlayer2.{bus_suffix}", self.conn)
+            dbus.service.Object.__init__(self, self.conn, "/org/mpris/MediaPlayer2")
+
+        _run_on_glib(setup)
+
     def close(self):
-        self.remove_from_connection()
-        self.conn.close()
+        def teardown():
+            self.remove_from_connection()
+            if getattr(self, "name", None) is not None:
+                del self.name
+            self.conn.close()
+
+        _run_on_glib(teardown)
 
     @dbus.service.method(PROPERTIES, in_signature="ss", out_signature="v")
     def Get(self, interface, name):
@@ -97,7 +128,7 @@ def serve_discord(listener, events):
                                 + b'{"evt":null}'
                             )
                 except OSError:
-                    pass
+                    events.put({"_closed": True})
 
         threading.Thread(target=handle, args=(conn,), daemon=True).start()
 
@@ -186,11 +217,13 @@ def run_exec_to_discord(exe, env, root, stop_via_cli=False):
     sock.listen()
     threading.Thread(target=serve_discord, args=(sock, events), daemon=True).start()
     player = FakePlayer("vlc", "VLC Media Player")
+    stderr_path = root / "split.log"
+    stderr_file = open(stderr_path, "w+")
     proc = subprocess.Popen(
         [str(exe)],
         env=dict(env, RUST_LOG="mprisence=debug"),
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
+        stderr=stderr_file,
         text=True,
     )
     orig_pid = proc.pid
@@ -216,12 +249,14 @@ def run_exec_to_discord(exe, env, root, stop_via_cli=False):
             lambda a: a is None or (isinstance(a, dict) and a.get("_closed")),
             "Discord clear or close",
         )
-        stderr = proc.stderr.read()
+        stderr_file.flush()
+        stderr = stderr_path.read_text()
         assert "mprisence::daemon" in stderr, f"RUST_LOG=mprisence=debug missing: {stderr!r}"
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
+        stderr_file.close()
         sock.close()
         sock_path.unlink(missing_ok=True)
         player.close()
@@ -268,14 +303,15 @@ def test_exec_and_lookup(cli_bin, daemon_bin):
         run_exec_to_discord(alone_cli, env_path, root, stop_via_cli=False)
 
         # 2c. Missing mprisenced prints one plain sentence and exits non-zero
-        r = subprocess.run([str(alone_cli)], env=env, capture_output=True, text=True, timeout=5)
+        env_missing = dict(env, PATH=str(root / "fake_bin"))
+        r = subprocess.run([str(alone_cli)], env=env_missing, capture_output=True, text=True, timeout=5)
         assert r.returncode != 0 and r.stdout == ""
         lines = [ln for ln in r.stderr.splitlines() if ln.strip()]
         assert len(lines) == 1 and "mprisenced" in lines[0], r.stderr
 
         # 2d. Self-symlink mprisenced -> mprisence does not loop
         (alone_dir / "mprisenced").symlink_to(alone_cli)
-        r = subprocess.run([str(alone_cli)], env=env, capture_output=True, text=True, timeout=5)
+        r = subprocess.run([str(alone_cli)], env=env_missing, capture_output=True, text=True, timeout=5)
         assert r.returncode != 0 and "mprisenced" in r.stderr, r.stderr
 
         # 2e. mprisenced flags
@@ -393,10 +429,13 @@ def test_web_host_stays_in_mprisence(cli_bin):
 
 
 def main():
+    global _GLIB_ML
     cli_bin = Path(sys.argv[1]).resolve()
     daemon_bin = Path(sys.argv[2]).resolve()
+    _GLIB_ML = DBusGMainLoop()
     loop = GLib.MainLoop()
-    threading.Thread(target=loop.run, daemon=True).start()
+    glib_thread = threading.Thread(target=loop.run, daemon=True)
+    glib_thread.start()
     try:
         test_exec_and_lookup(cli_bin, daemon_bin)
         print("PASS: exec, symlink, PATH, missing, self-symlink, mprisenced flags")
@@ -406,6 +445,7 @@ def main():
         print("PASS: mprisence web host and browser native host invocation")
     finally:
         loop.quit()
+        glib_thread.join(timeout=5)
 
 
 if __name__ == "__main__":

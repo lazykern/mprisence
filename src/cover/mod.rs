@@ -25,6 +25,9 @@ use error::CoverArtError;
 use providers::{create_shared_client, CacheKeyScope, CoverArtProvider, CoverResult};
 use sources::{search_local_cover_art, ArtSource};
 
+/// Maximum asset URL length accepted by Discord (JavaScript/UTF-16 code units).
+pub const MAX_DISCORD_ASSET_URL_LEN: usize = 300;
+
 const CACHE_VALIDATION_INTERVAL: Duration = Duration::from_secs(60 * 60); // 1 hour
 /// How long a cover that could not be resolved is left alone, so repeated
 /// presence updates do not retry a failing host on every push.
@@ -207,7 +210,7 @@ impl CoverManager {
         })
     }
 
-    fn is_local_or_private_url(url_str: &str) -> bool {
+    pub(crate) fn is_local_or_private_url(url_str: &str) -> bool {
         if let Ok(parsed) = Url::parse(url_str) {
             if let Some(host) = parsed.host() {
                 match host {
@@ -302,6 +305,10 @@ impl CoverManager {
             return DirectUrlPolicy::deny("unsupported_scheme");
         }
 
+        if url_str.encode_utf16().count() > MAX_DISCORD_ASSET_URL_LEN {
+            return DirectUrlPolicy::deny("url_too_long");
+        }
+
         if Self::is_local_or_private_url(url_str) {
             return DirectUrlPolicy::deny("local_or_private_host");
         }
@@ -347,7 +354,7 @@ impl CoverManager {
                 continue;
             }
 
-            if entry.url.len() > 512
+            if entry.url.encode_utf16().count() > MAX_DISCORD_ASSET_URL_LEN
                 || !(entry.url.starts_with("https://") || entry.url.starts_with("http://"))
             {
                 warn!(
@@ -954,7 +961,9 @@ impl CoverManager {
         let url = entry.url.clone();
         let mut drop_reason = None;
 
-        if url.len() > 512 || !(url.starts_with("https://") || url.starts_with("http://")) {
+        if url.encode_utf16().count() > MAX_DISCORD_ASSET_URL_LEN
+            || !(url.starts_with("https://") || url.starts_with("http://"))
+        {
             drop_reason = Some("malformed_url");
         } else if Self::is_legacy_catbox_image_url(&entry) {
             drop_reason = Some("legacy_catbox_img_url");
@@ -1393,5 +1402,26 @@ mod tests {
         let policy = CoverManager::direct_url_policy("https://cdn.example.com/cover.jpg");
         assert!(policy.allow_direct);
         assert_eq!(policy.reason, "public_url");
+    }
+
+    #[test]
+    fn denies_cover_urls_over_300_utf16_chars_for_direct_usage() {
+        let base = "https://cdn.example.com/";
+        let suffix = ".jpg";
+        let at_limit = format!(
+            "{base}{}{suffix}",
+            "a".repeat(300 - base.len() - suffix.len())
+        );
+        assert_eq!(at_limit.encode_utf16().count(), 300);
+        assert!(CoverManager::direct_url_policy(&at_limit).allow_direct);
+
+        let over_limit = format!(
+            "{base}{}{suffix}",
+            "a".repeat(301 - base.len() - suffix.len())
+        );
+        assert_eq!(over_limit.encode_utf16().count(), 301);
+        let policy = CoverManager::direct_url_policy(&over_limit);
+        assert!(!policy.allow_direct);
+        assert_eq!(policy.reason, "url_too_long");
     }
 }

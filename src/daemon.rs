@@ -1,7 +1,7 @@
 use crate::{
     config::{self, get_config, ConfigManager},
     cover::{self, CoverManager},
-    discord,
+    dbus_api, discord,
     error::{self, MprisenceError},
     player::{
         self, compute_presence_migrations,
@@ -23,8 +23,11 @@ use tokio::sync::{mpsc, Notify};
 pub async fn run_service() -> Result<(), error::Error> {
     info!("Starting mprisence");
     config::initialize()?;
-    let _bus_guard = service::claim_bus_name();
-    let mut mprisence = Mprisence::new()?;
+    let cfg_manager = config::get_config();
+    let dbus = service::claim_bus_name()
+        .await
+        .map(|conn| dbus_api::start_server(conn, cfg_manager.clone()));
+    let mut mprisence = Mprisence::new(dbus)?;
     mprisence.run().await?;
     Ok(())
 }
@@ -42,6 +45,7 @@ pub struct Mprisence {
     artwork_ready: Arc<Notify>,
     config_rx: config::ConfigChangeReceiver,
     config: Arc<ConfigManager>,
+    dbus: Option<dbus_api::DbusHandle>,
 }
 
 #[derive(Clone, Debug)]
@@ -51,7 +55,7 @@ struct DedupSelection {
 }
 
 impl Mprisence {
-    pub fn new() -> Result<Self, MprisenceError> {
+    pub fn new(dbus: Option<dbus_api::DbusHandle>) -> Result<Self, MprisenceError> {
         info!("Initializing service components");
 
         let config = get_config();
@@ -71,7 +75,23 @@ impl Mprisence {
             artwork_ready: Arc::new(Notify::new()),
             config_rx: config.subscribe(),
             config,
+            dbus,
         })
+    }
+
+    fn sync_dbus_state(&self, discord_connected: bool) {
+        if let Some(dbus) = &self.dbus {
+            let published: Vec<_> = self
+                .media_players
+                .values()
+                .filter_map(Presence::published_activity)
+                .collect();
+            let preview_ctx = self
+                .media_players
+                .values()
+                .find_map(Presence::current_render_context);
+            dbus.update_state(discord_connected, published, preview_ctx);
+        }
     }
 
     async fn handle_config_change(&mut self) -> Result<(), MprisenceError> {
@@ -159,6 +179,7 @@ impl Mprisence {
         if !discord_running {
             trace!("Discord is not running, destroying all Discord clients");
             self.destroy_discord_clients();
+            self.sync_dbus_state(false);
             return Ok(());
         }
         if self.has_changed_discord_socket() {
@@ -173,6 +194,28 @@ impl Mprisence {
             player::listing::select_active_players(&cfg).map_err(MprisenceError::Discovery)?;
         for warning in selected.warnings {
             warn!("Skipping MPRIS player after discovery failure: {}", warning);
+        }
+        if let Some(dbus) = &self.dbus {
+            let mut sig_parts: Vec<String> = selected
+                .shown
+                .values()
+                .flatten()
+                .map(|p| format!("s:{}", p.bus_name()))
+                .chain(
+                    selected
+                        .hidden
+                        .iter()
+                        .map(|p| format!("h:{}", p.bus_name())),
+                )
+                .chain(
+                    selected
+                        .suppressed
+                        .iter()
+                        .map(|p| format!("x:{}", p.bus_name())),
+                )
+                .collect();
+            sig_parts.sort_unstable();
+            dbus.update_players_signature(sig_parts.join(","));
         }
         let candidates = selected.shown;
 
@@ -392,6 +435,7 @@ impl Mprisence {
         self.dedup_selection.retain(|norm_id, _| {
             current_norm_ids.contains(norm_id) && duplicate_norm_ids.contains(norm_id)
         });
+        self.sync_dbus_state(discord_running);
 
         Ok(())
     }
@@ -416,12 +460,14 @@ impl Mprisence {
                 warn!("Failed to publish resolved activity: {}", err);
             }
         }
+        self.sync_dbus_state(discord::is_discord_running());
     }
 
     async fn run_polling(&mut self) -> Result<(), MprisenceError> {
         let mut interval = tokio::time::interval(Duration::from_millis(self.config.interval()));
         let mut cache_cleanup_interval = tokio::time::interval(Duration::from_secs(6 * 60 * 60));
-        let shutdown = shutdown_signal();
+        let mut shutdown_handle = ShutdownHandle::new();
+        let shutdown = shutdown_handle.wait();
         tokio::pin!(shutdown);
 
         loop {
@@ -429,6 +475,7 @@ impl Mprisence {
                 _ = &mut shutdown => {
                     info!("Shutting down mprisence");
                     self.destroy_discord_clients();
+                    self.sync_dbus_state(false);
                     break;
                 }
                 _ = self.artwork_ready.notified() => self.publish_ready_artwork().await,
@@ -459,9 +506,16 @@ impl Mprisence {
                             } else if let Err(e) = self.update().await {
                                 error!("Failed to refresh players after config reload: {}", e);
                             }
+                            if let Some(dbus) = &self.dbus {
+                                dbus.update_config_error(None);
+                            }
                         },
                         config::ConfigChange::Error(e) => {
                             error!("Configuration error: {}", e);
+                            if let Some(dbus) = &self.dbus {
+                                let info = self.config.last_error().unwrap_or((e, None));
+                                dbus.update_config_error(Some(info));
+                            }
                         }
                     }
                 },
@@ -482,6 +536,10 @@ impl Mprisence {
             tokio::time::interval(Duration::from_millis(self.config.fallback_poll_interval()));
         let mut cache_cleanup_interval = tokio::time::interval(Duration::from_secs(6 * 60 * 60));
 
+        // Install SIGTERM handler before initial discovery so a stop during startup
+        // still clears Discord activity and exits cleanly.
+        let mut shutdown_handle = ShutdownHandle::new();
+
         // Prime once so listeners attach to whatever is already running.
         debug!("fallback poll (initial)");
         if let Err(e) = self.update().await {
@@ -489,7 +547,7 @@ impl Mprisence {
         }
         self.ensure_listeners(&event_tx);
 
-        let shutdown = shutdown_signal();
+        let shutdown = shutdown_handle.wait();
         tokio::pin!(shutdown);
 
         loop {
@@ -497,6 +555,7 @@ impl Mprisence {
                 _ = &mut shutdown => {
                     info!("Shutting down mprisence");
                     self.destroy_discord_clients();
+                    self.sync_dbus_state(false);
                     break;
                 }
                 _ = self.artwork_ready.notified() => self.publish_ready_artwork().await,
@@ -547,9 +606,16 @@ impl Mprisence {
                                 error!("Failed to refresh players after config reload: {}", e);
                             }
                             self.ensure_listeners(&event_tx);
+                            if let Some(dbus) = &self.dbus {
+                                dbus.update_config_error(None);
+                            }
                         },
                         config::ConfigChange::Error(e) => {
                             error!("Configuration error: {}", e);
+                            if let Some(dbus) = &self.dbus {
+                                let info = self.config.last_error().unwrap_or((e, None));
+                                dbus.update_config_error(Some(info));
+                            }
                         }
                     }
                 },
@@ -622,20 +688,34 @@ impl Mprisence {
             // if the player genuinely restarted it will be picked up cleanly.
             self.ensure_listeners(tx);
         }
+        self.sync_dbus_state(discord::is_discord_running());
     }
 }
 
-async fn shutdown_signal() {
+struct ShutdownHandle {
     #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        if let Ok(mut term) = signal(SignalKind::terminate()) {
+    term: Option<tokio::signal::unix::Signal>,
+}
+
+impl ShutdownHandle {
+    fn new() -> Self {
+        #[cfg(unix)]
+        let term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        Self {
+            #[cfg(unix)]
+            term,
+        }
+    }
+
+    async fn wait(&mut self) {
+        #[cfg(unix)]
+        if let Some(term) = self.term.as_mut() {
             tokio::select! {
                 _ = term.recv() => {}
                 _ = tokio::signal::ctrl_c() => {}
             }
             return;
         }
+        let _ = tokio::signal::ctrl_c().await;
     }
-    let _ = tokio::signal::ctrl_c().await;
 }

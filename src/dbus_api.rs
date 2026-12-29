@@ -1,0 +1,669 @@
+use std::{
+    fs,
+    path::Path,
+    sync::{mpsc, Arc},
+    thread,
+};
+
+use dbus::{
+    channel::{MatchingReceiver, Sender},
+    nonblock::SyncConnection,
+    strings::{Interface, Member, Path as DbusPath},
+    Message,
+};
+use dbus_crossroads::{Crossroads, MethodErr};
+use parking_lot::Mutex;
+use serde::Serialize;
+use tokio::sync::oneshot;
+
+use crate::{
+    config::{
+        backup::{self, RestoreUndo},
+        config_error_with_line,
+        edit::config_path,
+        load_config_from_file, settings, ConfigManager,
+    },
+    player::listing::discover_players,
+    players,
+    presence::PublishedActivity,
+    template::{self, RenderContext},
+};
+
+pub const OBJECT_PATH: &str = "/io/github/lazykern/mprisence";
+/// Session D-Bus interface for `mprisenced`.
+/// `Changed("players")` reports changes to the set of running players or their
+/// shown/hidden/blocked state; track titles are not covered by it.
+pub const INTERFACE_NAME: &str = "io.github.lazykern.mprisence1";
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ActivitySnapshot {
+    pub player_name: String,
+    pub activity_type: String,
+    pub details: String,
+    pub state: String,
+    pub large_text: String,
+    pub small_text: String,
+    pub cover_url: Option<String>,
+    pub position_ms: Option<u64>,
+    pub duration_ms: Option<u64>,
+    pub playback_state: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct StateOutput {
+    format: u8,
+    version: &'static str,
+    config_path: String,
+    config_error: Option<String>,
+    config_error_line: Option<usize>,
+    config_writable: bool,
+    last_backup_path: Option<String>,
+    restore_undo_available: bool,
+    discord_connected: bool,
+    activities: Vec<ActivitySnapshot>,
+}
+
+struct SharedState {
+    config_path: String,
+    config_error: Option<String>,
+    config_error_line: Option<usize>,
+    last_backup_path: Option<String>,
+    restore_undo: Option<RestoreUndo>,
+    discord_connected: bool,
+    published: Vec<PublishedActivity>,
+    last_state_sig: String,
+    last_players_sig: Option<String>,
+    preview_context: Option<RenderContext>,
+}
+
+enum WriteOp {
+    SetSetting(Vec<String>, String),
+    SetSettings(Vec<(Vec<String>, String)>),
+    ResetSetting(Vec<String>),
+    RemoveEntry(String, String),
+    BackupConfig,
+    RestoreDefaults,
+    UndoRestoreDefaults,
+    SetPlayerShown(String, bool),
+    AllowAndShowPlayer(String),
+    AddPlayer(String, String, String, Option<String>, Option<String>),
+}
+
+#[derive(Clone)]
+pub struct DbusHandle {
+    conn: Arc<SyncConnection>,
+    shared: Arc<Mutex<SharedState>>,
+}
+
+pub fn config_is_writable(path: &Path) -> bool {
+    let target = if fs::symlink_metadata(path).is_ok() {
+        match fs::canonicalize(path) {
+            Ok(p) => p,
+            Err(_) => return false,
+        }
+    } else {
+        path.to_path_buf()
+    };
+    if target.exists() && !fs::metadata(&target).is_ok_and(|m| !m.permissions().readonly()) {
+        return false;
+    }
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    if parent.exists() {
+        fs::metadata(parent).is_ok_and(|m| !m.permissions().readonly())
+    } else {
+        parent
+            .ancestors()
+            .find(|p| p.exists())
+            .is_some_and(|p| fs::metadata(p).is_ok_and(|m| !m.permissions().readonly()))
+    }
+}
+
+fn activity_from_published(p: &PublishedActivity, live_position: bool) -> ActivitySnapshot {
+    let mut position_ms = p.position_base_ms;
+    if live_position {
+        if let (Some(base), Some(at)) = (p.position_base_ms, p.position_at) {
+            if p.playback_state == "playing" {
+                let advanced = base.saturating_add(at.elapsed().as_millis() as u64);
+                position_ms = Some(p.duration_ms.map_or(advanced, |d| advanced.min(d)));
+            }
+        }
+    }
+    ActivitySnapshot {
+        player_name: p.player_name.clone(),
+        activity_type: p.activity_type.clone(),
+        details: p.details.clone(),
+        state: p.state.clone(),
+        large_text: p.large_text.clone(),
+        small_text: p.small_text.clone(),
+        cover_url: p.cover_url.clone(),
+        position_ms,
+        duration_ms: p.duration_ms,
+        playback_state: p.playback_state.clone(),
+    }
+}
+
+fn build_state_output(shared: &SharedState, live_position: bool) -> StateOutput {
+    let path = Path::new(&shared.config_path);
+    let restore_undo_available = shared
+        .restore_undo
+        .as_ref()
+        .is_some_and(|u| backup::can_undo_restore(path, u));
+    StateOutput {
+        format: 1,
+        version: env!("CARGO_PKG_VERSION"),
+        config_path: shared.config_path.clone(),
+        config_error: shared.config_error.clone(),
+        config_error_line: shared.config_error_line,
+        config_writable: config_is_writable(path),
+        last_backup_path: shared.last_backup_path.clone(),
+        restore_undo_available,
+        discord_connected: shared.discord_connected,
+        activities: shared
+            .published
+            .iter()
+            .map(|p| activity_from_published(p, live_position))
+            .collect(),
+    }
+}
+
+fn json_err(err: String) -> MethodErr {
+    MethodErr::failed(&err)
+}
+
+fn ok_json() -> String {
+    r#"{"format":1,"ok":true}"#.to_string()
+}
+
+fn to_json<T: Serialize>(value: &T) -> Result<String, String> {
+    serde_json::to_string(value).map_err(|e| e.to_string())
+}
+
+fn opt_non_empty(s: String) -> Option<String> {
+    let t = s.trim();
+    (!t.is_empty()).then(|| t.to_string())
+}
+
+async fn wait_worker(
+    rx: oneshot::Receiver<Result<String, String>>,
+    stopped_msg: &'static str,
+) -> Result<(String,), MethodErr> {
+    rx.await
+        .map_err(|_| json_err(stopped_msg.to_string()))
+        .and_then(|r| r.map(|j| (j,)).map_err(json_err))
+}
+
+macro_rules! async_write_method {
+    ($b:expr, $tx:expr, $name:expr, $in_args:expr, $ty:ty, |$args:pat_param| $op:expr) => {{
+        let wtx = $tx.clone();
+        $b.method_with_cr_async($name, $in_args, ("json",), move |mut ctx, _, $args: $ty| {
+            let (tx, rx) = oneshot::channel();
+            let send_res = wtx.send(($op, tx));
+            async move {
+                if send_res.is_err() {
+                    return ctx.reply(Err(json_err("Write worker stopped.".to_string())));
+                }
+                ctx.reply(wait_worker(rx, "Write worker stopped.").await)
+            }
+        });
+    }};
+}
+
+#[derive(Serialize)]
+struct AddPlayerReply {
+    format: u8,
+    key: String,
+    id: String,
+    created: bool,
+    already_exists: bool,
+    message: String,
+}
+
+#[derive(Serialize)]
+struct SetShownReply {
+    format: u8,
+    key: String,
+    id: String,
+    message: String,
+}
+
+#[derive(Serialize)]
+struct AllowAndShowReply {
+    format: u8,
+    key: String,
+    id: String,
+    added_rule: Option<String>,
+    message: String,
+}
+
+#[derive(Serialize)]
+struct BackupReply {
+    format: u8,
+    backup_path: Option<String>,
+}
+
+#[derive(Serialize)]
+struct RestoreDefaultsReply {
+    format: u8,
+    backup_path: Option<String>,
+    can_undo: bool,
+}
+
+#[derive(Serialize)]
+struct UndoRestoreReply {
+    format: u8,
+    ok: bool,
+    restored_from: Option<String>,
+}
+
+impl DbusHandle {
+    pub fn emit_changed(&self, what: &'static str) {
+        let sig = Message::signal(
+            &DbusPath::from(OBJECT_PATH),
+            &Interface::from(INTERFACE_NAME),
+            &Member::from("Changed"),
+        )
+        .append1(what);
+        let _ = self.conn.send(sig);
+    }
+
+    pub fn update_state(
+        &self,
+        discord_connected: bool,
+        published: Vec<PublishedActivity>,
+        preview_context: Option<RenderContext>,
+    ) {
+        let emit = {
+            let mut st = self.shared.lock();
+            st.discord_connected = discord_connected;
+            st.published = published;
+            st.preview_context = preview_context;
+            let sig = serde_json::to_string(&build_state_output(&st, false)).unwrap_or_default();
+            if sig != st.last_state_sig {
+                st.last_state_sig = sig;
+                true
+            } else {
+                false
+            }
+        };
+        if emit {
+            self.emit_changed("state");
+        }
+    }
+
+    pub fn update_config_error(&self, err: Option<(String, Option<usize>)>) {
+        let is_clear = err.is_none();
+        let emit_state = {
+            let mut st = self.shared.lock();
+            match err {
+                Some((msg, line)) => {
+                    st.config_error = Some(msg);
+                    st.config_error_line = line;
+                }
+                None => {
+                    st.config_error = None;
+                    st.config_error_line = None;
+                }
+            }
+            let sig = serde_json::to_string(&build_state_output(&st, false)).unwrap_or_default();
+            if sig != st.last_state_sig {
+                st.last_state_sig = sig;
+                true
+            } else {
+                false
+            }
+        };
+        if emit_state {
+            self.emit_changed("state");
+        }
+        if is_clear {
+            self.emit_changed("settings");
+        }
+    }
+
+    pub fn update_players_signature(&self, sig: String) {
+        let emit = {
+            let mut st = self.shared.lock();
+            if st.last_players_sig.as_deref() != Some(sig.as_str()) {
+                st.last_players_sig = Some(sig);
+                true
+            } else {
+                false
+            }
+        };
+        if emit {
+            self.emit_changed("players");
+        }
+    }
+}
+
+pub fn start_server(conn: Arc<SyncConnection>, cfg_manager: Arc<ConfigManager>) -> DbusHandle {
+    let path = config_path();
+    let mut initial = SharedState {
+        config_path: path.display().to_string(),
+        config_error: None,
+        config_error_line: None,
+        last_backup_path: None,
+        restore_undo: None,
+        discord_connected: false,
+        published: Vec::new(),
+        last_state_sig: String::new(),
+        last_players_sig: None,
+        preview_context: None,
+    };
+    initial.last_state_sig =
+        serde_json::to_string(&build_state_output(&initial, false)).unwrap_or_default();
+
+    let shared = Arc::new(Mutex::new(initial));
+    let handle = DbusHandle {
+        conn: conn.clone(),
+        shared: shared.clone(),
+    };
+
+    let (players_tx, players_rx) = mpsc::channel::<oneshot::Sender<Result<String, String>>>();
+    let cfg_players = cfg_manager.clone();
+    let _ = thread::Builder::new()
+        .name("mprisence-dbus-players".to_string())
+        .spawn(move || {
+            while let Ok(reply) = players_rx.recv() {
+                let res = (|| -> Result<String, String> {
+                    let p = config_path();
+                    let (cfg, config_error, config_error_line) = match load_config_from_file(&p) {
+                        Ok(c) => (c, None, None),
+                        Err(err) => {
+                            let (msg, line) = config_error_with_line(&p, &err);
+                            (cfg_players.snapshot(), Some(msg), line)
+                        }
+                    };
+                    let (entries, _) = discover_players(&cfg)?;
+                    let out = players::PlayersOutput {
+                        format: 1,
+                        players: players::list_players_with_builtins(&cfg, &entries),
+                        config_error,
+                        config_error_line,
+                    };
+                    to_json(&out)
+                })();
+                let _ = reply.send(res);
+            }
+        });
+
+    let (writes_tx, writes_rx) =
+        mpsc::channel::<(WriteOp, oneshot::Sender<Result<String, String>>)>();
+    let shared_writes = shared.clone();
+    let _ = thread::Builder::new()
+        .name("mprisence-dbus-writes".to_string())
+        .spawn(move || {
+            while let Ok((op, reply)) = writes_rx.recv() {
+                let res = match op {
+                    WriteOp::SetSetting(path, value) => {
+                        settings::set_setting(&config_path(), &path, &value).map(|_| ok_json())
+                    }
+                    WriteOp::SetSettings(changes) => {
+                        settings::set_settings(&config_path(), &changes).map(|_| ok_json())
+                    }
+                    WriteOp::ResetSetting(path) => {
+                        settings::reset_setting(&config_path(), &path).map(|_| ok_json())
+                    }
+                    WriteOp::RemoveEntry(kind, key) => {
+                        players::remove_entry(&kind, &key).map(|_| ok_json())
+                    }
+                    WriteOp::BackupConfig => backup::backup_config(&config_path()).and_then(|p| {
+                        let backup_path = p.map(|x| x.display().to_string());
+                        if backup_path.is_some() {
+                            shared_writes.lock().last_backup_path = backup_path.clone();
+                        }
+                        to_json(&BackupReply {
+                            format: 1,
+                            backup_path,
+                        })
+                    }),
+                    WriteOp::RestoreDefaults => {
+                        backup::restore_defaults(&config_path()).and_then(|outcome| {
+                            let backup_path = outcome.backup_path.map(|x| x.display().to_string());
+                            {
+                                let mut st = shared_writes.lock();
+                                if backup_path.is_some() {
+                                    st.last_backup_path = backup_path.clone();
+                                }
+                                st.restore_undo = Some(outcome.undo);
+                            }
+                            to_json(&RestoreDefaultsReply {
+                                format: 1,
+                                backup_path,
+                                can_undo: true,
+                            })
+                        })
+                    }
+                    WriteOp::UndoRestoreDefaults => {
+                        let undo = shared_writes.lock().restore_undo.clone();
+                        match undo {
+                            None => Err("No restore to undo.".to_string()),
+                            Some(u) => {
+                                backup::undo_restore_defaults(&config_path(), &u).and_then(|_| {
+                                    shared_writes.lock().restore_undo = None;
+                                    to_json(&UndoRestoreReply {
+                                        format: 1,
+                                        ok: true,
+                                        restored_from: u
+                                            .backup_path
+                                            .map(|p| p.display().to_string()),
+                                    })
+                                })
+                            }
+                        }
+                    }
+                    WriteOp::SetPlayerShown(id, shown) => {
+                        players::set_player_enabled_with_key(&id, shown).and_then(|r| {
+                            to_json(&SetShownReply {
+                                format: 1,
+                                key: r.key,
+                                id: r.id,
+                                message: r.message,
+                            })
+                        })
+                    }
+                    WriteOp::AllowAndShowPlayer(id) => players::allow_and_show_player(&id)
+                        .and_then(|r| {
+                            to_json(&AllowAndShowReply {
+                                format: 1,
+                                key: r.key,
+                                id: r.id,
+                                added_rule: r.added_rule,
+                                message: r.message,
+                            })
+                        }),
+                    WriteOp::AddPlayer(name, kind, target, icon, app_id) => match kind.as_str() {
+                        "player" => players::add_source_with_details(
+                            &name,
+                            Some(&target),
+                            None,
+                            icon.as_deref(),
+                            app_id.as_deref(),
+                        ),
+                        "website" => players::add_source_with_details(
+                            &name,
+                            None,
+                            Some(&target),
+                            icon.as_deref(),
+                            app_id.as_deref(),
+                        ),
+                        _ => Err("Kind must be 'player' or 'website'.".to_string()),
+                    }
+                    .and_then(|r| {
+                        to_json(&AddPlayerReply {
+                            format: 1,
+                            key: r.key,
+                            id: r.id,
+                            created: r.created,
+                            already_exists: r.already_exists,
+                            message: r.message,
+                        })
+                    }),
+                };
+                let _ = reply.send(res);
+            }
+        });
+
+    let mut cr = Crossroads::new();
+    cr.set_async_support(Some((
+        conn.clone(),
+        Box::new(|x| {
+            tokio::spawn(x);
+        }),
+    )));
+
+    let iface = cr.register(INTERFACE_NAME, |b| {
+        b.signal::<(String,), _>("Changed", ("what",));
+
+        let st = shared.clone();
+        b.method("GetState", (), ("json",), move |_, _, (): ()| {
+            let guard = st.lock();
+            let json = to_json(&build_state_output(&guard, true)).map_err(json_err)?;
+            Ok((json,))
+        });
+
+        let ptx = players_tx;
+        b.method_with_cr_async("GetPlayers", (), ("json",), move |mut ctx, _, (): ()| {
+            let (tx, rx) = oneshot::channel();
+            let send_res = ptx.send(tx);
+            async move {
+                if send_res.is_err() {
+                    return ctx.reply(Err(json_err("Player worker stopped.".to_string())));
+                }
+                let res = rx
+                    .await
+                    .map_err(|_| json_err("Player worker stopped.".to_string()))
+                    .and_then(|r| r.map(|j| (j,)).map_err(json_err));
+                ctx.reply(res)
+            }
+        });
+
+        let cfg_get = cfg_manager.clone();
+        b.method("GetSettings", (), ("json",), move |_, _, (): ()| {
+            let fallback = cfg_get.snapshot();
+            let out = settings::get_settings_with_fallback(&config_path(), &fallback)
+                .map_err(json_err)?;
+            let json = to_json(&out).map_err(json_err)?;
+            Ok((json,))
+        });
+
+        async_write_method!(
+            b,
+            writes_tx,
+            "SetSetting",
+            ("path", "value"),
+            (Vec<String>, String),
+            |(path, value)| WriteOp::SetSetting(path, value)
+        );
+        async_write_method!(
+            b,
+            writes_tx,
+            "SetSettings",
+            ("changes",),
+            (Vec<(Vec<String>, String)>,),
+            |(changes,)| WriteOp::SetSettings(changes)
+        );
+        async_write_method!(
+            b,
+            writes_tx,
+            "ResetSetting",
+            ("path",),
+            (Vec<String>,),
+            |(path,)| WriteOp::ResetSetting(path)
+        );
+        async_write_method!(b, writes_tx, "BackupConfig", (), (), |()| {
+            WriteOp::BackupConfig
+        });
+        async_write_method!(b, writes_tx, "RestoreDefaults", (), (), |()| {
+            WriteOp::RestoreDefaults
+        });
+        async_write_method!(b, writes_tx, "UndoRestoreDefaults", (), (), |()| {
+            WriteOp::UndoRestoreDefaults
+        });
+        async_write_method!(
+            b,
+            writes_tx,
+            "SetPlayerShown",
+            ("id", "shown"),
+            (String, bool),
+            |(id, shown)| WriteOp::SetPlayerShown(id, shown)
+        );
+        async_write_method!(
+            b,
+            writes_tx,
+            "AllowAndShowPlayer",
+            ("id",),
+            (String,),
+            |(id,)| WriteOp::AllowAndShowPlayer(id)
+        );
+        async_write_method!(
+            b,
+            writes_tx,
+            "AddPlayer",
+            ("name", "kind", "target"),
+            (String, String, String),
+            |(name, kind, target)| WriteOp::AddPlayer(name, kind, target, None, None)
+        );
+        async_write_method!(
+            b,
+            writes_tx,
+            "AddPlayerWithDetails",
+            ("name", "kind", "target", "icon", "app_id"),
+            (String, String, String, String, String),
+            |(name, kind, target, icon, app_id)| {
+                WriteOp::AddPlayer(
+                    name,
+                    kind,
+                    target,
+                    opt_non_empty(icon),
+                    opt_non_empty(app_id),
+                )
+            }
+        );
+        async_write_method!(
+            b,
+            writes_tx,
+            "RemoveEntry",
+            ("kind", "key"),
+            (String, String),
+            |(kind, key)| WriteOp::RemoveEntry(kind, key)
+        );
+
+        let st_prev = shared.clone();
+        b.method(
+            "PreviewText",
+            ("lines",),
+            ("json",),
+            move |_, _, (lines,): (Vec<String>,)| {
+                let ctx = st_prev
+                    .lock()
+                    .preview_context
+                    .clone()
+                    .unwrap_or_else(template::sample_context);
+                #[derive(Serialize)]
+                struct Out {
+                    format: u8,
+                    lines: Vec<template::PreviewLine>,
+                }
+                let out = Out {
+                    format: 1,
+                    lines: template::render_preview_lines(&lines, &ctx),
+                };
+                let json = to_json(&out).map_err(json_err)?;
+                Ok((json,))
+            },
+        );
+    });
+
+    cr.insert(OBJECT_PATH, &[iface], ());
+    let cr = Mutex::new(cr);
+    conn.start_receive(
+        dbus::message::MatchRule::new_method_call(),
+        Box::new(move |msg, conn| {
+            let _ = cr.lock().handle_message(msg, conn);
+            true
+        }),
+    );
+
+    handle
+}
