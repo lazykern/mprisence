@@ -250,30 +250,50 @@ async function injectIntoOpenTabs(): Promise<boolean> {
 
   try {
     const tabs = await chrome.tabs.query({ url: ["http://*/*", "https://*/*"] });
+    let attempted = 0;
+    let succeeded = 0;
     for (const tab of tabs) {
       if (tab.id === undefined || isSupportedTabUrl(tab.url)) continue;
-      await chrome.scripting
-        .executeScript({
+      attempted += 1;
+      let tabOk = true;
+      try {
+        await chrome.scripting.executeScript({
           target: { tabId: tab.id },
           files: ["content.js"],
-        })
-        .catch(() => undefined);
-      await chrome.scripting
-        .executeScript({
+        });
+      } catch {
+        tabOk = false;
+      }
+      try {
+        await chrome.scripting.executeScript({
           target: { tabId: tab.id },
           files: ["page-world.js"],
           world: "MAIN",
-        })
-        .catch(() => undefined);
+        });
+      } catch {
+        tabOk = false;
+      }
+      if (tabOk) succeeded += 1;
     }
-    return true;
+    return attempted === 0 || succeeded > 0;
   } catch (e: any) {
     console.warn("[mprisence] open-tab injection failed:", e?.message ?? e);
     return false;
   }
 }
 
-async function syncGenericRegistration(): Promise<boolean> {
+let genericSyncChain: Promise<boolean> = Promise.resolve(false);
+
+function syncGenericRegistration(): Promise<boolean> {
+  const run = genericSyncChain.then(
+    () => syncGenericRegistrationOnce(),
+    () => syncGenericRegistrationOnce()
+  );
+  genericSyncChain = run;
+  return run;
+}
+
+async function syncGenericRegistrationOnce(): Promise<boolean> {
   if (!chrome.scripting?.registerContentScripts) return false; // unsupported browser
   const enabled =
     (await chrome.storage.local.get("genericEnabled")).genericEnabled === true;
