@@ -26,6 +26,10 @@
 - Add `--login-only` to `mprisence autostart enable` and `disable` to change
   login start without starting or stopping the running process.
 
+### Fixed
+
+- Resetting a setting or removing an entry keeps your comments in `config.toml`.
+
 ## [1.11.1] - 2026-12-29
 
 ### Fixed

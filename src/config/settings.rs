@@ -7,7 +7,10 @@ use toml_edit::{Array, DocumentMut, Item, Table, TableLike};
 use crate::{
     config::{
         config_error_with_line,
-        edit::{edit_config_atomic, load_config_fresh, replace_value_keeping_decor},
+        edit::{
+            edit_config_atomic, load_config_fresh, remove_keeping_comments,
+            replace_value_keeping_decor, Removal,
+        },
         load_config_from_file, load_default_config,
         schema::{
             validate_pattern, Config, PlayerConfigLayer, WebPlayerConfigLayer,
@@ -601,47 +604,15 @@ fn resolve_map_key_like(table: &dyn TableLike, idx: usize, path: &[String]) -> S
     }
 }
 
-fn file_header_comment(doc: &DocumentMut) -> Option<String> {
-    let raw = doc.to_string();
-    let end = raw.find("\n\n")? + 2;
-    let head = &raw[..end];
-    (head.contains('#')
-        && head
-            .lines()
-            .all(|l| l.trim().is_empty() || l.trim_start().starts_with('#')))
-    .then(|| head.to_string())
-}
-
-fn remove_path_and_prune(doc: &mut DocumentMut, path: &[String]) {
-    let header = file_header_comment(doc);
-    fn inner(table: &mut dyn TableLike, path: &[String], idx: usize) {
-        let key = resolve_map_key_like(table, idx, path);
-        if idx + 1 == path.len() {
-            table.remove(&key);
-            return;
-        }
-        let is_empty = match table.get_mut(&key).and_then(Item::as_table_like_mut) {
-            Some(child) => {
-                inner(child, path, idx + 1);
-                child.is_empty()
-            }
-            None => false,
-        };
-        if is_empty {
-            table.remove(&key);
-        }
+fn remove_path_and_prune(doc: &mut DocumentMut, path: &[String]) -> Result<(), String> {
+    let mut table: Option<&dyn TableLike> = Some(doc.as_table());
+    let mut keys = Vec::with_capacity(path.len());
+    for idx in 0..path.len() {
+        let key = table.map_or_else(|| path[idx].clone(), |t| resolve_map_key_like(t, idx, path));
+        table = table.and_then(|t| t.get(&key)?.as_table_like());
+        keys.push(key);
     }
-    inner(doc.as_table_mut(), path, 0);
-    if let Some(hdr) = header {
-        let rest = doc.to_string();
-        if !rest.contains(&hdr) {
-            if rest.trim().is_empty() {
-                doc.set_trailing(hdr);
-            } else if let Ok(rebuilt) = format!("{hdr}{rest}").parse::<DocumentMut>() {
-                *doc = rebuilt;
-            }
-        }
-    }
+    remove_keeping_comments(doc, &keys, Removal::Setting)
 }
 
 enum PreparedChange {
@@ -671,10 +642,7 @@ fn prepare_setting(
 
 fn apply_prepared_change(doc: &mut DocumentMut, change: PreparedChange) -> Result<(), String> {
     match change {
-        PreparedChange::Reset(path) => {
-            remove_path_and_prune(doc, &path);
-            Ok(())
-        }
+        PreparedChange::Reset(path) => remove_path_and_prune(doc, &path),
         PreparedChange::Set(path, item) => {
             let mut table: &mut dyn TableLike = doc.as_table_mut();
             for (idx, _) in path[..path.len() - 1].iter().enumerate() {
@@ -741,10 +709,7 @@ pub fn set_settings(cfg_path: &Path, changes: &[(Vec<String>, String)]) -> Resul
 pub fn reset_setting(cfg_path: &Path, path: &[String]) -> Result<(), String> {
     let defaults = load_default_config().map_err(|e| e.to_string())?;
     validate_path(path, &defaults)?;
-    edit_config_atomic(cfg_path, |doc| {
-        remove_path_and_prune(doc, path);
-        Ok(())
-    })
+    edit_config_atomic(cfg_path, |doc| remove_path_and_prune(doc, path))
 }
 
 #[cfg(test)]
@@ -900,7 +865,200 @@ mod tests {
         remove_path_and_prune(
             &mut doc,
             &["cover".into(), "provider".into(), "provider".into()],
-        );
+        )
+        .unwrap();
         assert!(doc.to_string().contains("# keep this comment"), "{doc:?}");
+    }
+
+    fn temp_config(text: &str) -> (TempDir, std::path::PathBuf) {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("mprisence-reset-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, text).unwrap();
+        (TempDir(dir), path)
+    }
+
+    struct TempDir(std::path::PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn path_of(dotted: &str) -> Vec<String> {
+        dotted.split('.').map(String::from).collect()
+    }
+
+    fn reset_text(text: &str, dotted: &str) -> String {
+        let (_dir, path) = temp_config(text);
+        reset_setting(&path, &path_of(dotted)).unwrap();
+        std::fs::read_to_string(&path).unwrap()
+    }
+
+    #[test]
+    fn reset_takes_only_the_line_of_its_key() {
+        for (before, key, after) in [
+            (
+                "# top\ninterval = 5 # mine\n# about events\nevent_driven = false # keep\n",
+                "interval",
+                "# top\n# about events\nevent_driven = false # keep\n",
+            ),
+            (
+                "interval = 5\n# above\nevent_driven = false # gone\n# below\n",
+                "event_driven",
+                "interval = 5\n# above\n# below\n",
+            ),
+            (
+                "interval = 5\n\n# the player\n[player.vlc] # header\n# inside\nignore = true\n# after\n\n[time]\nshow = false\n",
+                "player.vlc.ignore",
+                "interval = 5\n\n# the player\n# inside\n# after\n\n[time]\nshow = false\n",
+            ),
+            (
+                "[player.vlc]\n# one\nignore = true\n# two\nshow_icon = true\n",
+                "player.vlc.show_icon",
+                "[player.vlc]\n# one\nignore = true\n# two\n",
+            ),
+            (
+                "[player]\nvlc = { ignore = true, show_icon = true } # v\n",
+                "player.vlc.show_icon",
+                "[player]\nvlc = { ignore = true } # v\n",
+            ),
+            (
+                "[player]\n# v\nvlc = { ignore = true } # gone\n# end\n",
+                "player.vlc.ignore",
+                "# v\n# end\n",
+            ),
+            (
+                "# a\nplayer.vlc.ignore = true # b\n# c\n",
+                "player.vlc.ignore",
+                "# a\n# c\n",
+            ),
+        ] {
+            assert_eq!(reset_text(before, key), after, "{before:?} {key}");
+        }
+    }
+
+    #[test]
+    fn a_header_the_user_wrote_stays() {
+        use crate::config::edit::{remove_source_entry, SourceKind};
+        let (_dir, path) =
+            temp_config("[player]\n[player.mine]\nignore = true\n[player.other]\nignore = true\n");
+        remove_source_entry(&path, SourceKind::Player, "mine").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "[player]\n[player.other]\nignore = true\n"
+        );
+        assert_eq!(
+            reset_text(
+                "[cover] # my covers\nartwork_timeout_ms = 900\n[cover.cache]\nttl_hours = 4\n",
+                "cover.artwork_timeout_ms"
+            ),
+            "[cover] # my covers\n[cover.cache]\nttl_hours = 4\n"
+        );
+    }
+
+    #[test]
+    fn comments_at_the_end_of_a_removed_entry_go_with_it() {
+        use crate::config::edit::{remove_source_entry, SourceKind};
+        for (before, after) in [
+            (
+                "[player.mine]\nignore = true\n# icon = \"x\"\n\n[time]\n",
+                "\n[time]\n",
+            ),
+            (
+                "[player.mine]\n# only\n# comments\n\n[time]\n",
+                "\n[time]\n",
+            ),
+            (
+                "[time]\n\n[player.mine]\nignore = true\n# last\n",
+                "[time]\n",
+            ),
+            (
+                "[player.mine]\nignore = true\n# about time\n[time]\n",
+                "# about time\n[time]\n",
+            ),
+        ] {
+            let (_dir, path) = temp_config(before);
+            remove_source_entry(&path, SourceKind::Player, "mine").unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), after, "{before:?}");
+        }
+    }
+
+    #[test]
+    fn entries_made_of_subtables_or_dotted_keys_go_whole() {
+        use crate::config::edit::{remove_source_entry, SourceKind};
+        for (before, after) in [
+            (
+                "[player.mine]\nignore = true\n# in\nextra.a = 1\n\n# next\n[time]\n",
+                "\n# next\n[time]\n",
+            ),
+            (
+                "[player]\n# keep\nmine.ignore = true\nother.ignore = true\n",
+                "[player]\n# keep\nother.ignore = true\n",
+            ),
+            (
+                "player = { mine = { ignore = true }, other = {} }\n",
+                "player = { other = {} }\n",
+            ),
+        ] {
+            let (_dir, path) = temp_config(before);
+            remove_source_entry(&path, SourceKind::Player, "mine").unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), after, "{before:?}");
+        }
+    }
+
+    #[test]
+    fn set_then_reset_gives_back_the_same_file() {
+        let files = [
+            "",
+            "# only a comment\n",
+            "# header\n\n# more\n",
+            "interval = 5 # mine\n",
+            "# top\n\ninterval = 5\n\n# about vlc\n[player.vlc] # v\nignore = true\n# trailing note\n",
+            "[cover.provider]\nprovider = [] # none\n\n# end\n",
+            "[player.mpv]\nignore = true\n\n",
+            "[cover]\nfile_names = [\"a\"]\n\n[cover.cache]\nttl_hours = 4\n",
+            "[player]\nvlc = { ignore = true } # v\nmpv = {ignore = true}\n",
+        ];
+        let changes = [
+            ("event_driven", "false"),
+            ("player.vlc.show_icon", "true"),
+            ("web_player.deezer.match_patterns", "[\"a.example\"]"),
+            ("cover.artwork_timeout_ms", "900"),
+            ("cover.provider.imgbb.expiration", "60"),
+        ];
+        for file in files {
+            for (key, value) in changes {
+                let (_dir, path) = temp_config(file);
+                set_setting(&path, &path_of(key), value).unwrap();
+                reset_setting(&path, &path_of(key)).unwrap();
+                assert_eq!(
+                    std::fs::read_to_string(&path).unwrap(),
+                    file,
+                    "{file:?} {key}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn removing_an_entry_keeps_the_comments_around_it() {
+        use crate::config::edit::{remove_source_entry, SourceKind};
+        let (_dir, path) = temp_config(
+            "interval = 5\n\n# about mine\n[player.mine] # h\n# inside\nignore = true # i\n# after mine\n\n[player.other]\n# o\nignore = true\n",
+        );
+        remove_source_entry(&path, SourceKind::Player, "mine").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "interval = 5\n\n# about mine\n\n[player.other]\n# o\nignore = true\n"
+        );
+        remove_source_entry(&path, SourceKind::Player, "other").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "interval = 5\n\n# about mine\n"
+        );
     }
 }

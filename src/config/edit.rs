@@ -3,10 +3,11 @@ use std::{
     collections::HashSet,
     fs::{self, File, OpenOptions, TryLockError},
     io::Write,
+    ops::Range,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use toml_edit::{Array, DocumentMut, Item, Table, TableLike};
+use toml_edit::{Array, DocumentMut, Item, Key, Table, TableLike};
 use url::Url;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -301,19 +302,208 @@ fn ensure_table_like_mut<'a>(
 pub fn remove_source_entry(path: &Path, kind: SourceKind, key: &str) -> Result<(), String> {
     let target_norm = normalize_player_identity(key);
     edit_config_atomic(path, |doc| {
-        if let Some(section) = doc.get_mut(kind.table_name()).and_then(Item::as_table_mut) {
+        if let Some(section) = doc.get(kind.table_name()).and_then(Item::as_table_like) {
             let existing_key = section
                 .iter()
                 .find(|(k, _)| normalize_player_identity(k) == target_norm)
                 .map(|(k, _)| k.to_string());
             if let Some(existing_key) = existing_key {
-                section.remove(&existing_key);
-            }
-            if section.is_empty() {
-                doc.as_table_mut().remove(kind.table_name());
+                let target = [kind.table_name().to_string(), existing_key];
+                remove_keeping_comments(doc, &target, Removal::Entry)?;
             }
         }
         Ok(())
+    })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Removal {
+    /// A reset takes the lines of the keys and table headers, and nothing else.
+    Setting,
+    /// A removed entry also takes the comments inside it.
+    Entry,
+    /// An emptied table loses its header line only.
+    Header,
+}
+
+/// Removes `path` and any table it leaves empty by cutting their lines out of the text, so
+/// every other line stays as the user wrote it.
+pub(crate) fn remove_keeping_comments(
+    doc: &mut DocumentMut,
+    path: &[String],
+    removal: Removal,
+) -> Result<(), String> {
+    if !cut(doc, path, removal)? {
+        return Ok(());
+    }
+    for depth in (1..path.len()).rev() {
+        let parent = &path[..depth];
+        let Some(item) = lookup(doc.as_item(), parent) else {
+            continue;
+        };
+        let Some(table) = item.as_table_like() else {
+            break;
+        };
+        // A header over nothing but subtables is what setting a key in an implicit table adds.
+        let bare = removal == Removal::Setting
+            && depth + 1 == path.len()
+            && item
+                .as_table()
+                .is_some_and(|t| !t.is_dotted() && !has_comment(t))
+            && table
+                .iter()
+                .all(|(_, child)| child.as_table().is_some_and(|t| !t.is_dotted()));
+        if !table.is_empty() && !bare {
+            break;
+        }
+        cut(doc, parent, Removal::Header)?;
+    }
+    Ok(())
+}
+
+fn has_comment(table: &Table) -> bool {
+    table
+        .decor()
+        .suffix()
+        .and_then(|suffix| suffix.as_str())
+        .is_some_and(|suffix| suffix.contains('#'))
+}
+
+fn lookup<'a>(root: &'a Item, path: &[String]) -> Option<&'a Item> {
+    path.iter()
+        .try_fold(root, |item, key| item.as_table_like()?.get(key))
+}
+
+/// Cuts one item, without looking at its parents. A table that still has subtables keeps
+/// them when only its own header is meant.
+fn cut(doc: &mut DocumentMut, path: &[String], removal: Removal) -> Result<bool, String> {
+    let text = doc.to_string();
+    let parsed = toml_edit::Document::parse(text.as_str()).map_err(|e| e.to_string())?;
+    let (name, parents) = path.split_last().ok_or("Empty setting path.")?;
+    let mut table: &dyn TableLike = parsed.as_table();
+    let mut inline = false;
+    for key in parents {
+        let Some(item) = table.get(key) else {
+            return Ok(false);
+        };
+        inline |= item.is_inline_table();
+        let Some(child) = item.as_table_like() else {
+            return Ok(false);
+        };
+        table = child;
+    }
+    let Some((key, item)) = table.get_key_value(name) else {
+        return Ok(false);
+    };
+    let mut lines = Vec::new();
+    if inline {
+        lines.extend(inline_span(table, name));
+    } else if let Some(table) = item.as_table().filter(|_| removal == Removal::Header) {
+        header_lines(&text, table, &mut lines);
+    } else {
+        item_lines(&text, key, item, removal, &mut lines);
+    }
+    if lines.is_empty() {
+        return Ok(false);
+    }
+    lines.sort_by_key(|range| range.start);
+    let mut rest = text.clone();
+    for range in lines.into_iter().rev() {
+        rest.replace_range(range, "");
+    }
+    *doc = rest
+        .parse()
+        .map_err(|e: toml_edit::TomlError| e.to_string())?;
+    Ok(true)
+}
+
+fn line_start(text: &str, at: usize) -> usize {
+    text[..at].rfind('\n').map_or(0, |i| i + 1)
+}
+
+fn line_end(text: &str, at: usize) -> usize {
+    text[at..].find('\n').map_or(text.len(), |i| at + i + 1)
+}
+
+/// The end of the comments that close an entry. Comments that run into the next header
+/// belong to that one.
+fn past_comments(text: &str, from: usize) -> usize {
+    let mut end = from;
+    for line in text[from..].split_inclusive('\n') {
+        match line.trim_start().chars().next() {
+            Some('#') => end += line.len(),
+            Some('[') => return from,
+            _ => break,
+        }
+    }
+    end
+}
+
+/// The header line of a table, with the blank line that set it apart.
+fn header_lines(text: &str, table: &Table, lines: &mut Vec<Range<usize>>) {
+    if table.is_implicit() || table.is_dotted() {
+        return;
+    }
+    let Some(span) = table.span() else {
+        return;
+    };
+    let mut start = line_start(text, span.start);
+    if start > 0 {
+        let previous = line_start(text, start - 1);
+        if text[previous..start].trim().is_empty() {
+            start = previous;
+        }
+    }
+    lines.push(start..line_end(text, span.start));
+}
+
+fn item_lines(text: &str, key: &Key, item: &Item, removal: Removal, lines: &mut Vec<Range<usize>>) {
+    if let Some(table) = item.as_table() {
+        let first = lines.len();
+        header_lines(text, table, lines);
+        let mut own_end = None;
+        for (name, child) in table.iter() {
+            let Some((key, _)) = table.get_key_value(name) else {
+                continue;
+            };
+            let before = lines.len();
+            item_lines(text, key, child, removal, lines);
+            if child.is_value() || child.as_table().is_some_and(Table::is_dotted) {
+                own_end = own_end.max(lines[before..].iter().map(|range| range.end).max());
+            }
+        }
+        // One range from the header to its last own key takes the comments between them.
+        if removal == Removal::Entry && !table.is_dotted() && !table.is_implicit() {
+            if let Some(header) = lines.get(first).cloned() {
+                let end = past_comments(text, own_end.unwrap_or(header.end));
+                lines[first] = header.start..end;
+                let mut index = 0;
+                lines.retain(|range| {
+                    index += 1;
+                    index <= first + 1 || range.start < header.end || range.end > end
+                });
+            }
+        }
+    } else if let (Some(key), Some(value)) = (key.span(), item.span()) {
+        lines.push(line_start(text, key.start)..line_end(text, value.end));
+    }
+}
+
+/// A key of an inline table with the comma that joins it to its neighbour.
+fn inline_span(table: &dyn TableLike, name: &str) -> Option<Range<usize>> {
+    let spans: Vec<(&str, Range<usize>)> = table
+        .iter()
+        .filter_map(|(key, value)| {
+            let start = table.key(key)?.span()?.start;
+            Some((key, start..value.span()?.end))
+        })
+        .collect();
+    let at = spans.iter().position(|(key, _)| *key == name)?;
+    let own = &spans[at].1;
+    Some(match (at.checked_sub(1), spans.get(at + 1)) {
+        (Some(previous), _) => spans[previous].1.end..own.end,
+        (None, Some((_, next))) => own.start..next.start,
+        (None, None) => own.clone(),
     })
 }
 
