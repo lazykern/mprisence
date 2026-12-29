@@ -414,10 +414,14 @@ impl DiscordClient {
         self.send(payload, 1)
     }
 
-    pub fn clear_activity_tracked(&mut self) -> Result<(), IpcError> {
+    pub fn clear_pending(&mut self) {
         if let Ok(mut state) = self.reply_state.lock() {
             state.clear_pending();
         }
+    }
+
+    pub fn clear_activity_tracked(&mut self) -> Result<(), IpcError> {
+        self.clear_pending();
         self.clear_activity()
     }
 
@@ -584,6 +588,8 @@ impl DiscordClient {
     ) -> Result<(), discord_rich_presence::error::Error> {
         discord_rich_presence::DiscordIpc::set_activity(&mut self.0, activity)
     }
+
+    pub fn clear_pending(&mut self) {}
 
     pub fn clear_activity_tracked(&mut self) -> Result<(), discord_rich_presence::error::Error> {
         discord_rich_presence::DiscordIpc::clear_activity(&mut self.0)

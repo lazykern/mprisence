@@ -1445,20 +1445,18 @@ impl Presence {
 
         if !player_config.allow_streaming && track_url_ref.is_some_and(utils::is_streaming_url) {
             self.artwork.job = None;
+            discord_client.lock().clear_pending();
             info!(
                 "Skipping Discord activity - streaming source blocked for player {}",
                 self.player.identity()
             );
-            discord_client
-                .lock()
-                .clear_activity_tracked()
-                .map_err(|err| {
-                    if !self.error_logged.load(Ordering::Relaxed) {
-                        error!("Failed to clear Discord activity: {}", err);
-                        self.error_logged.store(true, Ordering::Relaxed);
-                    }
-                    DiscordError::ActivityError(err.to_string())
-                })?;
+            discord_client.lock().clear_activity().map_err(|err| {
+                if !self.error_logged.load(Ordering::Relaxed) {
+                    error!("Failed to clear Discord activity: {}", err);
+                    self.error_logged.store(true, Ordering::Relaxed);
+                }
+                DiscordError::ActivityError(err.to_string())
+            })?;
             return Ok(());
         }
         let time_config = self.config.time_config();
@@ -1600,6 +1598,7 @@ impl Presence {
             }
         }
 
+        let player_identity = self.player.identity().to_string();
         if !self.error_logged.load(Ordering::Relaxed) {
             debug!("Updating Discord activity");
             debug!(
@@ -1613,7 +1612,6 @@ impl Presence {
             );
         }
         let details = activity_texts.details.clone();
-        let player_identity = self.player.identity().to_string();
         tokio::task::spawn_blocking(move || {
             if cover_for_push.is_none() || player_config.show_icon {
                 warn_if_invalid_icon(&player_config.icon, &player_identity);
