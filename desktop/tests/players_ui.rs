@@ -147,7 +147,8 @@ impl Page {
 
     fn answer(&mut self, reply: Reply) {
         let view = self.harness.state_mut();
-        view.players.answered(reply, &mut view.forms);
+        view.players
+            .answered(reply, &mut view.forms, &view.snapshot);
         self.harness.run();
     }
 
@@ -618,6 +619,8 @@ fn adding_says_what_is_missing_and_finds_what_is_there() {
         id: "web:nts".into(),
         already_exists: true,
     })));
+    page.harness
+        .get_by_label("NTS Radio เพลง 🎧 is already added");
     page.harness.get_by_label("Website settings");
     assert_eq!(page.harness.state().players.previewed(), Some("web:nts"));
 }
@@ -966,4 +969,26 @@ fn the_filters_keep_their_words_at_every_width() {
         assert!(!add.intersects(rect("Only hidden players")), "at {width}");
         assert!(add.right() <= width, "at {width}");
     }
+}
+
+#[test]
+fn adding_what_is_there_drops_the_earlier_added_message() {
+    let mut page = page_sized(OWN, many(), 700.0);
+    for (id, already_exists) in [("web:radio", false), ("web:nts", true)] {
+        page.button("Add a player or website");
+        page.button("Add a website");
+        page.type_into("Web address", "example.org");
+        page.button("Add");
+        page.answer(Reply::Added(Ok(store::Added {
+            id: id.into(),
+            already_exists,
+        })));
+        if !already_exists {
+            page.harness.get_by_label("example.org added");
+        }
+    }
+    assert!(page.harness.query_by_label("example.org added").is_none());
+    page.harness
+        .get_by_label("NTS Radio เพลง 🎧 is already added");
+    assert!(page.harness.query_by_label("Undo").is_none());
 }

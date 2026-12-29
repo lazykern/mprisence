@@ -211,7 +211,9 @@ impl DesktopApp {
                     if let players::Reply::Picture { url, result } = &reply {
                         self.view.card.picture_checked(url, result);
                     }
-                    self.view.players.answered(reply, &mut self.view.forms);
+                    let view = &mut self.view;
+                    view.players
+                        .answered(reply, &mut view.forms, &view.snapshot);
                 }
                 BackendEvent::Error(err) => {
                     self.view.snapshot.status_message = Some(err);
