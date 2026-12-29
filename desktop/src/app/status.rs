@@ -530,6 +530,7 @@ impl View {
             RowStatus::NotAllowed => "Not on your allowed list",
             RowStatus::WebDisabled => "Website detection is off",
             RowStatus::StreamingOff => "",
+            RowStatus::NotShown(short, _) => short,
         };
         let mut text_right = row.right();
         if status == RowStatus::StreamingOff {
@@ -555,8 +556,14 @@ impl View {
             let resp = status_ui
                 .add(egui::Label::new(RichText::new(status_text).font(font).color(color)).extend());
             self.mark(format!("row_status:{}", player.id), resp.rect);
-            if let RowStatus::Refused(Some(reason)) = &status {
-                resp.on_hover_text(reason);
+            match &status {
+                RowStatus::Refused(Some(reason)) => {
+                    resp.on_hover_text(reason);
+                }
+                RowStatus::NotShown(_, sentence) => {
+                    resp.on_hover_text(*sentence);
+                }
+                _ => {}
             }
             text_right = slot.left() - SPACE_12;
         }

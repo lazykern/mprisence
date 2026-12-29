@@ -253,6 +253,34 @@ def serve_discord(listener, events, reply_mode=None, accepted=None):
         threading.Thread(target=handle, args=(conn,), daemon=True).start()
 
 
+def serve_deaf_discord(listener, events, deaf_connections, connected):
+    """Accept the handshake, then refuse every write on the first `deaf_connections`."""
+    while True:
+        try:
+            conn, _ = listener.accept()
+        except OSError:
+            return
+        connected.append(time.monotonic())
+
+        def handle(c, deaf):
+            with c, c.makefile("rb") as s:
+                try:
+                    read_frame(s)
+                    if deaf:
+                        c.shutdown(socket.SHUT_RD)
+                    c.sendall(struct.pack("<II", 1, 2) + b"{}")
+                    while True:
+                        op, msg = read_frame(s)
+                        if op != 1:
+                            return
+                        if "activity" in msg.get("args", {}):
+                            events.put(msg["args"]["activity"])
+                except OSError:
+                    pass
+
+        threading.Thread(target=handle, args=(conn, len(connected) <= deaf_connections), daemon=True).start()
+
+
 def wait_for(fn, desc, timeout=10.0):
     deadline = time.monotonic() + timeout
     last = None
@@ -1294,6 +1322,34 @@ def main():
                 sock_path.unlink(missing_ok=True)
                 why.close()
             print("PASS: not_shown_reason for connection, unreadable player and stall")
+
+            # 14. A first push that fails to write is retried, at the reconnect pace
+            for deaf_connections in (1, 1000):
+                server = socket.socket(socket.AF_UNIX)
+                server.bind(str(sock_path))
+                server.listen()
+                connected = []
+                pushed = queue.Queue()
+                threading.Thread(
+                    target=serve_deaf_discord, args=(server, pushed, deaf_connections, connected), daemon=True
+                ).start()
+                retried = FakePlayer("strawberry", "Strawberry", mainloop=glib_ml)
+                glib_conns.append(retried.conn)
+                d4 = _track_proc(subprocess.Popen([str(daemon_bin)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                try:
+                    if deaf_connections == 1:
+                        activity = pushed.get(timeout=25.0)
+                        assert activity["details"] == "DBus Test Song", activity
+                    else:
+                        wait_for(lambda: len(connected) >= 3, "two reconnects", timeout=35.0)
+                        gaps = [later - earlier for earlier, later in zip(connected, connected[1:])]
+                        assert min(gaps) >= 9.0, f"reconnecting too fast: {gaps}"
+                finally:
+                    _stop_proc(d4)
+                    server.close()
+                    sock_path.unlink(missing_ok=True)
+                    retried.close()
+            print("PASS: failed first push is retried without hammering Discord")
     finally:
         if call_bus is not None:
             call_bus.close()
