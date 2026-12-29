@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=mprisence
+GenericName=Discord Rich Presence
+Comment=Show the media you are playing on Discord
+Exec=mprisence-desktop
+Icon=io.github.lazykern.mprisence
+Terminal=false
+Categories=AudioVideo;Audio;
+Keywords=discord;mpris;music;presence;
+StartupWMClass=io.github.lazykern.mprisence
