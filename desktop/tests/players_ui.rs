@@ -803,17 +803,21 @@ fn a_block_the_app_does_not_know_is_still_said() {
 
 #[test]
 fn a_search_result_leads_to_the_settings_of_that_player() {
-    let mut page = page_sized(OWN, many(), 700.0);
-    page.harness.key_press_modifiers(Modifiers::COMMAND, Key::F);
-    page.harness.run();
-    page.harness
-        .get_by_label("Find a player or setting")
-        .type_text("vlc");
-    page.harness.run();
-    page.button("VLC media player settings");
-    page.harness
-        .get_by_role_and_label(Role::CheckBox, "Show this player");
-    assert!(!page.harness.state().search.open);
+    for (typed, result, opened) in [
+        ("vlc", "VLC media player settings", "Show this player"),
+        ("nts", "NTS Radio เพลง 🎧 settings", "Show this website"),
+    ] {
+        let mut page = page_sized(OWN, many(), 700.0);
+        page.harness.key_press_modifiers(Modifiers::COMMAND, Key::F);
+        page.harness.run();
+        page.harness
+            .get_by_label("Find a player or setting")
+            .type_text(typed);
+        page.harness.run();
+        page.button(result);
+        page.harness.get_by_role_and_label(Role::CheckBox, opened);
+        assert!(!page.harness.state().search.open);
+    }
 }
 
 #[test]
