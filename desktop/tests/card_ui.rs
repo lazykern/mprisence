@@ -321,6 +321,74 @@ fn a_separate_line_is_written_for_one_player_and_removed_again() {
 }
 
 #[test]
+fn a_line_that_cannot_be_split_is_never_written() {
+    for (text, said) in [
+        ("{{#if title}}", "Fix it before saving"),
+        ("{{nohelper title}}", "Fix it before saving"),
+        ("{{uper title}}", "Fix it before saving"),
+        (
+            "{{#if nope}}{{#if (regex_is_match pattern='(' on=title)}}{{/if}}{{/if}}",
+            "regular expression is not valid",
+        ),
+        ("{{{title}}} \\", "split by hand"),
+    ] {
+        let file = FILE.replace("{{{title}}}", &text.replace('\\', "\\\\"));
+        let mut page = Page::new(&file, Part::First);
+        page.button("Only VLC");
+        assert!(
+            page.harness
+                .query_by_label("Write a separate line")
+                .is_none(),
+            "{text}"
+        );
+        page.harness.get_by_label_contains(said);
+        assert_eq!(page.file(), file, "{text}");
+    }
+}
+
+#[test]
+fn the_video_switch_leaves_a_line_with_a_mistake_alone() {
+    for text in ["{{#if title}}", "{{uper title}}", "x \\"] {
+        let file = FILE.replace("{{{artist_display}}}", &text.replace('\\', "\\\\"));
+        let mut page = Page::new(&file, Part::First);
+        for _ in 0..3 {
+            page.click(Role::CheckBox, "Use show and episode for video files");
+        }
+        assert_eq!(page.file(), file, "{text}");
+    }
+}
+
+#[test]
+fn a_players_own_line_cannot_end_with_a_backslash() {
+    let mut page = Page::new(FILE, Part::Second);
+    page.button("Only VLC");
+    page.button("Write a separate line");
+    let before = page.file();
+    page.button("Code");
+    page.type_into("Second line code", "x \\");
+    page.harness
+        .get_by_label_contains("cannot end with a backslash");
+    page.button("Save");
+    assert_eq!(page.file(), before);
+}
+
+#[test]
+fn clicking_twice_for_a_separate_line_writes_it_once() {
+    let mut page = Page::new(FILE, Part::Second);
+    page.button("Only VLC");
+    let button = page
+        .harness
+        .get_by_role_and_label(Role::Button, "Write a separate line");
+    button.click();
+    button.click();
+    page.settle();
+    assert_eq!(
+        page.template("state"),
+        "{{#if (eq player_id \"player:vlc\")}}{{{artist_display}}}{{else}}{{{artist_display}}}{{/if}}"
+    );
+}
+
+#[test]
 fn the_video_switch_covers_both_lines() {
     let mut page = Page::new(FILE, Part::First);
     let switch = "Use show and episode for video files";

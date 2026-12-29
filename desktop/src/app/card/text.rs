@@ -32,6 +32,15 @@ fn regex_probe(pattern: &str) -> String {
     )
 }
 
+/// What has to be rendered to find a regular expression that is not valid.
+pub(super) fn pattern_probes(text: &str) -> Vec<String> {
+    let nodes = template::parse(text).unwrap_or_default();
+    template::patterns(&nodes)
+        .iter()
+        .map(|(p, _)| regex_probe(p))
+        .collect()
+}
+
 /// What stands in the way of saving a text.
 pub(super) struct Problem {
     pub message: String,
@@ -172,13 +181,7 @@ impl super::CardEditor {
     pub(super) fn text_sources(&self, line: Line, whole: &str, target: &Target) -> Vec<String> {
         let text = self.text_of(whole, target);
         let mut out = vec![compose(whole, target, &text)];
-        if let Ok(nodes) = template::parse(&text) {
-            out.extend(
-                template::patterns(&nodes)
-                    .iter()
-                    .map(|(p, _)| regex_probe(p)),
-            );
-        }
+        out.extend(pattern_probes(&text));
         let (_, rest) = line.split_video(&text);
         out.extend([rest, text]);
         out.extend(line.presets().iter().map(|p| p.text.to_string()));
@@ -187,6 +190,16 @@ impl super::CardEditor {
         }
         out
     }
+}
+
+/// A last backslash would swallow a tag put after the text.
+fn ends_in_escape(text: &str) -> bool {
+    (text.len() - text.trim_end_matches('\\').len()) % 2 == 1
+}
+
+/// Whether the line around `text` would stop it from being read.
+fn cut_off(whole: &str, target: &Target, text: &str) -> bool {
+    ends_in_escape(text) && compose(whole, target, text) != text
 }
 
 pub(super) fn stored(whole: &str, (_, player): &Target) -> String {
@@ -236,7 +249,7 @@ impl Editor<'_> {
 
     /// Writes `text` for the target and forgets its draft.
     pub(super) fn save(&mut self, target: &Target, text: &str) {
-        if self.rows.readonly() {
+        if self.rows.readonly() || cut_off(&self.whole(target.0), target, text) {
             return;
         }
         let whole = compose(&self.whole(target.0), target, text);
@@ -328,20 +341,44 @@ impl Editor<'_> {
             return;
         }
         if !own {
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Uses the line for every player");
-                let label = "Write a separate line";
-                if self.button(ui, label, label, !self.rows.readonly()) {
-                    let base = split.base.clone();
-                    let target = (line, Some(player.clone()));
-                    self.card.every = Some(false);
-                    self.card.steps.insert(target.clone(), Step::ReadyMade);
-                    self.save(&target, &base);
-                }
-            });
+            self.separate_line(ui, line, &player, &whole, &split.base);
             return;
         }
         self.line_steps(ui, &(line, Some(player)), true);
+    }
+
+    /// Offers one player its own line, unless the line it would copy cannot take it.
+    fn separate_line(&mut self, ui: &mut Ui, line: Line, player: &str, whole: &str, base: &str) {
+        let target = (line, Some(player.to_string()));
+        let mistaken = self.card.problem(whole).is_some();
+        let after = lines::unjoin(&compose(whole, &target, base));
+        if mistaken
+            || ends_in_escape(base)
+            || after.own_line(player) != Some(base)
+            || after.base != base
+        {
+            if mistaken {
+                self.message(ui, &(line, None), whole);
+            } else {
+                let p = self.p();
+                controls::hint(ui, "This line can only be split by hand in its code.", &p);
+            }
+            if self.button(ui, "Open the code", "Open the code", true) {
+                self.card.every = Some(true);
+                self.card.steps.insert((line, None), Step::Code);
+            }
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Uses the line for every player");
+            let label = "Write a separate line";
+            let ok = !self.rows.readonly() && self.card.can_save(whole);
+            if self.button(ui, label, label, ok) {
+                self.card.every = Some(false);
+                self.card.steps.insert(target.clone(), Step::ReadyMade);
+                self.save(&target, base);
+            }
+        });
     }
 
     fn third_line_note(&self, ui: &mut Ui, line: Line, panel: &Panel) {
@@ -435,7 +472,8 @@ impl Editor<'_> {
             ui.horizontal_wrapped(|ui| {
                 if step != Step::Code && dirty {
                     controls::hint(ui, "Not saved", &p);
-                    let ok = writable && self.card.can_save(&text);
+                    let ok =
+                        writable && self.card.can_save(&text) && !cut_off(&whole, target, &text);
                     if !bad && controls::primary(ui, "Save", "Save", ok, &p) {
                         self.save(target, &text);
                     }
@@ -541,7 +579,13 @@ impl Editor<'_> {
     fn video_switch(&mut self, ui: &mut Ui, target: &Target, on: bool) {
         let p = self.p();
         ui.add_space(10.0);
-        let writable = !self.rows.readonly();
+        // The switch puts tags around both lines, which only sound ones can take.
+        let mistaken = [Line::First, Line::Second].into_iter().find(|line| {
+            let whole = self.whole(*line);
+            let own = stored(&whole, &(*line, target.1.clone()));
+            self.card.problem(&whole).is_some() || ends_in_escape(&own)
+        });
+        let writable = !self.rows.readonly() && mistaken.is_none();
         if controls::check(ui, on, writable, VIDEO_LABEL, Some(VIDEO_LABEL), &p) {
             let mut changes = Vec::new();
             for line in [Line::First, Line::Second] {
@@ -664,7 +708,8 @@ impl Editor<'_> {
         ui.add_space(SPACE_4);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = SPACE_8;
-            let ok = writable && dirty && self.card.can_save(&text);
+            let ok =
+                writable && dirty && self.card.can_save(&text) && !cut_off(&whole, target, &text);
             if controls::primary(ui, "Save", "Save", ok, &p) {
                 self.save(target, &text);
             }
@@ -699,6 +744,9 @@ impl Editor<'_> {
                 .unwrap_or_default();
             let said = format!("{at}{}. Fix it before saving.", problem.message);
             (said, p.bad, problem.fix)
+        } else if cut_off(&self.whole(target.0), target, text) {
+            let said = "This text cannot end with a backslash. Fix it before saving.";
+            (said.to_string(), p.bad, None)
         } else {
             let Ok(nodes) = template::parse(text) else {
                 return;

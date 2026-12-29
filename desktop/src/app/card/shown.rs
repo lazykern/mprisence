@@ -4,7 +4,7 @@ use egui::{Ui, Vec2};
 
 use super::lines::{self, Line};
 use super::samples;
-use super::text::{normalized, stored};
+use super::text::{normalized, pattern_probes, stored};
 use super::{Part, Target};
 use crate::app::view::View;
 use crate::controls;
@@ -67,6 +67,7 @@ impl View {
             if let Some(target) = self.card.edited(line, &whole) {
                 sources.extend(self.card.text_sources(line, &whole, &target));
             }
+            sources.extend(pattern_probes(&whole));
             sources.push(whole);
         }
         let state = self.snapshot.state.as_ref();
