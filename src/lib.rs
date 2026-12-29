@@ -17,3 +17,5 @@ pub mod service;
 pub mod template;
 pub mod utils;
 pub mod web_bridge;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
