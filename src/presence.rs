@@ -1272,7 +1272,9 @@ impl Presence {
             })?;
             return Ok(());
         }
-        let as_elapsed = self.config.time_config().as_elapsed;
+        let time_config = self.config.time_config();
+        let show_time = time_config.show;
+        let as_elapsed = time_config.as_elapsed;
 
         let (start_s, end_s) = if playback_status == PlaybackStatus::Playing {
             let now = SystemTime::now()
@@ -1425,7 +1427,7 @@ impl Presence {
         tokio::task::spawn_blocking(move || {
             let activity = Self::build_activity(&ActivityFraming {
                 texts: &activity_texts,
-                timing: start_s.map(|s| (s, end_s)),
+                timing: show_time.then_some(start_s).flatten().map(|s| (s, end_s)),
                 cover_art_url: cover_for_push.as_deref(),
                 player_config: &player_config,
                 activity_type,
