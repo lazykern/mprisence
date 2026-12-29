@@ -117,12 +117,14 @@ impl Rows<'_> {
         let p = self.p;
         match setting.kind {
             Kind::Bool | Kind::Shown | Kind::Login | Kind::Tray => {
-                let size = Vec2::new(ui.available_width(), 28.0);
-                ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
-                    self.reset_button(ui, setting, path, name);
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.horizontal(|ui| {
+                    ui.set_min_height(28.0);
+                    let room = (ui.available_width() - 70.0).max(0.0);
+                    ui.scope(|ui| {
+                        ui.set_max_width(room);
                         self.check(ui, setting, path, name, Some(setting.label));
                     });
+                    self.reset_button(ui, setting, path, name);
                 });
                 self.under(ui, setting, path, 16.0 + SPACE_8);
             }
@@ -442,6 +444,12 @@ impl Rows<'_> {
             return;
         }
         let now = self.forms.value(settings, path).as_u64();
+        // A value written by hand outside the limits stays as it is.
+        if now.is_some_and(|v| text == format_number(v, scale)) {
+            self.forms.drafts.remove(path);
+            self.forms.errors.remove(path);
+            return;
+        }
         match parse_number(text, scale, min, max) {
             Ok(value) if Some(value) == now => {
                 self.forms.drafts.remove(path);

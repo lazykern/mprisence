@@ -826,3 +826,44 @@ fn a_click_down_or_the_shortcut_opens_the_search() {
     harness.run();
     assert!(harness.state().search.open && box_has_the_keyboard(&harness));
 }
+
+#[test]
+fn a_typed_poll_time_is_at_least_a_tenth_of_a_second() {
+    let (mut harness, actions) = page(snapshot(""), Tab::Settings);
+    retype(&mut harness, EVERY, "0.001");
+    press(&mut harness, Key::Enter);
+    harness.get_by_label("Not saved. Use a number of at least 0.1.");
+    assert!(writes(&actions).is_empty());
+    retype(&mut harness, EVERY, "0.1");
+    press(&mut harness, Key::Enter);
+    assert_eq!(
+        writes(&actions)[0].1,
+        vec![Change::set(&key("fallback_poll_interval"), 100)]
+    );
+}
+
+#[test]
+fn a_smaller_poll_time_written_by_hand_is_left_alone() {
+    let (mut harness, actions) = page(snapshot("fallback_poll_interval = 1\n"), Tab::Settings);
+    assert_eq!(shows(&harness, EVERY), "0.001");
+    retype(&mut harness, EVERY, "0.001");
+    press(&mut harness, Key::Enter);
+    leave_and_return(&mut harness);
+    assert!(harness
+        .query_by_label("Not saved. Use a number of at least 0.1.")
+        .is_none());
+    assert!(writes(&actions).is_empty());
+}
+
+#[test]
+fn a_checkbox_reset_sits_beside_its_words() {
+    let (harness, _) = page(snapshot("web_player_enabled = false\n"), Tab::Settings);
+    let words = harness
+        .get_by_role_and_label(Role::Label, "Detect websites")
+        .rect();
+    let reset = harness
+        .get_by_role_and_label(Role::Button, "Reset Detect websites")
+        .rect();
+    assert!(reset.left() - words.right() < 24.0, "{words:?} {reset:?}");
+    assert!((reset.center().y - words.center().y).abs() < 6.0);
+}

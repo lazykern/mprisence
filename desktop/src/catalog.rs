@@ -214,7 +214,7 @@ pub static SETTINGS: &[Setting] = &[
         s(
             "fallback_poll_interval",
             "Also check every",
-            number("seconds", 1000, 1, None),
+            number("seconds", 1000, 100, None),
             Updates,
             "polling interval",
         ),
@@ -224,7 +224,7 @@ pub static SETTINGS: &[Setting] = &[
         s(
             "interval",
             "Check every",
-            number("seconds", 1000, 1, None),
+            number("seconds", 1000, 100, None),
             Updates,
             "polling interval",
         ),
