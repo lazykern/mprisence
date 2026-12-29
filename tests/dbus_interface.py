@@ -869,8 +869,19 @@ def main():
                 row = stream_row()
                 assert row["blocked_option"] is None and row["blocked_reason"] is None, row
                 call_json(p, "SetSetting", flag, "false")
+                time.sleep(6.0)
+                while not changed.empty():
+                    changed.get_nowait()
                 md["xesam:url"] = dbus.String("file:///music/streamapp.flac")
                 stream.props["Metadata"] = dbus.Dictionary(md, signature="sv")
+                told = []
+                deadline = time.monotonic() + 8.0
+                while time.monotonic() < deadline and "players" not in told:
+                    try:
+                        told.append(changed.get(timeout=0.05))
+                    except queue.Empty:
+                        pass
+                assert "players" in told, f"no players signal when the block ended: {told}"
                 assert stream_row()["blocked_option"] is None, stream_row()
                 stream.close()
                 call_json(p, "RemoveEntry", "player", "stream_app")

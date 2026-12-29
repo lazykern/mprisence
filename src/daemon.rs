@@ -218,7 +218,11 @@ impl Mprisence {
                 .shown
                 .values()
                 .flatten()
-                .map(|p| format!("s:{}", p.bus_name()))
+                .map(|p| {
+                    let status = p.get_playback_status().ok();
+                    let blocked = player::listing::is_streaming_blocked(&cfg, p);
+                    format!("s:{}:{status:?}:{blocked}", p.bus_name())
+                })
                 .chain(
                     selected
                         .hidden
