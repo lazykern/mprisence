@@ -1,8 +1,9 @@
 //! Service states over a bus of its own.
 
 use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,12 +19,21 @@ use mprisence_desktop::single_instance::{self, InstanceAcquire};
 struct Bus {
     daemon: Child,
     address: String,
+    dir: PathBuf,
 }
 
 impl Bus {
     fn start() -> Self {
+        static BUSES: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "mprisence-bus-{}-{}",
+            std::process::id(),
+            BUSES.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
         let mut daemon = Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--print-address"])
+            .arg(format!("--address=unix:path={}/bus", dir.display()))
             .stdout(Stdio::piped())
             .spawn()
             .expect("dbus-daemon");
@@ -34,6 +44,7 @@ impl Bus {
         Self {
             daemon,
             address: address.trim().to_owned(),
+            dir,
         }
     }
 
@@ -48,6 +59,7 @@ impl Drop for Bus {
     fn drop(&mut self) {
         let _ = self.daemon.kill();
         let _ = self.daemon.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
