@@ -10,9 +10,11 @@ use std::{
 
 use dbus::{
     blocking::Connection,
-    nonblock::{stdintf::org_freedesktop_dbus::RequestNameReply, SyncConnection},
+    channel::{BusType, Channel},
+    nonblock::{stdintf::org_freedesktop_dbus::RequestNameReply, NonblockReply, SyncConnection},
 };
 use log::warn;
+use tokio::sync::Notify;
 
 use crate::autostart;
 
@@ -70,16 +72,30 @@ pub fn exec_daemon() -> Result<(), String> {
 }
 
 pub async fn claim_bus_name() -> Option<Arc<SyncConnection>> {
-    let (resource, conn) = match dbus_tokio::connection::new_session_sync() {
-        Ok(pair) => pair,
+    let mut channel = match Channel::get_private(BusType::Session) {
+        Ok(ch) => ch,
         Err(err) => {
             warn!("Failed to connect to session bus to claim {BUS_NAME}: {err}");
             return None;
         }
     };
+    channel.set_watch_enabled(true);
+    let mut raw_conn = SyncConnection::from(channel);
+    raw_conn.set_timeout_maker(Some(|timeout| {
+        Box::pin(tokio::time::sleep_until(timeout.into()))
+    }));
+    let notify = Arc::new(Notify::new());
+    let waker_notify = notify.clone();
+    raw_conn.set_waker(Some(Box::new(move || {
+        waker_notify.notify_one();
+        Ok(())
+    })));
+    let conn = Arc::new(raw_conn);
+    let drive_conn = conn.clone();
     let res_handle = tokio::spawn(async move {
-        let err = resource.await;
-        warn!("Lost session bus connection: {err}");
+        if let Err(err) = crate::dbus_io::drive_dbus(drive_conn, notify).await {
+            warn!("Lost session bus connection: {err}");
+        }
     });
     match conn.request_name(BUS_NAME, false, false, true).await {
         Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => Some(conn),

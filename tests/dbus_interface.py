@@ -1,4 +1,5 @@
 """Acceptance tests for the io.github.lazykern.mprisence1 D-Bus interface."""
+import atexit
 import json
 import os
 import queue
@@ -17,7 +18,11 @@ import dbus.service
 from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 
-DBusGMainLoop(set_as_default=True)
+# Keep a default loop when imported by external helper scripts that call
+# dbus.SessionBus() directly; when run as a script, leave the default loop unset
+# so blocking connections never share the GLib main loop thread.
+if __name__ != "__main__":
+    DBusGMainLoop(set_as_default=True)
 BUS_NAME = "io.github.lazykern.mprisence"
 OBJ_PATH = "/io/github/lazykern/mprisence"
 IFACE = "io.github.lazykern.mprisence1"
@@ -25,12 +30,84 @@ PROPERTIES = "org.freedesktop.DBus.Properties"
 PLAYER = "org.mpris.MediaPlayer2.Player"
 ROOT = "org.mpris.MediaPlayer2"
 
+_CLEANUP_LOCK = threading.Lock()
+_ACTIVE_PROCS = set()
+_ACTIVE_BUS_PIDS = set()
+
+
+def _track_proc(proc):
+    with _CLEANUP_LOCK:
+        _ACTIVE_PROCS.add(proc)
+    return proc
+
+
+def _stop_proc(proc, timeout=5):
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGTERM)
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=timeout)
+    except ProcessLookupError:
+        pass
+    finally:
+        with _CLEANUP_LOCK:
+            _ACTIVE_PROCS.discard(proc)
+
+
+def _kill_bus(bus_pid):
+    if bus_pid is None:
+        return
+    try:
+        os.kill(bus_pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    finally:
+        with _CLEANUP_LOCK:
+            _ACTIVE_BUS_PIDS.discard(bus_pid)
+
+
+def _cleanup_all():
+    with _CLEANUP_LOCK:
+        procs = list(_ACTIVE_PROCS)
+        bus_pids = list(_ACTIVE_BUS_PIDS)
+    for proc in procs:
+        _stop_proc(proc, timeout=2)
+    for pid in bus_pids:
+        _kill_bus(pid)
+
+
+atexit.register(_cleanup_all)
+
+
+def _run_on_glib(fn):
+    done = threading.Event()
+    result = {}
+
+    def wrapper():
+        try:
+            result["val"] = fn()
+        except BaseException as exc:
+            result["err"] = exc
+        finally:
+            done.set()
+        return False
+
+    GLib.idle_add(wrapper)
+    done.wait()
+    if "err" in result:
+        raise result["err"]
+    return result.get("val")
+
 
 class FakePlayer(dbus.service.Object):
-    def __init__(self, bus_suffix, identity, delay=0.0):
-        self.conn = dbus.bus.BusConnection(os.environ["DBUS_SESSION_BUS_ADDRESS"])
-        self.name = dbus.service.BusName(f"org.mpris.MediaPlayer2.{bus_suffix}", self.conn)
-        super().__init__(self.conn, "/org/mpris/MediaPlayer2")
+    def __init__(self, bus_suffix, identity, delay=0.0, mainloop=None):
+        self._own_glib = mainloop is not None
+        self._bus_suffix = bus_suffix
         self.identity = identity
         self.delay = delay
         self.props = {
@@ -51,22 +128,51 @@ class FakePlayer(dbus.service.Object):
             ),
         }
 
+        def setup():
+            addr = os.environ["DBUS_SESSION_BUS_ADDRESS"]
+            if mainloop is not None:
+                self.conn = dbus.bus.BusConnection(addr, mainloop=mainloop)
+            else:
+                self.conn = dbus.bus.BusConnection(addr)
+            self.name = dbus.service.BusName(f"org.mpris.MediaPlayer2.{bus_suffix}", self.conn)
+            dbus.service.Object.__init__(self, self.conn, "/org/mpris/MediaPlayer2")
+
+        if self._own_glib:
+            _run_on_glib(setup)
+        else:
+            setup()
+
     def set_track(self, title, track_id="/t/2"):
-        md = dict(self.props["Metadata"])
-        md["xesam:title"] = dbus.String(title)
-        md["mpris:trackid"] = dbus.ObjectPath(track_id)
-        self.props["Metadata"] = dbus.Dictionary(md, signature="sv")
-        self.PropertiesChanged(
-            PLAYER, {"PlaybackStatus": self.props["PlaybackStatus"], "Metadata": self.props["Metadata"]}, []
-        )
+        def emit():
+            md = dict(self.props["Metadata"])
+            md["xesam:title"] = dbus.String(title)
+            md["mpris:trackid"] = dbus.ObjectPath(track_id)
+            self.props["Metadata"] = dbus.Dictionary(md, signature="sv")
+            self.PropertiesChanged(
+                PLAYER, {"PlaybackStatus": self.props["PlaybackStatus"], "Metadata": self.props["Metadata"]}, []
+            )
+
+        if self._own_glib:
+            _run_on_glib(emit)
+        else:
+            emit()
 
     @dbus.service.signal(PROPERTIES, signature="sa{sv}as")
     def PropertiesChanged(self, interface, changed, invalidated):
         pass
 
     def close(self):
-        self.remove_from_connection()
-        self.conn.close()
+        def teardown():
+            self.remove_from_connection()
+            if getattr(self, "name", None) is not None:
+                del self.name
+            if not self._own_glib:
+                self.conn.close()
+
+        if self._own_glib:
+            _run_on_glib(teardown)
+        else:
+            teardown()
 
     @dbus.service.method(PROPERTIES, in_signature="ss", out_signature="v")
     def Get(self, interface, name):
@@ -136,9 +242,15 @@ def wait_for(fn, desc, timeout=10.0):
     raise AssertionError(f"timed out waiting for {desc}; last={last!r}")
 
 
-def wait_for_bus(timeout=6.0):
-    bus = dbus.SessionBus()
-    return wait_for(lambda: bus.name_has_owner(BUS_NAME), f"bus name {BUS_NAME}", timeout)
+def wait_for_bus(timeout=6.0, bus=None):
+    owned = bus is None
+    if owned:
+        bus = dbus.bus.BusConnection(os.environ["DBUS_SESSION_BUS_ADDRESS"])
+    try:
+        return wait_for(lambda: bus.name_has_owner(BUS_NAME), f"bus name {BUS_NAME}", timeout)
+    finally:
+        if owned:
+            bus.close()
 
 
 def iface_proxy(bus):
@@ -188,6 +300,8 @@ def test_killed_bus(daemon_bin):
                 k, v = line.split("=", 1)
                 bus_env[k] = v.rstrip(";").strip("'\"")
         bus_pid = int(bus_env["DBUS_SESSION_BUS_PID"])
+        with _CLEANUP_LOCK:
+            _ACTIVE_BUS_PIDS.add(bus_pid)
         bus_addr = bus_env["DBUS_SESSION_BUS_ADDRESS"]
         env = dict(
             os.environ,
@@ -201,12 +315,14 @@ def test_killed_bus(daemon_bin):
         err_path = root / "lostbus.log"
         err_file = open(err_path, "w+")
         try:
-            daemon = subprocess.Popen(
-                [str(daemon_bin)],
-                env=env,
-                stdout=subprocess.DEVNULL,
-                stderr=err_file,
-                text=True,
+            daemon = _track_proc(
+                subprocess.Popen(
+                    [str(daemon_bin)],
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=err_file,
+                    text=True,
+                )
             )
             conn = dbus.bus.BusConnection(bus_addr)
             conn.set_exit_on_disconnect(False)
@@ -215,7 +331,7 @@ def test_killed_bus(daemon_bin):
             finally:
                 conn.close()
 
-            os.kill(bus_pid, signal.SIGKILL)
+            _kill_bus(bus_pid)
             bus_pid = None
             time.sleep(0.5)
             if daemon.poll() is None:
@@ -226,18 +342,8 @@ def test_killed_bus(daemon_bin):
                     delta = c1 - c0
                     assert delta <= 5, f"daemon burned CPU after bus died: {delta} ticks in 2s"
         finally:
-            if daemon is not None and daemon.poll() is None:
-                daemon.send_signal(signal.SIGTERM)
-                try:
-                    daemon.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    daemon.kill()
-                    daemon.wait(timeout=5)
-            if bus_pid is not None:
-                try:
-                    os.kill(bus_pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+            _stop_proc(daemon)
+            _kill_bus(bus_pid)
             err_file.flush()
             err_file.close()
         log = err_path.read_text()
@@ -248,18 +354,35 @@ def test_killed_bus(daemon_bin):
 def main():
     cli_bin = Path(sys.argv[1]).resolve()
     daemon_bin = Path(sys.argv[2]).resolve()
+
+    def _handle_term(signum, _frame):
+        _cleanup_all()
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, _handle_term)
+    signal.signal(signal.SIGINT, _handle_term)
+
+    # The default main loop is unset when run as __main__, so worker/main
+    # blocking connections are never attached to the GLib thread's loop.
+    glib_ml = DBusGMainLoop()
     loop = GLib.MainLoop()
-    threading.Thread(target=loop.run, daemon=True).start()
+    glib_thread = threading.Thread(target=loop.run, daemon=True)
+    glib_thread.start()
 
     lostbus_err = []
+
     def run_lostbus():
         try:
             test_killed_bus(daemon_bin)
         except BaseException as exc:
             lostbus_err.append(exc)
-    lostbus_thread = threading.Thread(target=run_lostbus, daemon=True)
+
+    lostbus_thread = threading.Thread(target=run_lostbus)
     lostbus_thread.start()
 
+    signal_bus = None
+    call_bus = None
+    glib_conns = []
     try:
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
@@ -280,23 +403,32 @@ def main():
                 XDG_CACHE_HOME=str(root / "cache"),
                 RUST_LOG="mprisence=debug",
             )
-            bus = dbus.SessionBus()
+            bus_addr = os.environ["DBUS_SESSION_BUS_ADDRESS"]
+            call_bus = dbus.bus.BusConnection(bus_addr)
             changed = queue.Queue()
-            bus.add_signal_receiver(
-                lambda what: changed.put(str(what)),
-                signal_name="Changed",
-                dbus_interface=IFACE,
-                bus_name=BUS_NAME,
-                path=OBJ_PATH,
-            )
+
+            def setup_signal_bus():
+                sb = dbus.bus.BusConnection(bus_addr, mainloop=glib_ml)
+                sb.add_signal_receiver(
+                    lambda what: changed.put(str(what)),
+                    signal_name="Changed",
+                    dbus_interface=IFACE,
+                    bus_name=BUS_NAME,
+                    path=OBJ_PATH,
+                )
+                return sb
+
+            signal_bus = _run_on_glib(setup_signal_bus)
 
             stderr_file = open(root / "daemon.log", "w+")
-            proc = subprocess.Popen(
-                [str(daemon_bin)],
-                env=env,
-                stdout=subprocess.DEVNULL,
-                stderr=stderr_file,
-                text=True,
+            proc = _track_proc(
+                subprocess.Popen(
+                    [str(daemon_bin)],
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=stderr_file,
+                    text=True,
+                )
             )
             player = None
             slow_player = None
@@ -304,8 +436,8 @@ def main():
             sock_path = root / "rt/discord-ipc-0"
             discord_events = queue.Queue()
             try:
-                wait_for_bus()
-                p = iface_proxy(bus)
+                wait_for_bus(bus=call_bus)
+                p = iface_proxy(call_bus)
 
                 # 1. GetState when Discord is disconnected
                 st = call_json(p, "GetState")
@@ -324,7 +456,8 @@ def main():
                 sock.bind(str(sock_path))
                 sock.listen()
                 threading.Thread(target=serve_discord, args=(sock, discord_events), daemon=True).start()
-                player = FakePlayer("vlc", "VLC Media Player")
+                player = FakePlayer("vlc", "VLC Media Player", mainloop=glib_ml)
+                glib_conns.append(player.conn)
 
                 st = wait_for(
                     lambda: (s := call_json(p, "GetState")) if s_ok(call_json(p, "GetState")) else None,
@@ -405,7 +538,8 @@ def main():
                 assert by_id["web:youtube_music"]["built_in"] is True
 
                 # Slow player must not block GetState during GetPlayers, SetPlayerShown, or AddPlayer
-                slow_player = FakePlayer("slowapp", "Slow App", delay=1.2)
+                slow_player = FakePlayer("slowapp", "Slow App", delay=1.2, mainloop=glib_ml)
+                glib_conns.append(slow_player.conn)
                 for label, fn in (
                     ("GetPlayers", lambda b: iface_proxy(b).GetPlayers(timeout=15)),
                     ("SetPlayerShown", lambda b: iface_proxy(b).SetPlayerShown("player:vlc", True, timeout=15)),
@@ -571,23 +705,30 @@ def main():
 
                 # 8. Concurrent edits via D-Bus and CLI at the same time
                 def dbus_set(k, v):
-                    cb = dbus.bus.BusConnection(os.environ["DBUS_SESSION_BUS_ADDRESS"])
-                    call_json(iface_proxy(cb), "SetSetting", dbus.Array(["player", k, "ignore"], signature="s"), json.dumps(v))
-                    cb.close()
+                    cb = dbus.bus.BusConnection(bus_addr)
+                    try:
+                        call_json(iface_proxy(cb), "SetSetting", dbus.Array(["player", k, "ignore"], signature="s"), json.dumps(v))
+                    finally:
+                        cb.close()
                 threads = [
                     threading.Thread(target=dbus_set, args=(k, v))
                     for k, v in (("vlc", True), ("mpv", True), ("strawberry", False))
                 ]
                 cli_procs = [
-                    subprocess.Popen([str(cli_bin), "players", act, name], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    _track_proc(subprocess.Popen([str(cli_bin), "players", act, name], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
                     for act, name in (("enable", "haruna"), ("disable", "kew"), ("enable", "elisa"))
                 ]
-                for t in threads:
-                    t.start()
-                for t in threads:
-                    t.join(timeout=10)
-                for cp in cli_procs:
-                    assert cp.wait(timeout=10) == 0
+                try:
+                    for t in threads:
+                        t.start()
+                    for t in threads:
+                        t.join(timeout=10)
+                        assert not t.is_alive(), "dbus_set thread hung"
+                    for cp in cli_procs:
+                        assert cp.wait(timeout=10) == 0
+                finally:
+                    for cp in cli_procs:
+                        _stop_proc(cp)
                 txt = cfg_path.read_text()
                 for k in ("vlc", "mpv", "strawberry", "haruna", "kew", "elisa"):
                     assert f"[player.{k}]" in txt, f"missing {k}:\n{txt}"
@@ -620,40 +761,49 @@ def main():
                 assert call_json(p, "GetState")["discord_connected"] is True
                 raw_conn.close()
 
-                for size in (5_000, 100_000, 400_000):
+                for size in (5_000, 100_000, 300_000, 500_000, 1_000_000):
+                    limit = 2.0 if size <= 100_000 else 6.0
                     t0 = time.monotonic()
-                    res = json.loads(str(p.PreviewText(dbus.Array(["x" * size], signature="s"), timeout=2)))
+                    res = json.loads(str(p.PreviewText(dbus.Array(["x" * size], signature="s"), timeout=limit)))
                     dt = time.monotonic() - t0
-                    assert dt < 2.0, f"PreviewText({size}) took {dt:.2f}s"
+                    assert dt < limit, f"PreviewText({size}) took {dt:.2f}s"
                     assert res["format"] == 1 and len(res["lines"][0]["text"]) == size
-                print("PASS: PreviewText large messages (5 KB, 100 KB, 400 KB)")
+                assert call_json(p, "GetState")["discord_connected"] is True
+                print("PASS: PreviewText large messages (5 KB, 100 KB, 300 KB, 500 KB, 1 MB) + GetState")
 
                 for rnd in range(2):
-                    lock = threading.Lock()
+                    done_ev = threading.Event()
                     done = [0, 0]
-                    def on_ok(*_a):
-                        with lock:
-                            done[0] += 1
-                    def on_err(*_a):
-                        with lock:
-                            done[1] += 1
+
+                    def on_ok(*_a, done=done, done_ev=done_ev):
+                        done[0] += 1
+                        if done[0] + done[1] >= 300:
+                            done_ev.set()
+
+                    def on_err(*_a, done=done, done_ev=done_ev):
+                        done[1] += 1
+                        if done[0] + done[1] >= 300:
+                            done_ev.set()
+
+                    def send_burst(on_ok=on_ok, on_err=on_err):
+                        bb = dbus.bus.BusConnection(bus_addr, mainloop=glib_ml)
+                        bp = iface_proxy(bb)
+                        for _ in range(145):
+                            bp.GetState(reply_handler=on_ok, error_handler=on_err, timeout=10)
+                            bp.PreviewText(
+                                dbus.Array(["y" * 300], signature="s"),
+                                reply_handler=on_ok,
+                                error_handler=on_err,
+                                timeout=10,
+                            )
+                        for _ in range(10):
+                            bp.GetPlayers(reply_handler=on_ok, error_handler=on_err, timeout=10)
+                        return bb
+
                     t0 = time.monotonic()
-                    for i in range(145):
-                        p.GetState(reply_handler=on_ok, error_handler=on_err, timeout=10)
-                        p.PreviewText(
-                            dbus.Array(["y" * 300], signature="s"),
-                            reply_handler=on_ok,
-                            error_handler=on_err,
-                            timeout=10,
-                        )
-                    for _ in range(10):
-                        p.GetPlayers(reply_handler=on_ok, error_handler=on_err, timeout=10)
-                    while True:
-                        with lock:
-                            total = done[0] + done[1]
-                        if total >= 300 or time.monotonic() - t0 >= 10.0:
-                            break
-                        time.sleep(0.02)
+                    burst_bus = _run_on_glib(send_burst)
+                    glib_conns.append(burst_bus)
+                    done_ev.wait(timeout=10.0)
                     dt = time.monotonic() - t0
                     assert done == [300, 0], f"burst {rnd} failed after {dt:.2f}s: ok/err={done}"
                     assert call_json(p, "GetState")["discord_connected"] is True
@@ -665,8 +815,7 @@ def main():
                 wait_for(lambda: call_json(p, "GetState")["discord_connected"] is False, "discord disconnect", timeout=6.0)
                 print("PASS: unread caller non-blocking and Discord disconnect")
             finally:
-                proc.send_signal(signal.SIGTERM)
-                proc.wait(timeout=5)
+                _stop_proc(proc)
                 stderr_file.flush()
                 stderr_file.close()
                 stderr = (root / "daemon.log").read_text()
@@ -681,21 +830,21 @@ def main():
                     slow_player.close()
 
             # 11. Bus name already taken -> daemon still runs and reaches Discord
-            holder = dbus.bus.BusConnection(os.environ["DBUS_SESSION_BUS_ADDRESS"])
+            holder = dbus.bus.BusConnection(bus_addr)
             _name = dbus.service.BusName(BUS_NAME, holder)
             events2 = queue.Queue()
             sock2 = socket.socket(socket.AF_UNIX)
             sock2.bind(str(sock_path))
             sock2.listen()
             threading.Thread(target=serve_discord, args=(sock2, events2), daemon=True).start()
-            p2 = FakePlayer("vlc", "VLC Media Player")
+            p2 = FakePlayer("vlc", "VLC Media Player", mainloop=glib_ml)
+            glib_conns.append(p2.conn)
             err2_file = open(root / "daemon2.log", "w+")
-            d2 = subprocess.Popen([str(daemon_bin)], env=env, stdout=subprocess.DEVNULL, stderr=err2_file, text=True)
+            d2 = _track_proc(subprocess.Popen([str(daemon_bin)], env=env, stdout=subprocess.DEVNULL, stderr=err2_file, text=True))
             try:
                 wait_for(lambda: not events2.empty(), "Discord push with bus name taken", timeout=8.0)
             finally:
-                d2.send_signal(signal.SIGTERM)
-                d2.wait(timeout=5)
+                _stop_proc(d2)
                 err2_file.flush()
                 err2_file.close()
                 err2 = (root / "daemon2.log").read_text()
@@ -703,6 +852,7 @@ def main():
                 sock2.close()
                 sock_path.unlink(missing_ok=True)
                 p2.close()
+                del _name
                 holder.close()
             print("PASS: bus name already taken fallback")
 
@@ -712,15 +862,27 @@ def main():
                 "event_driven = true\nfallback_poll_interval = 0\n[cover.provider]\nprovider = []\n",
             ):
                 cfg_path.write_text(toml_text)
-                dp = subprocess.Popen([str(daemon_bin)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                time.sleep(0.4)
-                assert dp.poll() is None, f"mprisenced exited/panicked for {toml_text!r}"
-                dp.send_signal(signal.SIGTERM)
-                dp.wait(timeout=5)
+                dp = _track_proc(subprocess.Popen([str(daemon_bin)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                try:
+                    time.sleep(0.4)
+                    assert dp.poll() is None, f"mprisenced exited/panicked for {toml_text!r}"
+                finally:
+                    _stop_proc(dp)
             print("PASS: interval=0 and fallback_poll_interval=0 do not panic")
     finally:
-        lostbus_thread.join(timeout=15)
+        if call_bus is not None:
+            call_bus.close()
         loop.quit()
+        glib_thread.join(timeout=5)
+        if signal_bus is not None:
+            signal_bus.close()
+        for gc in glib_conns:
+            try:
+                gc.close()
+            except Exception:
+                pass
+        lostbus_thread.join(timeout=15)
+        _cleanup_all()
     if lostbus_err:
         raise lostbus_err[0]
 

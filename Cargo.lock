@@ -628,17 +628,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dbus-tokio"
-version = "0.7.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "007688d459bc677131c063a3a77fb899526e17b7980f390b69644bdbc41fad13"
-dependencies = [
- "dbus",
- "libc",
- "tokio",
-]
-
-[[package]]
 name = "defmt"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1819,7 +1808,6 @@ dependencies = [
  "clap",
  "dbus",
  "dbus-crossroads",
- "dbus-tokio",
  "dirs",
  "discord-rich-presence",
  "env_logger",
@@ -1829,6 +1817,7 @@ dependencies = [
  "handlebars_misc_helpers",
  "image",
  "imgbb",
+ "libc",
  "lofty",
  "log",
  "mime_guess",
