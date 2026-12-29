@@ -83,6 +83,8 @@ pub struct Forms {
     /// The pattern help of the allowed players row.
     pub allowed: AllowedHelp,
     next_ticket: u64,
+    /// How many writes were refused so far.
+    pub failures: u64,
     /// The service keeps what it needs to undo its own restore.
     undo_needs_service: bool,
     /// `event_driven` as first seen for the running service.
@@ -265,6 +267,7 @@ impl Forms {
                 }
             }
             Err(reason) => {
+                self.failures += 1;
                 let pending = self.pending.remove(at);
                 if pending.undoing {
                     self.saved = Some(Saved {
@@ -309,6 +312,11 @@ impl Forms {
 
     pub fn waiting(&self, ticket: u64) -> bool {
         self.pending.iter().any(|p| p.ticket == ticket && !p.done)
+    }
+
+    pub fn unanswered(&self) -> Vec<u64> {
+        let waiting = self.pending.iter().filter(|p| !p.done);
+        waiting.map(|p| p.ticket).collect()
     }
 
     /// Whether a write of `path` is still unanswered.

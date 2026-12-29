@@ -149,6 +149,11 @@ impl Cache {
         }
     }
 
+    /// The last request failed and nothing else is on its way.
+    pub fn gave_up(&self) -> bool {
+        !self.pending && self.failed.is_some()
+    }
+
     pub fn get(&self, source: &str) -> Option<&Rendered> {
         self.lines.get(source)
     }
