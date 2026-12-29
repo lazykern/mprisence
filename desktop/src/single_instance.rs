@@ -46,11 +46,16 @@ impl Drop for InstanceGuard {
     }
 }
 
-type OnActivate = Arc<dyn Fn(&ActivateRequest) + Send + Sync>;
+/// `None` is the second wake after a request has been queued.
+type OnActivate = Arc<dyn Fn(Option<&ActivateRequest>) + Send + Sync>;
+
+pub fn restores_window(wake: Option<&ActivateRequest>) -> bool {
+    wake.is_some()
+}
 
 pub fn acquire_or_activate(
     message: Option<&str>,
-    on_activate: impl Fn(&ActivateRequest) + Send + Sync + 'static,
+    on_activate: impl Fn(Option<&ActivateRequest>) + Send + Sync + 'static,
 ) -> InstanceAcquire {
     let Ok(conn) = Connection::new_session() else {
         return InstanceAcquire::Unavailable;
@@ -70,9 +75,9 @@ pub fn acquire_on(conn: Connection, message: Option<&str>, wake: OnActivate) -> 
                     activation_token: (!token.is_empty()).then_some(token),
                     message: (!message.is_empty()).then_some(message),
                 };
-                wake(&request);
+                wake(Some(&request));
                 let _ = tx.send(request);
-                wake(&ActivateRequest::default());
+                wake(None);
             });
 
             let mut cr = Crossroads::new();

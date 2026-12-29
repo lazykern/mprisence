@@ -163,7 +163,7 @@ fn a_second_start_hands_over_its_token_and_message() {
         bus.connect(),
         None,
         Arc::new(move |request| {
-            let _ = tx.send(request.clone());
+            let _ = tx.send(request.cloned());
         }),
     ) else {
         panic!("first start");
@@ -175,12 +175,32 @@ fn a_second_start_hands_over_its_token_and_message() {
         "tok",
         Some("Could not start")
     ));
-    let request = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let request = rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
     assert_eq!(request.activation_token.as_deref(), Some("tok"));
     assert_eq!(request.message.as_deref(), Some("Could not start"));
     drop(rx);
     thread::sleep(Duration::from_millis(50));
     assert!(guard.try_recv_activate().is_some());
+}
+
+#[test]
+fn a_start_without_token_or_message_still_brings_the_window_forward() {
+    let bus = Bus::start();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let InstanceAcquire::Primary(_guard) = single_instance::acquire_on(
+        bus.connect(),
+        None,
+        Arc::new(move |request| {
+            let _ = tx.send(single_instance::restores_window(request));
+        }),
+    ) else {
+        panic!("first start");
+    };
+
+    assert!(single_instance::send_to_existing(&bus.connect(), "", None));
+    let wake = || rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(wake(), "the request itself");
+    assert!(!wake(), "the wake after delivery");
 }
 
 #[test]

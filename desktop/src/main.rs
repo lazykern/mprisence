@@ -26,15 +26,15 @@ fn main() -> eframe::Result<()> {
     let wake_cb = {
         let slot = wake_slot.clone();
         let raiser = raiser.clone();
-        move |request: &single_instance::ActivateRequest| {
+        move |request: Option<&single_instance::ActivateRequest>| {
             if let (Some(token), Some(raiser)) = (
-                request.activation_token.as_deref(),
+                request.and_then(|r| r.activation_token.as_deref()),
                 raiser.lock().unwrap().as_ref(),
             ) {
                 raiser.raise(token);
             }
             if let Some(ctx) = slot.lock().unwrap().as_ref() {
-                if request.activation_token.is_some() || request.message.is_some() {
+                if single_instance::restores_window(request) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
