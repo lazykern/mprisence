@@ -2,9 +2,10 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     fs,
+    os::unix::io::{AsRawFd, RawFd},
     path::Path,
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, Ordering},
         mpsc, Arc,
     },
     thread,
@@ -13,7 +14,7 @@ use std::{
 
 use dbus::{
     blocking::SyncConnection,
-    channel::{MatchingReceiver, Sender},
+    channel::Sender,
     strings::{Interface, Member, Path as DbusPath},
     Message,
 };
@@ -21,6 +22,8 @@ use dbus_crossroads::{Crossroads, MethodErr};
 use log::warn;
 use parking_lot::Mutex;
 use serde::Serialize;
+use tokio::io::{unix::AsyncFd, Interest};
+use tokio::sync::mpsc as tmpsc;
 
 use crate::{
     config::{
@@ -34,6 +37,9 @@ use crate::{
 };
 
 pub const OBJECT_PATH: &str = "/io/github/lazykern/mprisence";
+/// Session D-Bus interface for `mprisenced`.
+/// `Changed("players")` reports changes to the set of running players or their
+/// shown/hidden/blocked state; track titles are not covered by it.
 pub const INTERFACE_NAME: &str = "io.github.lazykern.mprisence1";
 
 #[derive(Debug, Clone, Serialize)]
@@ -67,14 +73,30 @@ struct SharedState {
     discord_connected: bool,
     published: Vec<PublishedActivity>,
     last_state_sig: String,
-    last_settings_sig: Option<String>,
     last_players_sig: Option<String>,
     preview_context: Option<RenderContext>,
 }
 
+enum WakeMsg {
+    Signal(&'static str),
+    Reply(u64, Result<String, String>),
+}
+
+enum WriteOp {
+    SetPlayerShown(String, bool),
+    AddPlayer(String, String, String),
+}
+
+struct WatchFd(RawFd);
+impl AsRawFd for WatchFd {
+    fn as_raw_fd(&self) -> RawFd {
+        self.0
+    }
+}
+
 #[derive(Clone)]
 pub struct DbusHandle {
-    conn: Arc<SyncConnection>,
+    wake_tx: tmpsc::UnboundedSender<WakeMsg>,
     shared: Arc<Mutex<SharedState>>,
 }
 
@@ -126,13 +148,12 @@ fn activity_from_published(p: &PublishedActivity, live_position: bool) -> Activi
 }
 
 fn build_state_output(shared: &SharedState, live_position: bool) -> StateOutput {
-    let writable = config_is_writable(Path::new(&shared.config_path));
     StateOutput {
         format: 1,
         version: env!("CARGO_PKG_VERSION"),
         config_path: shared.config_path.clone(),
         config_error: shared.config_error.clone(),
-        config_writable: writable,
+        config_writable: config_is_writable(Path::new(&shared.config_path)),
         discord_connected: shared.discord_connected,
         activities: shared
             .published
@@ -150,30 +171,18 @@ fn ok_json() -> String {
     r#"{"format":1,"ok":true}"#.to_string()
 }
 
-fn msg_json(message: &str) -> Result<String, MethodErr> {
+fn msg_json(message: &str) -> Result<String, String> {
     #[derive(Serialize)]
     struct Reply<'a> {
         format: u8,
         message: &'a str,
     }
-    serde_json::to_string(&Reply { format: 1, message }).map_err(|e| json_err(e.to_string()))
-}
-
-fn settings_signature(path: &Path) -> Option<String> {
-    let out = settings::get_settings(path).ok()?;
-    let json = serde_json::to_string(&out).ok()?;
-    Some(blake3::hash(json.as_bytes()).to_hex().to_string())
+    serde_json::to_string(&Reply { format: 1, message }).map_err(|e| e.to_string())
 }
 
 impl DbusHandle {
-    fn emit_changed(&self, what: &str) {
-        let sig = Message::signal(
-            &DbusPath::from(OBJECT_PATH),
-            &Interface::from(INTERFACE_NAME),
-            &Member::from("Changed"),
-        )
-        .append1(what);
-        let _ = self.conn.send(sig);
+    pub fn emit_changed(&self, what: &'static str) {
+        let _ = self.wake_tx.send(WakeMsg::Signal(what));
     }
 
     pub fn update_state(
@@ -201,31 +210,21 @@ impl DbusHandle {
     }
 
     pub fn update_config_error(&self, err: Option<String>) {
-        let (emit_state, emit_settings) = {
+        let emit_state = {
             let mut st = self.shared.lock();
             st.config_error = err.clone();
             let sig = serde_json::to_string(&build_state_output(&st, false)).unwrap_or_default();
-            let state_changed = sig != st.last_state_sig;
-            if state_changed {
+            if sig != st.last_state_sig {
                 st.last_state_sig = sig;
-            }
-            let settings_changed = if err.is_none() {
-                let next = settings_signature(Path::new(&st.config_path));
-                if next != st.last_settings_sig {
-                    st.last_settings_sig = next;
-                    true
-                } else {
-                    false
-                }
+                true
             } else {
                 false
-            };
-            (state_changed, settings_changed)
+            }
         };
         if emit_state {
             self.emit_changed("state");
         }
-        if emit_settings {
+        if err.is_none() {
             self.emit_changed("settings");
         }
     }
@@ -246,16 +245,28 @@ impl DbusHandle {
     }
 }
 
-pub fn start_server(conn: Arc<SyncConnection>) -> DbusHandle {
+thread_local! {
+    static PENDING: RefCell<HashMap<u64, Message>> = RefCell::new(HashMap::new());
+}
+
+fn stash_request(next_id: &AtomicU64, ctx: dbus_crossroads::Context) -> Option<u64> {
+    let mut msg = ctx.message().duplicate().ok()?;
+    if let Some(serial) = ctx.message().get_serial() {
+        msg.set_serial(serial);
+    }
+    let req_id = next_id.fetch_add(1, Ordering::Relaxed);
+    PENDING.with(|m| m.borrow_mut().insert(req_id, msg));
+    Some(req_id)
+}
+
+pub fn start_server(conn: SyncConnection) -> DbusHandle {
     let path = config_path();
-    let initial_sig = settings_signature(&path);
     let mut initial = SharedState {
         config_path: path.display().to_string(),
         config_error: None,
         discord_connected: false,
         published: Vec::new(),
         last_state_sig: String::new(),
-        last_settings_sig: initial_sig,
         last_players_sig: None,
         preview_context: None,
     };
@@ -263,22 +274,58 @@ pub fn start_server(conn: Arc<SyncConnection>) -> DbusHandle {
         serde_json::to_string(&build_state_output(&initial, false)).unwrap_or_default();
 
     let shared = Arc::new(Mutex::new(initial));
+    let (wake_tx, mut wake_rx) = tmpsc::unbounded_channel::<WakeMsg>();
     let handle = DbusHandle {
-        conn: conn.clone(),
+        wake_tx: wake_tx.clone(),
         shared: shared.clone(),
     };
 
-    let server_conn = conn;
+    let (players_tx, players_rx) = mpsc::channel::<u64>();
+    let players_wake = wake_tx.clone();
+    let _ = thread::Builder::new()
+        .name("mprisence-dbus-players".to_string())
+        .spawn(move || {
+            while let Ok(req_id) = players_rx.recv() {
+                let res = (|| -> Result<String, String> {
+                    let p = config_path();
+                    let cfg = load_config_fresh(&p)?;
+                    let (entries, _) = discover_players(&cfg)?;
+                    let out = players::PlayersOutput {
+                        format: 1,
+                        players: players::list_players_with_builtins(&cfg, &entries),
+                    };
+                    serde_json::to_string(&out).map_err(|e| e.to_string())
+                })();
+                let _ = players_wake.send(WakeMsg::Reply(req_id, res));
+            }
+        });
+
+    let (writes_tx, writes_rx) = mpsc::channel::<(u64, WriteOp)>();
+    let writes_wake = wake_tx;
+    let _ = thread::Builder::new()
+        .name("mprisence-dbus-writes".to_string())
+        .spawn(move || {
+            while let Ok((req_id, op)) = writes_rx.recv() {
+                let res = match op {
+                    WriteOp::SetPlayerShown(id, shown) => {
+                        players::set_player_enabled(&id, shown).and_then(|m| msg_json(&m))
+                    }
+                    WriteOp::AddPlayer(name, kind, target) => match kind.as_str() {
+                        "player" => players::add_source(&name, Some(&target), None),
+                        "website" => players::add_source(&name, None, Some(&target)),
+                        _ => Err("Kind must be 'player' or 'website'.".to_string()),
+                    }
+                    .and_then(|m| msg_json(&m)),
+                };
+                let _ = writes_wake.send(WakeMsg::Reply(req_id, res));
+            }
+        });
+
     let server_shared = shared;
     let _ = thread::Builder::new()
         .name("mprisence-dbus".to_string())
         .spawn(move || {
-            thread_local! {
-                static PENDING: RefCell<HashMap<u64, Message>> = RefCell::new(HashMap::new());
-            }
-            let (reply_tx, reply_rx) = mpsc::channel::<(u64, Result<String, String>)>();
             let next_id = Arc::new(AtomicU64::new(1));
-            let in_flight = Arc::new(AtomicUsize::new(0));
 
             let mut cr = Crossroads::new();
             let iface = cr.register(INTERFACE_NAME, |b| {
@@ -292,47 +339,16 @@ pub fn start_server(conn: Arc<SyncConnection>) -> DbusHandle {
                     Ok((json,))
                 });
 
-                let st_p = server_shared.clone();
-                let reply_tx_p = reply_tx.clone();
-                let next_id_p = next_id.clone();
-                let in_flight_p = in_flight.clone();
+                let next_p = next_id.clone();
+                let ptx = players_tx;
                 b.method_with_cr_custom::<(), (String,), _, _>(
                     "GetPlayers",
                     (),
                     ("json",),
                     move |ctx, _, (): ()| {
-                        let req_id = next_id_p.fetch_add(1, Ordering::Relaxed);
-                        let Ok(mut msg) = ctx.message().duplicate() else {
-                            return None;
-                        };
-                        if let Some(serial) = ctx.message().get_serial() {
-                            msg.set_serial(serial);
+                        if let Some(id) = stash_request(&next_p, ctx) {
+                            let _ = ptx.send(id);
                         }
-                        PENDING.with(|map| map.borrow_mut().insert(req_id, msg));
-                        in_flight_p.fetch_add(1, Ordering::Relaxed);
-                        let tx = reply_tx_p.clone();
-                        let st_reply = st_p.clone();
-                        let _ = thread::Builder::new()
-                            .name("mprisence-players".to_string())
-                            .spawn(move || {
-                                let res = (|| -> Result<String, String> {
-                                    let p = config_path();
-                                    let cfg = load_config_fresh(&p)?;
-                                    let (entries, _) = discover_players(&cfg)?;
-                                    let out = players::PlayersOutput {
-                                        format: 1,
-                                        players: players::list_players_with_builtins(
-                                            &cfg, &entries,
-                                        ),
-                                    };
-                                    serde_json::to_string(&out).map_err(|e| e.to_string())
-                                })();
-                                if let Ok(ref json) = res {
-                                    st_reply.lock().last_players_sig =
-                                        Some(blake3::hash(json.as_bytes()).to_hex().to_string());
-                                }
-                                let _ = tx.send((req_id, res));
-                            });
                         None
                     },
                 );
@@ -363,28 +379,31 @@ pub fn start_server(conn: Arc<SyncConnection>) -> DbusHandle {
                     },
                 );
 
-                b.method(
+                let next_s = next_id.clone();
+                let wtx_s = writes_tx.clone();
+                b.method_with_cr_custom::<(String, bool), (String,), _, _>(
                     "SetPlayerShown",
                     ("id", "shown"),
                     ("json",),
-                    |_, _, (id, shown): (String, bool)| {
-                        let msg = players::set_player_enabled(&id, shown).map_err(json_err)?;
-                        Ok((msg_json(&msg)?,))
+                    move |ctx, _, (id, shown): (String, bool)| {
+                        if let Some(req_id) = stash_request(&next_s, ctx) {
+                            let _ = wtx_s.send((req_id, WriteOp::SetPlayerShown(id, shown)));
+                        }
+                        None
                     },
                 );
 
-                b.method(
+                let next_a = next_id.clone();
+                let wtx_a = writes_tx;
+                b.method_with_cr_custom::<(String, String, String), (String,), _, _>(
                     "AddPlayer",
                     ("name", "kind", "target"),
                     ("json",),
-                    |_, _, (name, kind, target): (String, String, String)| {
-                        let msg = match kind.as_str() {
-                            "player" => players::add_source(&name, Some(&target), None),
-                            "website" => players::add_source(&name, None, Some(&target)),
-                            _ => Err("Kind must be 'player' or 'website'.".to_string()),
+                    move |ctx, _, (name, kind, target): (String, String, String)| {
+                        if let Some(req_id) = stash_request(&next_a, ctx) {
+                            let _ = wtx_a.send((req_id, WriteOp::AddPlayer(name, kind, target)));
                         }
-                        .map_err(json_err)?;
-                        Ok((msg_json(&msg)?,))
+                        None
                     },
                 );
 
@@ -426,39 +445,80 @@ pub fn start_server(conn: Arc<SyncConnection>) -> DbusHandle {
             });
 
             cr.insert(OBJECT_PATH, &[iface], ());
-            let cr_cell = Mutex::new(cr);
-            server_conn.start_receive(
-                dbus::message::MatchRule::new_method_call(),
-                Box::new(move |msg, conn| {
-                    let _ = cr_cell.lock().handle_message(msg, conn);
-                    true
-                }),
-            );
-            loop {
-                while let Ok((req_id, res)) = reply_rx.try_recv() {
-                    in_flight.fetch_sub(1, Ordering::Relaxed);
-                    if let Some(reply_to) = PENDING.with(|map| map.borrow_mut().remove(&req_id)) {
-                        let msg = match res {
-                            Ok(json) => reply_to.method_return().append1(json),
-                            Err(err) => {
-                                let cmsg = std::ffi::CString::new(err.replace('\0', ""))
-                                    .unwrap_or_default();
-                                reply_to.error(&"org.freedesktop.DBus.Error.Failed".into(), &cmsg)
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(err) => {
+                    warn!("Failed to start D-Bus interface runtime: {err}");
+                    return;
+                }
+            };
+            let fd = conn.channel().watch().fd;
+            rt.block_on(async move {
+                let Ok(async_fd) = AsyncFd::with_interest(WatchFd(fd), Interest::READABLE) else {
+                    warn!("Failed to watch D-Bus socket descriptor");
+                    return;
+                };
+                let _ = conn.channel().read_write(Some(Duration::ZERO));
+                while let Some(msg) = conn.channel().pop_message() {
+                    let _ = cr.handle_message(msg, &conn);
+                }
+                conn.channel().flush();
+                loop {
+                    let interest = if conn.channel().watch().write {
+                        Interest::READABLE | Interest::WRITABLE
+                    } else {
+                        Interest::READABLE
+                    };
+                    tokio::select! {
+                        ready = async_fd.ready(interest) => {
+                            let Ok(mut guard) = ready else {
+                                break;
+                            };
+                            guard.clear_ready();
+                            let _ = conn.channel().read_write(Some(Duration::ZERO));
+                            while let Some(msg) = conn.channel().pop_message() {
+                                let _ = cr.handle_message(msg, &conn);
                             }
-                        };
-                        let _ = server_conn.send(msg);
+                            conn.channel().flush();
+                        }
+                        msg = wake_rx.recv() => {
+                            let Some(ev) = msg else { break; };
+                            match ev {
+                                WakeMsg::Signal(what) => {
+                                    let sig = Message::signal(
+                                        &DbusPath::from(OBJECT_PATH),
+                                        &Interface::from(INTERFACE_NAME),
+                                        &Member::from("Changed"),
+                                    )
+                                    .append1(what);
+                                    let _ = conn.send(sig);
+                                }
+                                WakeMsg::Reply(req_id, res) => {
+                                    let reply_to = PENDING.with(|m| m.borrow_mut().remove(&req_id));
+                                    if let Some(reply_to) = reply_to {
+                                        let out = match res {
+                                            Ok(json) => reply_to.method_return().append1(json),
+                                            Err(err) => {
+                                                let cmsg = std::ffi::CString::new(err.replace('\0', ""))
+                                                    .unwrap_or_default();
+                                                reply_to.error(
+                                                    &"org.freedesktop.DBus.Error.Failed".into(),
+                                                    &cmsg,
+                                                )
+                                            }
+                                        };
+                                        let _ = conn.send(out);
+                                    }
+                                }
+                            }
+                            conn.channel().flush();
+                        }
                     }
                 }
-                let timeout = if in_flight.load(Ordering::Relaxed) > 0 {
-                    Duration::from_millis(20)
-                } else {
-                    Duration::from_secs(60)
-                };
-                if let Err(err) = server_conn.process(timeout) {
-                    warn!("D-Bus interface loop stopped: {err}");
-                    break;
-                }
-            }
+            });
         });
 
     handle

@@ -2,14 +2,18 @@ use std::path::Path;
 
 use serde::Serialize;
 use serde_json::{Map, Value};
-use toml_edit::{Array, DocumentMut, Item, Table};
+use toml_edit::{Array, DocumentMut, Item, Table, TableLike};
 
 use crate::{
     config::{
         edit::{edit_config_atomic, load_config_fresh},
         load_default_config,
-        schema::{Config, PlayerConfigLayer, WebPlayerConfigLayer, MIN_ARTWORK_TIMEOUT_MS},
+        schema::{
+            validate_pattern, Config, PlayerConfigLayer, WebPlayerConfigLayer,
+            MIN_ARTWORK_TIMEOUT_MS,
+        },
     },
+    template,
     utils::normalize_player_identity,
 };
 
@@ -17,6 +21,10 @@ const SECRET_PATHS: &[&[&str]] = &[
     &["cover", "provider", "imgbb", "api_key"],
     &["cover", "provider", "catbox", "user_hash"],
 ];
+const VALID_COVER_PROVIDERS: &[&str] = &["catbox", "musicbrainz", "imgbb"];
+const VALID_LITTER_HOURS: &[u64] = &[1, 12, 24, 72];
+const IMGBB_MIN_EXPIRATION: u64 = 60;
+const IMGBB_MAX_EXPIRATION: u64 = 15_552_000;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SettingEntry {
@@ -24,6 +32,8 @@ pub struct SettingEntry {
     pub value: Value,
     pub default: Value,
     pub modified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective: Option<Value>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub secret: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -101,7 +111,14 @@ fn collect_global_entries(
         if def_v.is_object() {
             collect_global_entries(prefix, eff_v, def_v, user, out);
         } else {
-            push_entry(prefix.clone(), eff_v.clone(), def_v.clone(), user, out);
+            push_entry(
+                prefix.clone(),
+                eff_v.clone(),
+                def_v.clone(),
+                None,
+                user,
+                out,
+            );
         }
         prefix.pop();
     }
@@ -111,6 +128,7 @@ fn collect_map_entries<T: Serialize + Default>(
     section: &str,
     effective: &std::collections::HashMap<String, T>,
     bundled: &std::collections::HashMap<String, T>,
+    resolved_fn: impl Fn(&str) -> Option<Value>,
     user: &toml::Value,
     out: &mut Vec<SettingEntry>,
 ) {
@@ -130,6 +148,7 @@ fn collect_map_entries<T: Serialize + Default>(
             .get(&key)
             .and_then(|v| serde_json::to_value(v).ok())
             .unwrap_or_else(|| empty_layer.clone());
+        let resolved_val = resolved_fn(&key);
         let (Some(eff_map), Some(def_map)) = (eff_val.as_object(), def_val.as_object()) else {
             continue;
         };
@@ -139,7 +158,13 @@ fn collect_map_entries<T: Serialize + Default>(
             let path = vec![section.to_string(), key.clone(), field.clone()];
             let ev = eff_map.get(field).cloned().unwrap_or(Value::Null);
             let dv = def_map.get(field).cloned().unwrap_or(Value::Null);
-            push_entry(path, ev, dv, user, out);
+            let res_field = resolved_val
+                .as_ref()
+                .and_then(|v| v.as_object())
+                .and_then(|m| m.get(field))
+                .cloned()
+                .unwrap_or_else(|| ev.clone());
+            push_entry(path, ev, dv, Some(res_field), user, out);
         }
     }
 }
@@ -148,6 +173,7 @@ fn push_entry(
     path: Vec<String>,
     eff: Value,
     def: Value,
+    effective: Option<Value>,
     user: &toml::Value,
     out: &mut Vec<SettingEntry>,
 ) {
@@ -159,6 +185,7 @@ fn push_entry(
             value: Value::Null,
             default: Value::Null,
             modified,
+            effective: None,
             secret: true,
             is_set: Some(is_set),
         });
@@ -168,6 +195,7 @@ fn push_entry(
             value: eff,
             default: def,
             modified,
+            effective,
             secret: false,
             is_set: None,
         });
@@ -184,6 +212,8 @@ pub fn get_settings(path: &Path) -> Result<SettingsOutput, String> {
 pub fn build_settings(cfg: &Config, defaults: &Config, user: &toml::Value) -> SettingsOutput {
     let eff_val = serde_json::to_value(cfg).unwrap_or(Value::Object(Map::new()));
     let def_val = serde_json::to_value(defaults).unwrap_or(Value::Object(Map::new()));
+    let player_resolved = cfg.effective_player_configs();
+    let web_resolved = cfg.effective_web_player_configs();
     let mut settings = Vec::new();
     let mut prefix = Vec::new();
     collect_global_entries(&mut prefix, &eff_val, &def_val, user, &mut settings);
@@ -191,6 +221,14 @@ pub fn build_settings(cfg: &Config, defaults: &Config, user: &toml::Value) -> Se
         "player",
         &cfg.merged_player,
         &cfg.bundled_player,
+        |key| {
+            let p = if key == "default" {
+                cfg.resolve_default_player_base().0
+            } else {
+                player_resolved.get(key)?.clone()
+            };
+            serde_json::to_value(p).ok()
+        },
         user,
         &mut settings,
     );
@@ -198,6 +236,21 @@ pub fn build_settings(cfg: &Config, defaults: &Config, user: &toml::Value) -> Se
         "web_player",
         &cfg.merged_web_player,
         &cfg.bundled_web_player,
+        |key| {
+            let wp = web_resolved.get(key)?.clone();
+            let mut val = serde_json::to_value(wp.clone().into_player_config()).ok()?;
+            if let Some(m) = val.as_object_mut() {
+                m.insert(
+                    "match_patterns".to_string(),
+                    serde_json::to_value(&wp.match_patterns).unwrap_or(Value::Null),
+                );
+                m.insert(
+                    "title_suffix".to_string(),
+                    serde_json::to_value(&wp.title_suffix).unwrap_or(Value::Null),
+                );
+            }
+            Some(val)
+        },
         user,
         &mut settings,
     );
@@ -245,6 +298,166 @@ fn validate_path(path: &[String], defaults: &Config) -> Result<bool, String> {
     Ok(false)
 }
 
+fn validate_setting_value(path: &[String], value: &Value) -> Result<(), String> {
+    let joined = path.join(".");
+    let segs: Vec<&str> = path.iter().map(String::as_str).collect();
+    match segs.as_slice() {
+        ["interval"] | ["fallback_poll_interval"] => {
+            let n = value
+                .as_u64()
+                .ok_or_else(|| format!("{joined} must be a whole number of milliseconds."))?;
+            if n == 0 {
+                return Err(format!("{joined} must be at least 1 ms."));
+            }
+        }
+        ["template", "details" | "state" | "large_text" | "small_text"] => {
+            let s = value
+                .as_str()
+                .ok_or_else(|| format!("{joined} must be a text template."))?;
+            template::validate_template(s)
+                .map_err(|e| format!("{joined} has an invalid template: {e}"))?;
+        }
+        ["cover", "artwork_timeout_ms"] => {
+            let n = value
+                .as_u64()
+                .ok_or_else(|| format!("{joined} must be a whole number of milliseconds."))?;
+            if n < MIN_ARTWORK_TIMEOUT_MS {
+                return Err(format!(
+                    "cover.artwork_timeout_ms must be at least {MIN_ARTWORK_TIMEOUT_MS} ms."
+                ));
+            }
+        }
+        ["cover", "provider", "provider"] => {
+            let arr = value
+                .as_array()
+                .ok_or_else(|| format!("{joined} must be a list of provider names."))?;
+            for item in arr {
+                let name = item
+                    .as_str()
+                    .ok_or_else(|| format!("{joined} must contain only provider names."))?;
+                if !VALID_COVER_PROVIDERS.contains(&name) {
+                    return Err(format!(
+                        "Unknown cover provider '{name}'. Allowed values: catbox, musicbrainz, imgbb."
+                    ));
+                }
+            }
+        }
+        ["cover", "provider", "catbox", "litter_hours"] => {
+            let n = value
+                .as_u64()
+                .ok_or_else(|| format!("{joined} must be 1, 12, 24, or 72."))?;
+            if !VALID_LITTER_HOURS.contains(&n) {
+                return Err(
+                    "cover.provider.catbox.litter_hours must be 1, 12, 24, or 72.".to_string(),
+                );
+            }
+        }
+        ["cover", "provider", "musicbrainz", "min_score"] => {
+            let n = value
+                .as_u64()
+                .ok_or_else(|| format!("{joined} must be a whole number from 0 to 100."))?;
+            if n > 100 {
+                return Err(
+                    "cover.provider.musicbrainz.min_score must be between 0 and 100.".to_string(),
+                );
+            }
+        }
+        ["cover", "provider", "imgbb", "expiration"] => {
+            let n = value.as_u64().ok_or_else(|| {
+                format!(
+                    "{joined} must be 0 or between {IMGBB_MIN_EXPIRATION} and {IMGBB_MAX_EXPIRATION} seconds."
+                )
+            })?;
+            if n != 0 && !(IMGBB_MIN_EXPIRATION..=IMGBB_MAX_EXPIRATION).contains(&n) {
+                return Err(format!(
+                    "cover.provider.imgbb.expiration must be 0 or between {IMGBB_MIN_EXPIRATION} and {IMGBB_MAX_EXPIRATION} seconds."
+                ));
+            }
+        }
+        ["cover", "cache", "max_size_mb" | "max_entries" | "ttl_hours"] => {
+            let n = value
+                .as_u64()
+                .ok_or_else(|| format!("{joined} must be a positive whole number."))?;
+            if n == 0 {
+                return Err(format!("{joined} must be greater than zero."));
+            }
+        }
+        ["allowed_players"] => {
+            let arr = value
+                .as_array()
+                .ok_or_else(|| format!("{joined} must be a list of player patterns."))?;
+            for item in arr {
+                let p = item
+                    .as_str()
+                    .ok_or_else(|| format!("{joined} must contain only text patterns."))?;
+                validate_pattern(p)?;
+            }
+        }
+        ["player" | "web_player", key, field] => {
+            if *segs[0] == *"player" {
+                validate_pattern(key)?;
+            }
+            match *field {
+                "match_pattern" => {
+                    let p = value
+                        .as_str()
+                        .ok_or_else(|| format!("{joined} must be a text pattern."))?;
+                    validate_pattern(p)?;
+                }
+                "match_patterns" => {
+                    let arr = value
+                        .as_array()
+                        .ok_or_else(|| format!("{joined} must be a list of text patterns."))?;
+                    for item in arr {
+                        let p = item
+                            .as_str()
+                            .ok_or_else(|| format!("{joined} must contain only text patterns."))?;
+                        validate_pattern(p)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn friendly_config_error(path: &[String], raw: String) -> String {
+    let joined = path.join(".");
+    if is_secret_path(path) {
+        return format!("Could not update '{joined}'.");
+    }
+    if raw.contains("Figment error")
+        || raw.contains("invalid type")
+        || raw.contains("unknown variant")
+    {
+        let hint = match path.last().map(String::as_str) {
+            Some("default") if path.first().map(String::as_str) == Some("activity_type") => {
+                "must be listening, watching, playing, or competing"
+            }
+            Some("override_activity_type") => "must be listening, watching, playing, or competing",
+            Some("status_display_type") => "must be name, state, or details",
+            Some("while_artwork_loads") => "must be icon, previous, or hidden",
+            _ if raw.contains("expected bool") || raw.contains("boolean") => {
+                "must be true or false"
+            }
+            _ if raw.contains("expected u64")
+                || raw.contains("expected usize")
+                || raw.contains("expected u8")
+                || raw.contains("integer") =>
+            {
+                "must be a whole number in range"
+            }
+            _ if raw.contains("sequence") => "must be a list of strings",
+            _ if raw.contains("string") => "must be text",
+            _ => "has an invalid value",
+        };
+        return format!("{joined} {hint}.");
+    }
+    raw
+}
+
 fn json_to_toml_item(value: &Value) -> Result<Item, String> {
     match value {
         Value::Bool(b) => Ok(toml_edit::value(*b)),
@@ -273,7 +486,7 @@ fn json_to_toml_item(value: &Value) -> Result<Item, String> {
     }
 }
 
-fn resolve_map_key(table: &Table, idx: usize, path: &[String]) -> String {
+fn resolve_map_key_like(table: &dyn TableLike, idx: usize, path: &[String]) -> String {
     if idx == 1 && matches!(path[0].as_str(), "player" | "web_player") {
         let norm = normalize_player_identity(&path[1]);
         table
@@ -299,24 +512,21 @@ fn file_header_comment(doc: &DocumentMut) -> Option<String> {
 
 fn remove_path_and_prune(doc: &mut DocumentMut, path: &[String]) {
     let header = file_header_comment(doc);
-    fn inner(table: &mut Table, path: &[String], idx: usize) {
-        let key = resolve_map_key(table, idx, path);
+    fn inner(table: &mut dyn TableLike, path: &[String], idx: usize) {
+        let key = resolve_map_key_like(table, idx, path);
         if idx + 1 == path.len() {
             table.remove(&key);
             return;
         }
-        if let Some(child) = table.get_mut(&key).and_then(Item::as_table_mut) {
-            inner(child, path, idx + 1);
-            if child.is_empty() {
-                table.remove(&key);
+        let is_empty = match table.get_mut(&key).and_then(Item::as_table_like_mut) {
+            Some(child) => {
+                inner(child, path, idx + 1);
+                child.is_empty()
             }
-        } else if let Some(inline) = table.get_mut(&key).and_then(Item::as_inline_table_mut) {
-            if idx + 2 == path.len() {
-                inline.remove(&path[idx + 1]);
-                if inline.is_empty() {
-                    table.remove(&key);
-                }
-            }
+            None => false,
+        };
+        if is_empty {
+            table.remove(&key);
         }
     }
     inner(doc.as_table_mut(), path, 0);
@@ -335,31 +545,22 @@ fn remove_path_and_prune(doc: &mut DocumentMut, path: &[String]) {
 pub fn set_setting(cfg_path: &Path, path: &[String], value_json: &str) -> Result<(), String> {
     let defaults = load_default_config().map_err(|e| e.to_string())?;
     let is_layer_entry = validate_path(path, &defaults)?;
-    let secret = is_secret_path(path);
     let value: Value = serde_json::from_str(value_json)
         .map_err(|_| "Invalid JSON value for setting.".to_string())?;
 
     if value.is_null() {
-        if secret || is_layer_entry {
+        if is_secret_path(path) || is_layer_entry {
             return reset_setting(cfg_path, path);
         }
         return Err(format!("'{}' cannot be null.", path.join(".")));
     }
-    if path.len() == 2 && path[0] == "cover" && path[1] == "artwork_timeout_ms" {
-        if let Some(n) = value.as_u64() {
-            if n < MIN_ARTWORK_TIMEOUT_MS {
-                return Err(format!(
-                    "cover.artwork_timeout_ms must be at least {MIN_ARTWORK_TIMEOUT_MS}."
-                ));
-            }
-        }
-    }
+    validate_setting_value(path, &value)?;
 
     let item = json_to_toml_item(&value)?;
-    let result = edit_config_atomic(cfg_path, |doc| {
-        let mut table = doc.as_table_mut();
+    edit_config_atomic(cfg_path, |doc| {
+        let mut table: &mut dyn TableLike = doc.as_table_mut();
         for (idx, _) in path[..path.len() - 1].iter().enumerate() {
-            let key = resolve_map_key(table, idx, path);
+            let key = resolve_map_key_like(table, idx, path);
             if !table.contains_key(&key) {
                 let mut child = Table::new();
                 child.set_implicit(true);
@@ -367,7 +568,7 @@ pub fn set_setting(cfg_path: &Path, path: &[String], value_json: &str) -> Result
             }
             table = table
                 .get_mut(&key)
-                .and_then(Item::as_table_mut)
+                .and_then(Item::as_table_like_mut)
                 .ok_or_else(|| {
                     format!(
                         "'{}' in config.toml is not a table.",
@@ -375,19 +576,15 @@ pub fn set_setting(cfg_path: &Path, path: &[String], value_json: &str) -> Result
                     )
                 })?;
         }
-        let leaf = resolve_map_key(table, path.len() - 1, path);
+        let leaf = resolve_map_key_like(table, path.len() - 1, path);
         if let Some(existing) = table.get_mut(&leaf) {
             *existing = item;
         } else {
             table.insert(&leaf, item);
         }
         Ok(())
-    });
-    if secret {
-        result.map_err(|_| format!("Could not update '{}'.", path.join(".")))
-    } else {
-        result
-    }
+    })
+    .map_err(|e| friendly_config_error(path, e))
 }
 
 pub fn reset_setting(cfg_path: &Path, path: &[String]) -> Result<(), String> {

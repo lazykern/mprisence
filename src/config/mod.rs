@@ -91,6 +91,7 @@ impl ConfigManager {
             .read()
             .expect("Failed to read config: RwLock poisoned")
             .interval
+            .max(1)
     }
 
     pub fn event_driven(&self) -> bool {
@@ -105,6 +106,7 @@ impl ConfigManager {
             .read()
             .expect("Failed to read config: RwLock poisoned")
             .fallback_poll_interval
+            .max(1)
     }
 
     pub fn allowed_players(&self) -> Vec<String> {
@@ -563,6 +565,20 @@ pub(crate) fn parse_config_str(user_toml: &str) -> Result<Config, ConfigError> {
 }
 
 fn enforce_artwork_timeout_floor(config: &mut Config) {
+    if config.interval == 0 {
+        log::warn!(
+            "interval = 0 is invalid; using {} ms",
+            schema::DEFAULT_INTERVAL
+        );
+        config.interval = schema::DEFAULT_INTERVAL;
+    }
+    if config.fallback_poll_interval == 0 {
+        log::warn!(
+            "fallback_poll_interval = 0 is invalid; using {} ms",
+            schema::DEFAULT_FALLBACK_POLL_INTERVAL
+        );
+        config.fallback_poll_interval = schema::DEFAULT_FALLBACK_POLL_INTERVAL;
+    }
     if config.cover.artwork_timeout_ms < schema::MIN_ARTWORK_TIMEOUT_MS {
         log::warn!(
             "cover.artwork_timeout_ms = {} is below the {} ms minimum; using {}",

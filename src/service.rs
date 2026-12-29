@@ -3,12 +3,14 @@ use std::{
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
 
-use dbus::blocking::{stdintf::org_freedesktop_dbus::RequestNameReply, Connection, SyncConnection};
+use dbus::{
+    blocking::{stdintf::org_freedesktop_dbus::RequestNameReply, Connection, SyncConnection},
+    channel::{BusType, Channel},
+};
 use log::warn;
 
 use crate::autostart;
@@ -66,16 +68,18 @@ pub fn exec_daemon() -> Result<(), String> {
     Err(format!("Could not start {}: {err}", daemon.display()))
 }
 
-pub fn claim_bus_name() -> Option<Arc<SyncConnection>> {
-    let conn = match SyncConnection::new_session() {
-        Ok(conn) => conn,
+pub fn claim_bus_name() -> Option<SyncConnection> {
+    let mut channel = match Channel::get_private(BusType::Session) {
+        Ok(ch) => ch,
         Err(err) => {
             warn!("Failed to connect to session bus to claim {BUS_NAME}: {err}");
             return None;
         }
     };
+    channel.set_watch_enabled(true);
+    let conn = SyncConnection::from(channel);
     match conn.request_name(BUS_NAME, false, false, true) {
-        Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => Some(Arc::new(conn)),
+        Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => Some(conn),
         Ok(_) => {
             warn!("D-Bus name {BUS_NAME} is already taken by another instance");
             None

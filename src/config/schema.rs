@@ -833,7 +833,7 @@ impl Config {
         resolved
     }
 
-    fn resolve_default_player_base(&self) -> (PlayerConfig, bool) {
+    pub(crate) fn resolve_default_player_base(&self) -> (PlayerConfig, bool) {
         let mut resolved = PlayerConfig::default();
         let mut ignore_unmatched = resolved.ignore;
 
@@ -978,6 +978,48 @@ fn is_wildcard_pattern(s: &str) -> bool {
 
 fn is_regex_pattern(s: &str) -> bool {
     (s.starts_with("re:") && s.len() > 3) || (s.starts_with('/') && s.ends_with('/') && s.len() > 2)
+}
+
+pub fn validate_pattern(pattern: &str) -> Result<(), String> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return Err("Pattern cannot be empty.".to_string());
+    }
+    let body = trimmed
+        .strip_prefix("identity:")
+        .or_else(|| trimmed.strip_prefix("bus:"))
+        .or_else(|| trimmed.strip_prefix("player:"))
+        .or_else(|| trimmed.strip_prefix("web_player:"))
+        .unwrap_or(trimmed);
+    if body.is_empty() {
+        return Err(format!("Pattern '{pattern}' is empty after its prefix."));
+    }
+    if body == "re:" || body == "//" {
+        return Err(format!(
+            "Pattern '{pattern}' has an empty regular expression."
+        ));
+    }
+    if is_regex_pattern(body) {
+        let raw = body
+            .strip_prefix("re:")
+            .unwrap_or_else(|| body.trim_start_matches('/').trim_end_matches('/'));
+        RegexBuilder::new(raw)
+            .case_insensitive(true)
+            .build()
+            .map_err(|e| format!("Invalid regular expression '{pattern}': {e}"))?;
+    } else if is_wildcard_pattern(body) {
+        let mut re = String::from("^");
+        for ch in body.chars() {
+            match ch {
+                '*' => re.push_str(".*"),
+                '?' => re.push('.'),
+                _ => re.push_str(&regex::escape(&ch.to_string())),
+            }
+        }
+        re.push('$');
+        Regex::new(&re).map_err(|e| format!("Invalid wildcard pattern '{pattern}': {e}"))?;
+    }
+    Ok(())
 }
 
 fn pattern_specificity(s: &str) -> usize {

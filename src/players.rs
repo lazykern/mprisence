@@ -260,65 +260,66 @@ pub fn list_players_with_builtins(cfg: &Config, entries: &[ListedPlayer]) -> Vec
     let player_configs = cfg.effective_player_configs();
     let web_configs = cfg.effective_web_player_configs();
 
-    for key in cfg.bundled_player.keys() {
-        let id = format!("player:{key}");
-        if key == "default" || present.contains(&id) {
-            continue;
+    let push_builtins = |items: &mut Vec<PlayerItem>, keys: Vec<String>, is_web: bool| {
+        for key in keys {
+            let id = if is_web {
+                format!("web:{key}")
+            } else {
+                format!("player:{key}")
+            };
+            if key == "default" || present.contains(&id) {
+                continue;
+            }
+            let (name, ignored, allowed) = if is_web {
+                let r = web_configs.get(&key);
+                (
+                    r.and_then(|c| c.name.clone())
+                        .unwrap_or_else(|| key.clone()),
+                    r.is_some_and(|c| c.ignore),
+                    !scoped_only || cfg.is_source_allowed("", "", &[], Some(&key)),
+                )
+            } else {
+                let r = player_configs.get(&key);
+                (
+                    r.and_then(|c| c.name.clone())
+                        .unwrap_or_else(|| key.clone()),
+                    r.is_some_and(|c| c.ignore),
+                    !scoped_only
+                        || cfg.is_source_allowed(&key, &key, std::slice::from_ref(&key), None),
+                )
+            };
+            let (blocked_reason, blocked_option) = if is_web && !cfg.web_player_enabled {
+                (Some(BLOCKED_WEB_DISABLED), Some("web_player_enabled"))
+            } else if !allowed {
+                (Some(BLOCKED_ALLOWED_PLAYERS), Some("allowed_players"))
+            } else {
+                (None, None)
+            };
+            items.push(PlayerItem {
+                id,
+                name,
+                kind: if is_web { "website" } else { "player" },
+                title: None,
+                state: None,
+                shown: !ignored && (!is_web || cfg.web_player_enabled) && allowed,
+                running: false,
+                blocked_reason,
+                blocked_option,
+                built_in: Some(true),
+            });
         }
-        let resolved = player_configs.get(key);
-        let name = resolved
-            .and_then(|c| c.name.clone())
-            .unwrap_or_else(|| key.clone());
-        let allowed =
-            !scoped_only || cfg.is_source_allowed(key, key, std::slice::from_ref(key), None);
-        let (blocked_reason, blocked_option) = if !allowed {
-            (Some(BLOCKED_ALLOWED_PLAYERS), Some("allowed_players"))
-        } else {
-            (None, None)
-        };
-        items.push(PlayerItem {
-            id,
-            name,
-            kind: "player",
-            title: None,
-            state: None,
-            shown: !resolved.is_some_and(|c| c.ignore) && allowed,
-            running: false,
-            blocked_reason,
-            blocked_option,
-            built_in: Some(true),
-        });
-    }
-    for key in cfg.bundled_web_player.keys() {
-        let id = format!("web:{key}");
-        if key == "default" || present.contains(&id) {
-            continue;
-        }
-        let resolved = web_configs.get(key);
-        let name = resolved
-            .and_then(|c| c.name.clone())
-            .unwrap_or_else(|| key.clone());
-        let allowed = !scoped_only || cfg.is_source_allowed("", "", &[], Some(key));
-        let (blocked_reason, blocked_option) = if !cfg.web_player_enabled {
-            (Some(BLOCKED_WEB_DISABLED), Some("web_player_enabled"))
-        } else if !allowed {
-            (Some(BLOCKED_ALLOWED_PLAYERS), Some("allowed_players"))
-        } else {
-            (None, None)
-        };
-        items.push(PlayerItem {
-            id,
-            name,
-            kind: "website",
-            title: None,
-            state: None,
-            shown: !resolved.is_some_and(|c| c.ignore) && cfg.web_player_enabled && allowed,
-            running: false,
-            blocked_reason,
-            blocked_option,
-            built_in: Some(true),
-        });
-    }
+    };
+
+    push_builtins(
+        &mut items,
+        cfg.bundled_player.keys().cloned().collect(),
+        false,
+    );
+    push_builtins(
+        &mut items,
+        cfg.bundled_web_player.keys().cloned().collect(),
+        true,
+    );
     items.sort_by(|a, b| {
         b.running
             .cmp(&a.running)

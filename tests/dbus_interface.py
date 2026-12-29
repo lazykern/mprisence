@@ -51,6 +51,19 @@ class FakePlayer(dbus.service.Object):
             ),
         }
 
+    def set_track(self, title, track_id="/t/2"):
+        md = dict(self.props["Metadata"])
+        md["xesam:title"] = dbus.String(title)
+        md["mpris:trackid"] = dbus.ObjectPath(track_id)
+        self.props["Metadata"] = dbus.Dictionary(md, signature="sv")
+        self.PropertiesChanged(
+            PLAYER, {"PlaybackStatus": self.props["PlaybackStatus"], "Metadata": self.props["Metadata"]}, []
+        )
+
+    @dbus.service.signal(PROPERTIES, signature="sa{sv}as")
+    def PropertiesChanged(self, interface, changed, invalidated):
+        pass
+
     def close(self):
         self.remove_from_connection()
         self.conn.close()
@@ -237,22 +250,71 @@ def main():
                 prev_live = call_json(p, "PreviewText", dbus.Array(["{{{title}}} - {{{player}}}"], signature="s"))
                 assert prev_live["lines"][0]["text"] == "DBus Test Song - VLC Media Player", prev_live
 
-                # Drain signals, verify NO per-second Changed("state") for position
+                # Drain signals, verify NO per-second Changed("state") for position,
+                # and verify voluntary_ctxt_switches on mprisence-dbus stays flat while idle.
                 pos1 = act["position_ms"]
                 time.sleep(0.25)
                 while not changed.empty():
                     changed.get_nowait()
-                time.sleep(1.3)
-                pos2 = call_json(p, "GetState")["activities"][0]["position_ms"]
-                assert pos2 > pos1, (pos1, pos2)
+                dbus_tid = None
+                for tdir in Path(f"/proc/{proc.pid}/task").iterdir():
+                    if (tdir / "comm").read_text().strip() == "mprisence-dbus":
+                        dbus_tid = tdir.name
+                        break
+                assert dbus_tid is not None, "mprisence-dbus thread not found"
+                def read_vcs(tid):
+                    for ln in Path(f"/proc/{tid}/status").read_text().splitlines():
+                        if ln.startswith("voluntary_ctxt_switches:"):
+                            return int(ln.split()[1])
+                    raise AssertionError("voluntary_ctxt_switches missing")
+                vcs_before = read_vcs(dbus_tid)
+                time.sleep(3.0)
+                vcs_after = read_vcs(dbus_tid)
+                assert vcs_after == vcs_before, f"mprisence-dbus woke while idle: {vcs_before} -> {vcs_after}"
                 state_sigs = []
                 while not changed.empty():
                     state_sigs.append(changed.get_nowait())
                 assert "state" not in state_sigs, f"unexpected per-second state signals: {state_sigs}"
-                print("PASS: GetState, live position without signal spam, PreviewText")
+                pos2 = call_json(p, "GetState")["activities"][0]["position_ms"]
+                assert pos2 > pos1, (pos1, pos2)
+                print("PASS: GetState, live position without signal spam, idle thread flat, PreviewText")
 
-                # 4. GetPlayers with built-ins + slow player must not block GetState
-                gp = call_json(p, "GetPlayers")
+                # 3b. Changed("state") on track change and Changed("settings") on hand edit
+                # with NO method calls while waiting.
+                while not changed.empty():
+                    changed.get_nowait()
+                player.set_track("Second Song", "/t/2")
+                got = []
+                t_dead = time.monotonic() + 1.0
+                while time.monotonic() < t_dead and "state" not in got:
+                    try:
+                        got.append(changed.get(timeout=0.05))
+                    except queue.Empty:
+                        pass
+                assert "state" in got, f"missing proactive state signal after track change: {got}"
+                while not changed.empty():
+                    changed.get_nowait()
+                cfg_path.write_text(cfg_path.read_text() + "\n# hand edit\n")
+                got_s = []
+                t_dead = time.monotonic() + 1.0
+                while time.monotonic() < t_dead and "settings" not in got_s:
+                    try:
+                        got_s.append(changed.get(timeout=0.05))
+                    except queue.Empty:
+                        pass
+                assert "settings" in got_s, f"missing proactive settings signal after hand edit: {got_s}"
+                print("PASS: proactive Changed(state) and Changed(settings) signals")
+
+                # 4. GetPlayers with built-ins + 3 calls cause NO false Changed("players")
+                for _ in range(3):
+                    gp = call_json(p, "GetPlayers")
+                while not changed.empty():
+                    changed.get_nowait()
+                time.sleep(2.2)
+                p_sigs = []
+                while not changed.empty():
+                    p_sigs.append(changed.get_nowait())
+                assert "players" not in p_sigs, f"false players signal after GetPlayers: {p_sigs}"
                 by_id = {it["id"]: it for it in gp["players"]}
                 assert by_id["player:vlc"]["running"] is True
                 assert by_id["player:vlc"]["built_in"] is True
@@ -260,28 +322,33 @@ def main():
                 assert by_id["player:strawberry"]["built_in"] is True
                 assert by_id["web:youtube_music"]["built_in"] is True
 
+                # Slow player must not block GetState during GetPlayers, SetPlayerShown, or AddPlayer
                 slow_player = FakePlayer("slowapp", "Slow App", delay=1.2)
-                t_resp = {}
-                def slow_get_players():
-                    slow_bus = dbus.bus.BusConnection(os.environ["DBUS_SESSION_BUS_ADDRESS"])
-                    try:
-                        raw = iface_proxy(slow_bus).GetPlayers(timeout=15)
-                        t_resp["gp"] = json.loads(str(raw))
-                    finally:
-                        slow_bus.close()
-                th = threading.Thread(target=slow_get_players, daemon=True)
-                th.start()
-                time.sleep(0.15)
-                t0 = time.monotonic()
-                call_json(p, "GetState")
-                call_json(p, "GetSettings")
-                dt = time.monotonic() - t0
-                assert dt < 0.5, f"slow player blocked interface for {dt:.2f}s"
-                th.join(timeout=15)
-                assert "gp" in t_resp and t_resp["gp"]["format"] == 1
+                for label, fn in (
+                    ("GetPlayers", lambda b: iface_proxy(b).GetPlayers(timeout=15)),
+                    ("SetPlayerShown", lambda b: iface_proxy(b).SetPlayerShown("player:vlc", True, timeout=15)),
+                    ("AddPlayer", lambda b: iface_proxy(b).AddPlayer("Tmp", "player", "tmpapp", timeout=15)),
+                ):
+                    holder = {}
+                    def run_call(fn=fn, holder=holder):
+                        cb = dbus.bus.BusConnection(os.environ["DBUS_SESSION_BUS_ADDRESS"])
+                        try:
+                            holder["raw"] = str(fn(cb))
+                        finally:
+                            cb.close()
+                    th = threading.Thread(target=run_call, daemon=True)
+                    th.start()
+                    time.sleep(0.15)
+                    t0 = time.monotonic()
+                    call_json(p, "GetState")
+                    dt = time.monotonic() - t0
+                    assert dt < 0.5, f"slow player blocked GetState during {label} for {dt:.2f}s"
+                    th.join(timeout=15)
+                    assert json.loads(holder["raw"])["format"] == 1
+                call_json(p, "RemoveEntry", "player", "tmp")
                 slow_player.close()
                 slow_player = None
-                print("PASS: GetPlayers with built-ins and slow player non-blocking")
+                print("PASS: GetPlayers built-ins, no false signal, slow player non-blocking on all 3 methods")
 
                 # 5. GetSettings / SetSetting / ResetSetting for every global option + dotted key + secrets
                 gs = call_json(p, "GetSettings")
@@ -289,6 +356,17 @@ def main():
                 assert ("player", "default", "ignore") in paths
                 assert ("web_player", "default", "show_icon") in paths
                 assert ("player", "gelly", "ignore") in paths
+                # Check effective values: inherited, website
+                assert paths[("player", "vlc", "show_icon")]["value"] is None
+                assert paths[("player", "vlc", "show_icon")]["effective"] is False
+                assert paths[("web_player", "youtube", "ignore")]["effective"] is True
+                assert paths[("web_player", "youtube", "show_icon")]["effective"] is False
+                # Override and verify effective reflects it
+                call_json(p, "SetSetting", dbus.Array(["player", "vlc", "show_icon"], signature="s"), "true")
+                ov_map = {tuple(e["path"]): e for e in call_json(p, "GetSettings")["settings"]}
+                assert ov_map[("player", "vlc", "show_icon")]["value"] is True
+                assert ov_map[("player", "vlc", "show_icon")]["effective"] is True
+                call_json(p, "ResetSetting", dbus.Array(["player", "vlc", "show_icon"], signature="s"))
 
                 secret_imgbb = "SUPER_SECRET_IMGBB_KEY_999"
                 secret_catbox = "SUPER_SECRET_CATBOX_HASH_888"
@@ -345,7 +423,7 @@ def main():
                 assert secret_imgbb not in cfg_text and secret_catbox not in cfg_text
                 print("PASS: GetSettings, SetSetting/ResetSetting for all options, dotted key, secrets redacted")
 
-                # 6. Bad inputs rejected and config untouched
+                # 6. Bad inputs rejected byte-for-byte with plain messages (no Figment leak)
                 before = cfg_path.read_text()
                 for path, bad in [
                     (["nonexistent"], "1"),
@@ -354,15 +432,47 @@ def main():
                     (["event_driven"], '"true"'),
                     (["event_driven"], "1"),
                     (["interval"], "1.5"),
+                    (["interval"], "0"),
+                    (["fallback_poll_interval"], "0"),
+                    (["template", "details"], '"{{#bad}}"'),
                     (["activity_type", "default"], '"bogus"'),
                     (["cover", "artwork_timeout_ms"], "100"),
                     (["cover", "cache", "max_size_mb"], "0"),
-                    (["cover", "provider", "musicbrainz", "min_score"], "300"),
-                    (["cover", "provider", "catbox", "litter_hours"], "300"),
+                    (["cover", "provider", "provider"], '["unknown_provider"]'),
+                    (["cover", "provider", "musicbrainz", "min_score"], "101"),
+                    (["cover", "provider", "catbox", "litter_hours"], "5"),
+                    (["cover", "provider", "imgbb", "expiration"], "30"),
+                    (["cover", "provider", "imgbb", "expiration"], "15552001"),
+                    (["allowed_players"], '["re:[bad"]'),
+                    (["player", "re:[bad", "ignore"], "true"),
+                    (["player", "vlc", "match_pattern"], '"re:[bad"'),
                 ]:
-                    expect_dbus_err(p, "SetSetting", dbus.Array(path, signature="s"), bad)
+                    err = expect_dbus_err(p, "SetSetting", dbus.Array(path, signature="s"), bad)
+                    assert "Figment" not in err, f"raw Figment error leaked for {path}: {err}"
                 assert cfg_path.read_text() == before
-                print("PASS: bad inputs refused cleanly")
+                # ImgBB expiration 0 and 60 stay allowed
+                call_json(p, "SetSetting", dbus.Array(["cover", "provider", "imgbb", "expiration"], signature="s"), "0")
+                call_json(p, "SetSetting", dbus.Array(["cover", "provider", "imgbb", "expiration"], signature="s"), "60")
+                call_json(p, "ResetSetting", dbus.Array(["cover", "provider", "imgbb", "expiration"], signature="s"))
+                print("PASS: bad inputs refused cleanly byte-for-byte")
+
+                # 6b. Inline tables at both depths keep inline style and sibling keys
+                inline_cfg = (
+                    "cover = { cache = { max_size_mb = 32, ttl_hours = 24 } }\n"
+                    "[player]\n"
+                    "default = { ignore = false, show_icon = false }\n"
+                    "[web_player]\n"
+                    "youtube = { ignore = true, show_icon = false }\n"
+                )
+                cfg_path.write_text(inline_cfg)
+                call_json(p, "SetSetting", dbus.Array(["player", "default", "show_icon"], signature="s"), "true")
+                call_json(p, "SetSetting", dbus.Array(["web_player", "youtube", "show_icon"], signature="s"), "true")
+                call_json(p, "SetSetting", dbus.Array(["cover", "cache", "max_size_mb"], signature="s"), "64")
+                itxt = cfg_path.read_text()
+                assert "default = { ignore = false, show_icon = true }" in itxt, itxt
+                assert "youtube = { ignore = true, show_icon = true }" in itxt, itxt
+                assert "cover = { cache = { max_size_mb = 64, ttl_hours = 24 } }" in itxt, itxt
+                print("PASS: inline tables edited in place at both depths")
 
                 # 7. SetPlayerShown, AddPlayer, RemoveEntry
                 call_json(p, "AddPlayer", "Custom App", "player", "customapp")
@@ -474,6 +584,19 @@ def main():
                 p2.close()
                 holder.close()
             print("PASS: bus name already taken fallback")
+
+            # 12. Hand-written interval = 0 and fallback_poll_interval = 0 do not panic
+            for toml_text in (
+                "event_driven = false\ninterval = 0\n[cover.provider]\nprovider = []\n",
+                "event_driven = true\nfallback_poll_interval = 0\n[cover.provider]\nprovider = []\n",
+            ):
+                cfg_path.write_text(toml_text)
+                dp = subprocess.Popen([str(daemon_bin)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                time.sleep(0.4)
+                assert dp.poll() is None, f"mprisenced exited/panicked for {toml_text!r}"
+                dp.send_signal(signal.SIGTERM)
+                dp.wait(timeout=5)
+            print("PASS: interval=0 and fallback_poll_interval=0 do not panic")
     finally:
         loop.quit()
 
