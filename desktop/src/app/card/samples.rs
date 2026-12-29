@@ -155,7 +155,7 @@ fn row(
     chosen: bool,
     p: &Palette,
 ) -> bool {
-    const LABEL: f32 = 100.0;
+    const LABEL: f32 = 102.0;
     let galley = |ui: &Ui, text: &str, size, color, room: f32, rows| {
         let mut job = LayoutJob::simple(
             reorder_for_display(text).into_owned(),
@@ -167,7 +167,7 @@ fn row(
         job.wrap.break_anywhere = rows == 1;
         ui.fonts_mut(|f| f.layout_job(job))
     };
-    let room = (width - LABEL - SPACE_8).max(0.0);
+    let room = (width - LABEL).max(0.0);
     let name = galley(ui, label, 13.0, p.dim, LABEL - SPACE_8, 1);
     let value = galley(ui, said, 14.0, p.ink, room, 1);
     let note = long.then(|| galley(ui, LONG, 13.0, p.dim, room, 3));
@@ -175,16 +175,17 @@ fn row(
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     response.widget_info(|| WidgetInfo::selected(Role::Button, true, chosen, label));
     controls::named(ui, &response, &format!("{label}: {said}"));
+    let bar = rect.expand2(Vec2::new(SPACE_8, 0.0));
     if chosen {
-        ui.painter().rect_filled(rect, 4.0, p.sel);
+        ui.painter().rect_filled(bar, 4.0, p.fill);
     } else if response.hovered() {
-        ui.painter().rect_filled(rect, 4.0, p.hov);
+        ui.painter().rect_filled(bar, 4.0, p.hov);
     }
     if response.has_focus() {
-        theme::draw_focus_ring(ui, rect, 4.0, p);
+        theme::draw_focus_ring(ui, bar, 4.0, p);
     }
     let top = rect.top() + SPACE_4;
-    let left = rect.left() + SPACE_8;
+    let left = rect.left();
     let below = top + value.size().y;
     ui.painter().galley(Pos2::new(left, top), name, p.dim);
     ui.painter()

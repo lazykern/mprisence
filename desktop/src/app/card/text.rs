@@ -907,8 +907,9 @@ fn row(ui: &mut Ui, label: &str, now: &str, name: &str, enabled: bool, p: &Palet
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 24.0), sense);
     response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
     controls::named(ui, &response, &format!("Insert {label}"));
+    let bar = rect.expand2(Vec2::new(6.0, 0.0));
     if enabled && response.hovered() {
-        ui.painter().rect_filled(rect, 4.0, p.hov);
+        ui.painter().rect_filled(bar, 4.0, p.hov);
     }
     let split = rect.left() + width * 0.45;
     let put = |x: f32, room: f32, text: &str, color| {
@@ -928,7 +929,7 @@ fn row(ui: &mut Ui, label: &str, now: &str, name: &str, enabled: bool, p: &Palet
     put(rect.left(), split - rect.left() - SPACE_8, label, ink);
     put(split, rect.right() - split, now, p.dim);
     if response.has_focus() {
-        theme::draw_focus_ring(ui, rect, 4.0, p);
+        theme::draw_focus_ring(ui, bar, 4.0, p);
     }
     response.on_hover_text(name).clicked()
 }
