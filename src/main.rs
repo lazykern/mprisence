@@ -30,6 +30,7 @@ mod discord;
 mod error;
 mod metadata;
 mod player;
+mod players;
 mod presence;
 mod service;
 mod template;
@@ -227,10 +228,9 @@ impl Mprisence {
 
         trace!("Scanning for active media players");
 
-        let selected = self
-            .config
-            .with_config(player::listing::select_active_players)
-            .map_err(MprisenceError::Discovery)?;
+        let cfg = self.config.snapshot();
+        let selected =
+            player::listing::select_active_players(&cfg).map_err(MprisenceError::Discovery)?;
         for warning in selected.warnings {
             warn!("Skipping MPRIS player after discovery failure: {}", warning);
         }
