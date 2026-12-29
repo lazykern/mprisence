@@ -742,3 +742,24 @@ fn a_player_and_a_website_of_one_name_are_told_apart() {
     page.button("YouTube Music (website) settings");
     page.harness.get_by_label("Website settings");
 }
+
+#[test]
+fn what_was_just_added_can_be_undone() {
+    let mut page = page_sized(OWN, many(), 700.0);
+    page.button("Add a player or website");
+    page.button("Add Tauon");
+    page.answer(Reply::TurnedOn {
+        asked: "new-player:bus:tauon".into(),
+        result: Ok("player:tauon".into()),
+    });
+    page.harness.get_by_label("Tauon added");
+    page.button("Undo");
+    assert_eq!(
+        page.asked().pop(),
+        Some(Action::Remove {
+            id: "player:tauon".into(),
+            label: "Tauon".into(),
+            undo: Vec::new(),
+        })
+    );
+}

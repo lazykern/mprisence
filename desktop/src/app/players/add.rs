@@ -28,6 +28,8 @@ pub struct AddForm {
     /// The entry that already covers what was typed.
     known: Option<(String, String)>,
     sending: bool,
+    /// The name that went with the last request.
+    pub(super) sent: String,
 }
 
 impl Default for AddForm {
@@ -40,6 +42,7 @@ impl Default for AddForm {
             error: None,
             known: None,
             sending: false,
+            sent: String::new(),
         }
     }
 }
@@ -111,6 +114,7 @@ fn submit(page: &mut PlayersPage, rows: &mut Rows, all: &[Source]) {
         return;
     }
     form.sending = true;
+    form.sent = name.clone();
     let website = form.website;
     PlayersPage::ask(
         rows,
@@ -122,7 +126,7 @@ fn submit(page: &mut PlayersPage, rows: &mut Rows, all: &[Source]) {
     );
 }
 
-fn open_now(ui: &mut Ui, rows: &mut Rows, fresh: &[&Source]) {
+fn open_now(ui: &mut Ui, page: &mut PlayersPage, rows: &mut Rows, fresh: &[&Source]) {
     let p = rows.p;
     theme::heading(ui, "Open now", &p);
     for source in fresh {
@@ -151,6 +155,7 @@ fn open_now(ui: &mut Ui, rows: &mut Rows, fresh: &[&Source]) {
             let name = format!("Add {}", source.label);
             if controls::button(ui, "Add", &name, !rows.readonly(), &p) {
                 let id = source.id.clone();
+                page.adding = Some(source.label.clone());
                 PlayersPage::ask(rows, Action::TurnOn { id });
             }
         });
@@ -174,7 +179,7 @@ pub fn show(ui: &mut Ui, page: &mut PlayersPage, rows: &mut Rows) {
         .filter(|s| s.running && s.key().is_none())
         .collect();
     if !fresh.is_empty() {
-        open_now(ui, rows, &fresh);
+        open_now(ui, page, rows, &fresh);
     }
     let Sub::Add(form) = &mut page.sub else {
         return;

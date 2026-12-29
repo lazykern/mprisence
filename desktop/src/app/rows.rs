@@ -518,13 +518,15 @@ impl Rows<'_> {
             cancel = edited.escaped;
         });
         let unsaved = self.forms.drafts.get(path).is_some_and(|d| *d != stored);
-        ui.horizontal_wrapped(|ui| {
-            if unsaved {
-                save |= controls::primary(ui, "Save", &format!("Save {name}"), enabled, &p);
-                cancel |= controls::button(ui, "Cancel", &format!("Cancel {name}"), true, &p);
-            }
-            self.reset_button(ui, setting, path, name);
-        });
+        if unsaved || modified {
+            ui.horizontal_wrapped(|ui| {
+                if unsaved {
+                    save |= controls::primary(ui, "Save", &format!("Save {name}"), enabled, &p);
+                    cancel |= controls::button(ui, "Cancel", &format!("Cancel {name}"), true, &p);
+                }
+                self.reset_button(ui, setting, path, name);
+            });
+        }
         if cancel {
             self.forms.drafts.remove(path);
             self.forms.errors.remove(path);

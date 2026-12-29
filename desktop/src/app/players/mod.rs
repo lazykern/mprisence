@@ -54,6 +54,8 @@ pub struct PlayersPage {
     tests: patterns::Tests,
     ask_remove: bool,
     error: Option<String>,
+    /// The name of what was asked to be added.
+    adding: Option<String>,
     /// The list of patterns shown in full.
     show_all: Option<Vec<String>>,
     /// Bring the setup form into view once.
@@ -100,8 +102,9 @@ impl PlayersPage {
         }
     }
 
-    pub fn take_preview(&mut self) -> Option<String> {
-        self.preview.take()
+    /// Waits until the player has something to preview.
+    pub fn take_preview(&mut self, has: impl Fn(&str) -> bool) -> Option<String> {
+        self.preview.take_if(|id| has(id))
     }
 
     /// Returns true when the person asked for the allowed players.
@@ -133,13 +136,21 @@ impl PlayersPage {
                 result,
             } => self.tests.answered(kind, pattern, result),
             Reply::TurnedOn { asked, result } => match result {
-                Ok(id) => self.added(&asked, id, forms),
+                Ok(id) => {
+                    let new = asked.starts_with("new-");
+                    self.added(&asked, id, new, forms);
+                }
                 Err(err) => self.error = Some(err),
             },
             Reply::Added(result) => match result {
                 Ok(_) if !matches!(self.sub, Sub::Add(_)) => {}
                 Ok(added) if added.already_exists => self.open_source(&added.id),
-                Ok(added) => self.added("", added.id, forms),
+                Ok(added) => {
+                    if let Sub::Add(form) = &self.sub {
+                        self.adding = Some(form.sent.clone());
+                    }
+                    self.added("", added.id, true, forms);
+                }
                 Err(err) => match &mut self.sub {
                     Sub::Add(form) => form.refused(err),
                     _ => self.error = Some(err),
@@ -152,12 +163,19 @@ impl PlayersPage {
                 result,
             } => match result {
                 Ok(()) => {
+                    if self.setup.as_deref() == Some(&id) {
+                        self.setup = None;
+                    }
                     if matches!(&self.sub, Sub::Source { id: Some(open), .. } if *open == id) {
                         self.leave();
                     }
                     forms.saved = Some(Saved {
                         text: format!("{label} removed"),
-                        undo: Undo::Changes(undo),
+                        undo: if undo.is_empty() {
+                            Undo::None
+                        } else {
+                            Undo::Changes(undo)
+                        },
                     });
                 }
                 Err(err) => self.error = Some(err),
@@ -184,8 +202,14 @@ impl PlayersPage {
     }
 
     /// Something was just added or turned on, so its short setup form opens.
-    fn added(&mut self, asked: &str, id: String, forms: &mut Forms) {
-        forms.saved = None;
+    fn added(&mut self, asked: &str, id: String, new: bool, forms: &mut Forms) {
+        forms.saved = self.adding.take().filter(|_| new).map(|label| Saved {
+            text: format!("{label} added"),
+            undo: Undo::Remove {
+                id: id.clone(),
+                label,
+            },
+        });
         match &mut self.sub {
             Sub::Source { id: Some(open), .. } if open == asked => *open = id,
             Sub::Source { .. } => {}

@@ -8,7 +8,7 @@ use egui::{
 
 use super::card::CardEditor;
 use super::forms::{Forms, Undo};
-use super::players::PlayersPage;
+use super::players::{self, PlayersPage};
 use super::rows::Rows;
 use super::search::{self, Search};
 use super::settings;
@@ -431,7 +431,11 @@ impl View {
                     };
                     if !self.search.open && self.tab == Tab::Players {
                         let asked = self.players.show(ui, &mut rows, &mut self.cover_cache);
-                        if let Some(id) = self.players.take_preview() {
+                        let state = self.snapshot.state.as_ref();
+                        let has = |id: &str| {
+                            state.is_some_and(|s| s.activities.iter().any(|a| a.player_id == id))
+                        };
+                        if let Some(id) = self.players.take_preview(has) {
                             self.selected_player = Some(id);
                         }
                         if asked {
@@ -514,6 +518,13 @@ impl View {
         match undo {
             Undo::None => {}
             Undo::Restore => actions.push(UiAction::UndoRestore),
+            Undo::Remove { id, label } => {
+                actions.push(UiAction::Players(players::Action::Remove {
+                    id,
+                    label,
+                    undo: Vec::new(),
+                }))
+            }
             Undo::Changes(changes) => {
                 if let Some(settings) = self.snapshot.settings.as_ref() {
                     actions.push(self.forms.submit(settings, changes, "Undone", false));

@@ -16,7 +16,7 @@ const CELL: f32 = 190.0;
 const GAP: f32 = 18.0;
 
 /// The box that shows or hides one player, by whatever way its state is written.
-pub fn source_check(ui: &mut Ui, rows: &mut Rows, source: &Source) {
+pub fn source_check(ui: &mut Ui, page: &mut PlayersPage, rows: &mut Rows, source: &Source) {
     let p = rows.p;
     let name = format!("Show {} on Discord", source.spoken);
     let ignore = source
@@ -36,6 +36,7 @@ pub fn source_check(ui: &mut Ui, rows: &mut Rows, source: &Source) {
         return;
     }
     if source.key().is_none() && !checked {
+        page.adding = Some(source.label.clone());
         PlayersPage::ask(
             rows,
             Action::TurnOn {
@@ -116,7 +117,7 @@ fn cell(ui: &mut Ui, page: &mut PlayersPage, rows: &mut Rows, source: &Source) {
     ui.horizontal(|ui| {
         ui.set_min_height(30.0);
         ui.spacing_mut().item_spacing.x = 9.0;
-        source_check(ui, rows, source);
+        source_check(ui, page, rows, source);
         let (icon, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
         theme::draw_player_icon(ui, icon, &source.id, &source.label);
         let name = format!("{} settings", source.spoken);

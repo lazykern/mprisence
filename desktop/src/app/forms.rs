@@ -13,6 +13,11 @@ pub type Path = Vec<String>;
 pub enum Undo {
     None,
     Changes(Vec<Change>),
+    /// Takes out what was just added.
+    Remove {
+        id: String,
+        label: String,
+    },
     Restore,
 }
 
