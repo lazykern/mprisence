@@ -8,9 +8,6 @@ pub enum Error {
     #[error("Mprisence error: {0}")]
     Mprisence(#[from] MprisenceError),
 
-    #[error("CLI error: {0}")]
-    Cli(#[from] clap::Error),
-
     #[error("Config error: {0}")]
     Config(#[from] config::ConfigError),
 

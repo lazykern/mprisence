@@ -1,4 +1,7 @@
-use crate::{
+use clap::{ArgGroup, Parser, Subcommand, ValueEnum};
+use mpris::PlaybackStatus;
+use mprisence::{
+    autostart,
     config::{
         edit::{config_path, load_config_fresh},
         get_config,
@@ -9,9 +12,25 @@ use crate::{
     players, service,
     utils::{format_playback_status_icon, normalize_player_identity},
 };
-use clap::{ArgGroup, Parser, Subcommand};
-use mpris::PlaybackStatus;
 use std::{cmp::Ordering, collections::HashSet, time::Duration};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum AutostartMethod {
+    #[default]
+    Auto,
+    Systemd,
+    Desktop,
+}
+
+impl From<AutostartMethod> for autostart::Method {
+    fn from(method: AutostartMethod) -> Self {
+        match method {
+            AutostartMethod::Auto => autostart::Method::Auto,
+            AutostartMethod::Systemd => autostart::Method::Systemd,
+            AutostartMethod::Desktop => autostart::Method::Desktop,
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(name = "mprisence")]
@@ -69,7 +88,7 @@ pub enum AutostartCommand {
     Enable {
         /// Backend to use. Auto prefers a systemd user service.
         #[arg(long, value_enum, default_value_t)]
-        method: crate::autostart::Method,
+        method: AutostartMethod,
         /// Change login start only without starting now
         #[arg(long)]
         login_only: bool,
@@ -365,15 +384,13 @@ impl Command {
             Command::Autostart { command } => {
                 let current = match command.unwrap_or(AutostartCommand::Status) {
                     AutostartCommand::Enable { method, login_only } => {
-                        crate::autostart::enable(method, login_only)?
+                        autostart::enable(method.into(), login_only)?
                     }
-                    AutostartCommand::Disable { login_only } => {
-                        crate::autostart::disable(login_only)?
-                    }
-                    AutostartCommand::Status => crate::autostart::status(),
-                    AutostartCommand::Restart => crate::autostart::restart()?,
+                    AutostartCommand::Disable { login_only } => autostart::disable(login_only)?,
+                    AutostartCommand::Status => autostart::status(),
+                    AutostartCommand::Restart => autostart::restart()?,
                 };
-                crate::autostart::print_status(&current);
+                autostart::print_status(&current);
             }
             Command::Config { command } => match command.unwrap_or(ConfigCommand::Show) {
                 ConfigCommand::Show => {
@@ -543,17 +560,19 @@ impl Command {
                 }
             },
             Command::Web { command } => match command {
-                WebCommand::Install { browser } => crate::web_bridge::install(browser).await,
-                WebCommand::Uninstall { browser } => crate::web_bridge::uninstall(browser).await,
-                WebCommand::Doctor => crate::web_bridge::doctor().await,
-                WebCommand::Host => crate::web_bridge::run_host().await,
+                WebCommand::Install { browser } => mprisence::web_bridge::install(browser).await,
+                WebCommand::Uninstall { browser } => {
+                    mprisence::web_bridge::uninstall(browser).await
+                }
+                WebCommand::Doctor => mprisence::web_bridge::doctor().await,
+                WebCommand::Host => mprisence::web_bridge::run_host().await,
                 WebCommand::DebugFakePlayer { mpris_name } => {
-                    crate::web_bridge::debug_fake_player(mpris_name).await
+                    mprisence::web_bridge::debug_fake_player(mpris_name).await
                 }
             },
             Command::Version { command } => match command {
                 Some(VersionCommand::Validate { version }) => {
-                    match crate::utils::validate_version(&version) {
+                    match mprisence::utils::validate_version(&version) {
                         Ok(normalized) => {
                             println!("Version '{}' is valid", normalized);
                             println!("Normalized: {}", normalized);
