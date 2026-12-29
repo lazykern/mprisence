@@ -37,6 +37,14 @@ fn tray_note_marker() -> Option<PathBuf> {
     Some(state.join("mprisence-desktop").join("tray-note-closed"))
 }
 
+/// Nothing announces an older mprisence that starts while this says Off, so the
+/// app asks again when the person looks.
+fn look_again(view: &View, backend: &BackendClient) {
+    if view.snapshot.connection == ServiceConnection::Stopped {
+        backend.send(BackendCommand::Refresh);
+    }
+}
+
 pub struct DesktopApp {
     view: View,
     backend: BackendClient,
@@ -45,6 +53,8 @@ pub struct DesktopApp {
     portal_rx: mpsc::Receiver<PortalEvent>,
     instance: Option<InstanceGuard>,
     last_tick: Instant,
+    /// Whether the window had focus and which page it showed, one frame ago.
+    seen: Option<(bool, (Tab, egui::Id, bool))>,
     close: Option<Box<dyn FnMut()>>,
 }
 
@@ -86,6 +96,7 @@ impl DesktopApp {
             portal_rx,
             instance,
             last_tick: Instant::now(),
+            seen: None,
         }
     }
 
@@ -103,6 +114,7 @@ impl DesktopApp {
     fn drain_events(&mut self) {
         if let Some(guard) = self.instance.as_ref() {
             while let Some(request) = guard.try_recv_activate() {
+                look_again(&self.view, &self.backend);
                 if let Some(message) = request.message {
                     self.view.snapshot.status_message = Some(message);
                 }
@@ -319,6 +331,14 @@ impl eframe::App for DesktopApp {
         let now = Instant::now();
         let actions = self.view.show(ui, now);
         self.handle_actions(actions);
+
+        let focused = ctx.input(|i| i.focused);
+        let seen = (focused, self.view.page());
+        if let Some((had_focus, page)) = self.seen.replace(seen) {
+            if (focused && !had_focus) || page != seen.1 {
+                look_again(&self.view, &self.backend);
+            }
+        }
 
         // Repaint once a second ONLY while a progress bar is visible and playing.
         if self.view.snapshot.has_ticking_progress() {

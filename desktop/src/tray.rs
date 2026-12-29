@@ -259,8 +259,13 @@ impl TrayModel {
 
 enum TrayAction {
     Refresh,
+    /// The host's call, answered after another look at the service.
+    MenuOpening(Message),
     PowerDone,
-    TogglePlayer { id: String, shown: bool },
+    TogglePlayer {
+        id: String,
+        shown: bool,
+    },
     TogglePower(bool),
     Failed(String),
     OpenWindow,
@@ -486,10 +491,19 @@ pub fn run_tray() -> Result<(), String> {
     });
     cr.insert(TRAY_OBJ_PATH, &[own_iface], ());
 
+    let cr = Arc::new(Mutex::new(cr));
+    let (cr_calls, model_calls, tx_calls) = (cr.clone(), model.clone(), tx.clone());
     conn.start_receive(
         MatchRule::new_method_call(),
         Box::new(move |msg, c| {
-            let _ = cr.handle_message(msg, c);
+            // An older mprisence starts without any signal, so look when the person does.
+            if model_calls.lock().unwrap().connection == ServiceConnection::Stopped
+                && opens_menu(&msg)
+            {
+                let _ = tx_calls.send(TrayAction::MenuOpening(msg));
+            } else {
+                let _ = cr_calls.lock().unwrap().handle_message(msg, c);
+            }
             true
         }),
     );
@@ -562,6 +576,19 @@ pub fn run_tray() -> Result<(), String> {
         while let Ok(action) = rx.try_recv() {
             match action {
                 TrayAction::Refresh => needs_refresh = true,
+                TrayAction::MenuOpening(call) => {
+                    let mut was = model.lock().unwrap().connection;
+                    if was == ServiceConnection::Stopped {
+                        let (rev, next) = refresh_from_service(&conn, &model, &mut watch);
+                        retry_at = next.map(|d| Instant::now() + d);
+                        let now = model.lock().unwrap().connection;
+                        if std::mem::replace(&mut was, now) != now {
+                            emit_layout_updated(&conn, rev);
+                            emit_tooltip_updated(&conn);
+                        }
+                    }
+                    let _ = cr.lock().unwrap().handle_message(call, &conn);
+                }
                 TrayAction::PowerDone => {
                     model.lock().unwrap().transition = None;
                     needs_refresh = true;
@@ -639,6 +666,26 @@ fn claim_tray_name(conn: &Connection) -> Result<bool, String> {
         Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => Ok(true),
         Ok(_) => Ok(false),
         Err(e) => Err(format!("Failed to claim D-Bus name {TRAY_BUS_NAME}: {e}")),
+    }
+}
+
+/// Whether a host is telling that the menu is about to be seen.
+fn opens_menu(call: &Message) -> bool {
+    if call.interface().as_deref() != Some(MENU_IFACE) {
+        return false;
+    }
+    let opened = |id: i32, event: &str| id == 0 && event == "opened";
+    match call.member().as_deref() {
+        Some("AboutToShow") => call.get1::<i32>() == Some(0),
+        Some("AboutToShowGroup") => call.get1::<Vec<i32>>().is_some_and(|ids| ids.contains(&0)),
+        Some("Event") => matches!(
+            call.get2::<i32, &str>(),
+            (Some(id), Some(event)) if opened(id, event)
+        ),
+        Some("EventGroup") => call
+            .read1::<Vec<MenuEvent>>()
+            .is_ok_and(|events| events.iter().any(|(id, event, ..)| opened(*id, event))),
+        _ => false,
     }
 }
 
