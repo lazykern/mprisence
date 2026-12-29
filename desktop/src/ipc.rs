@@ -208,20 +208,22 @@ pub fn read_config_file(state: Option<&ServiceState>) -> ConfigFile {
         .map(|s| std::path::PathBuf::from(&s.config_path))
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(config_path);
+    // An older service may still quote the file, so this process reads it itself.
+    let local = || {
+        let err = path
+            .exists()
+            .then(|| load_config_from_file(&path).err())
+            .flatten()?;
+        Some(config_error_with_line(&path, &err))
+    };
     let broken = match state {
         Some(s) => s
             .config_error
             .clone()
-            .map(|msg| BrokenConfig::read(msg, s.config_error_line, &path)),
-        None => path
-            .exists()
-            .then(|| load_config_from_file(&path).err())
-            .flatten()
-            .map(|err| {
-                let (msg, line) = config_error_with_line(&path, &err);
-                BrokenConfig::read(msg, line, &path)
-            }),
-    };
+            .map(|msg| local().unwrap_or((msg, s.config_error_line))),
+        None => local(),
+    }
+    .map(|(msg, line)| BrokenConfig::read(msg, line, &path));
     ConfigFile {
         writable: state
             .map(|s| s.config_writable)

@@ -294,18 +294,21 @@ impl PlayerIcons {
 pub struct BrokenConfig {
     pub message: String,
     pub line: Option<usize>,
-    pub snippet: Option<String>,
     /// The file still reads, so the app may write the fix.
     pub editable: bool,
 }
 
 impl BrokenConfig {
-    pub fn read(message: String, line: Option<usize>, path: &Path) -> Self {
-        let snippet = line.and_then(|n| {
-            let content = std::fs::read_to_string(path).ok()?;
-            let text = content.lines().nth(n.checked_sub(1)?)?;
-            Some(format!("{n}   {text}"))
+    /// What is wrong, without saying again what the headline says.
+    pub fn detail(&self) -> String {
+        let said = self.line.and_then(|line| {
+            let (_, reason) = self.message.split_once(&format!("on line {line}: "))?;
+            Some(format!("Line {line}: {reason}"))
         });
+        said.unwrap_or_else(|| self.message.clone())
+    }
+
+    pub fn read(message: String, line: Option<usize>, path: &Path) -> Self {
         Self {
             editable: load_config_from_file(path).is_ok(),
             message: message
@@ -315,7 +318,6 @@ impl BrokenConfig {
                 .trim()
                 .to_string(),
             line,
-            snippet,
         }
     }
 }

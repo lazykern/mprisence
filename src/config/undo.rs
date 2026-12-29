@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use toml_edit::{DocumentMut, Key};
 
 use crate::config::{
-    edit::{edit_document, edit_text_atomic, remove_keeping_comments, Removal},
+    edit::{edit_document, edit_text_atomic, remove_keeping_comments, syntax_error, Removal},
     load_default_config,
     settings::{
         apply_prepared_change, is_secret_path, keys_in, prepare_setting, remove_empty, touched,
@@ -243,7 +243,7 @@ pub fn undo(cfg_path: &Path, token: &str, changes: &[(Vec<String>, String)]) -> 
                     Some(placed) => {
                         *doc = placed
                             .parse()
-                            .map_err(|e: toml_edit::TomlError| e.to_string())?;
+                            .map_err(|e: toml_edit::TomlError| syntax_error(&placed, e))?;
                         restored.push(&removed.path);
                     }
                     None if !changes.is_empty() => {}

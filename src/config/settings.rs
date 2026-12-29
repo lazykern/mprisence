@@ -5,11 +5,12 @@ use serde_json::{Map, Value};
 use toml_edit::{Array, DocumentMut, Item, Table, TableLike};
 
 use crate::{
+    config::Problem,
     config::{
         config_error_with_line,
         edit::{
-            edit_config_atomic, fold_single_pattern, load_config_fresh, remove_keeping_comments,
-            replace_value_keeping_decor, Removal,
+            self, edit_config_atomic, fold_single_pattern, load_config_fresh,
+            remove_keeping_comments, replace_value_keeping_decor, Removal,
         },
         load_config_from_file, load_default_config,
         schema::{
@@ -70,7 +71,7 @@ fn read_user_toml(path: &Path) -> Result<toml::Value, String> {
     }
     let text =
         std::fs::read_to_string(path).map_err(|e| format!("Could not read config.toml: {e}"))?;
-    toml::from_str(&text).map_err(|e| format!("config.toml has a syntax error: {e}"))
+    toml::from_str(&text).map_err(|e| Problem::syntax(&text, e.message(), e.span()).file_message())
 }
 
 pub(crate) fn user_has_path(user: &toml::Value, path: &[String]) -> bool {
@@ -601,10 +602,7 @@ fn friendly_config_error(path: &[String], raw: String) -> String {
     if is_secret_path(path) {
         return format!("Could not update '{joined}'.");
     }
-    if raw.contains("Figment error")
-        || raw.contains("invalid type")
-        || raw.contains("unknown variant")
-    {
+    if raw.starts_with(edit::REJECTED) {
         let hint = match path.last().map(String::as_str) {
             Some("default") if path.first().map(String::as_str) == Some("activity_type") => {
                 "must be listening, watching, playing, or competing"
@@ -812,7 +810,7 @@ pub fn set_settings(
     .map_err(|e| {
         if changes.len() == 1 {
             friendly_config_error(&changes[0].0, e)
-        } else if e.contains("Figment error") {
+        } else if e.starts_with(edit::REJECTED) {
             "One or more settings have invalid values.".to_string()
         } else {
             e

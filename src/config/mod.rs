@@ -17,40 +17,32 @@ pub mod backup;
 pub mod edit;
 mod error;
 pub mod schema;
+#[cfg(test)]
+mod secrets_tests;
 pub mod settings;
 pub mod undo;
 
-pub use error::ConfigError;
+pub use error::{ConfigError, Problem};
 pub use schema::Config;
 
+/// The message and line for a file that did not load. Neither holds text from the file.
 pub fn config_error_with_line(path: &Path, err: &ConfigError) -> (String, Option<usize>) {
-    let raw = err.to_string();
-    let contents = std::fs::read_to_string(path).ok();
-    if let Some(text) = contents.as_deref() {
-        if let Err(toml_err) = toml::from_str::<toml::Value>(text) {
-            let line = toml_err.span().map(|s| {
-                text[..s.start.min(text.len())]
-                    .bytes()
-                    .filter(|&b| b == b'\n')
-                    .count()
-                    + 1
-            });
-            let msg = match line {
-                Some(l) => format!(
-                    "config.toml has a syntax error on line {l}: {}",
-                    toml_err.message()
-                ),
-                None => format!("config.toml has a syntax error: {}", toml_err.message()),
-            };
-            return (msg, line);
-        }
-        if let ConfigError::Figment(fig_err) = err {
-            if let Some(line) = find_line_for_figment_path(text, &fig_err.path) {
-                return (raw, Some(line));
-            }
-        }
+    let problem = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| syntax_problem(&text))
+        .or_else(|| match err {
+            ConfigError::Invalid(problem) => Some(problem.clone()),
+            _ => None,
+        });
+    match problem {
+        Some(problem) => (problem.file_message(), problem.line),
+        None => (err.to_string(), None),
     }
-    (raw, None)
+}
+
+fn syntax_problem(text: &str) -> Option<Problem> {
+    let err = toml::from_str::<toml::Table>(text).err()?;
+    Some(Problem::syntax(text, err.message(), err.span()))
 }
 
 fn find_line_for_figment_path(text: &str, path: &[String]) -> Option<usize> {
@@ -378,7 +370,9 @@ impl ConfigManager {
                 let line = std::fs::read_to_string(&self.path)
                     .ok()
                     .and_then(|text| find_line_for_figment_path(&text, &path));
-                return (format!("config.toml has a mistake in {key}, {why}"), line);
+                // The reason can name what the line holds, so only the position goes on.
+                let at = why.split(':').next().unwrap_or("syntax error");
+                return (format!("config.toml has a mistake in {key}, {at}"), line);
             }
         }
         (reason.to_string(), None)
@@ -620,18 +614,29 @@ pub fn load_config_from_file(path: &Path) -> Result<Config, ConfigError> {
         .map_err(ConfigError::from)?;
     let mut figment = default_provider;
     let mut legacy_template_detail_override = None;
+    let mut user_text = None;
 
     if path.exists() {
-        warn_deprecated_template_config(path);
-        warn_deprecated_player_matching(path, &bundled.player);
+        let text = std::fs::read_to_string(path)?;
+        if let Some(problem) = syntax_problem(&text) {
+            return Err(ConfigError::Invalid(problem));
+        }
+        user_text = Some(text);
         legacy_template_detail_override = read_legacy_template_detail_override(path);
         log::debug!("Merging user config from {}", path.display());
         let user_config = Figment::new().merge(Toml::file(path));
         figment = figment.merge(user_config);
     }
 
-    let mut config: Config = figment.extract().map_err(ConfigError::from)?;
+    let mut config: Config = figment
+        .extract()
+        .map_err(|e| ConfigError::Invalid(Problem::figment(&e, user_text.as_deref())))?;
     enforce_artwork_timeout_floor(&mut config);
+    // These name what the file holds, so only a file that loads gets them.
+    if path.exists() {
+        warn_deprecated_template_config(path);
+        warn_deprecated_player_matching(path, &bundled.player);
+    }
     if let Some(legacy_details) = legacy_template_detail_override {
         config.template.details = legacy_details;
     }

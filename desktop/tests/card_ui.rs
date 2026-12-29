@@ -278,7 +278,6 @@ fn a_mistake_in_a_file_that_still_reads_can_be_saved_over() {
         snap.config.broken = Some(BrokenConfig {
             message: "config.toml has a mistake in details".into(),
             line: Some(3),
-            snippet: None,
             editable,
         });
         let mut page = Page::with(snap, &file, Part::First);

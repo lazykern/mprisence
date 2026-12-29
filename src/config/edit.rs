@@ -26,6 +26,9 @@ impl SourceKind {
     }
 }
 
+/// How an error starts when the change itself is what the config cannot take.
+pub(crate) const REJECTED: &str = "Updated config.toml failed validation";
+
 pub fn config_path() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -390,7 +393,7 @@ fn lookup<'a>(root: &'a Item, path: &[String]) -> Option<&'a Item> {
 /// is renamed when it is alone, and otherwise dropped. Its comments stay either way.
 pub(crate) fn fold_single_pattern(doc: &mut DocumentMut, path: &[String]) -> Result<(), String> {
     let text = doc.to_string();
-    let parsed = toml_edit::Document::parse(text.as_str()).map_err(|e| e.to_string())?;
+    let parsed = toml_edit::Document::parse(text.as_str()).map_err(|e| syntax_error(&text, e))?;
     let (name, parents) = path.split_last().ok_or("Empty setting path.")?;
     let mut table: &dyn TableLike = parsed.as_table();
     let mut inline = false;
@@ -425,7 +428,7 @@ pub(crate) fn fold_single_pattern(doc: &mut DocumentMut, path: &[String]) -> Res
     }
     *doc = rest
         .parse()
-        .map_err(|e: toml_edit::TomlError| e.to_string())?;
+        .map_err(|e: toml_edit::TomlError| syntax_error(&rest, e))?;
     Ok(())
 }
 
@@ -433,7 +436,7 @@ pub(crate) fn fold_single_pattern(doc: &mut DocumentMut, path: &[String]) -> Res
 /// has subtables keeps them when only its own header is meant.
 fn cut(doc: &mut DocumentMut, path: &[String], removal: Removal) -> Result<String, String> {
     let text = doc.to_string();
-    let parsed = toml_edit::Document::parse(text.as_str()).map_err(|e| e.to_string())?;
+    let parsed = toml_edit::Document::parse(text.as_str()).map_err(|e| syntax_error(&text, e))?;
     let (name, parents) = path.split_last().ok_or("Empty setting path.")?;
     let mut table: &dyn TableLike = parsed.as_table();
     let mut inline = false;
@@ -469,7 +472,7 @@ fn cut(doc: &mut DocumentMut, path: &[String], removal: Removal) -> Result<Strin
     }
     *doc = rest
         .parse()
-        .map_err(|e: toml_edit::TomlError| e.to_string())?;
+        .map_err(|e: toml_edit::TomlError| syntax_error(&rest, e))?;
     Ok(taken)
 }
 
@@ -598,21 +601,8 @@ pub(crate) fn edit_document(
     Ok(text)
 }
 
-fn syntax_error(content: &str, e: toml_edit::TomlError) -> String {
-    let line = e.span().map(|s| {
-        content[..s.start.min(content.len())]
-            .bytes()
-            .filter(|&b| b == b'\n')
-            .count()
-            + 1
-    });
-    match line {
-        Some(l) => format!(
-            "config.toml has a syntax error on line {l}: {}",
-            e.message()
-        ),
-        None => format!("config.toml has a syntax error: {e}"),
-    }
+pub(crate) fn syntax_error(content: &str, e: toml_edit::TomlError) -> String {
+    super::Problem::syntax(content, e.message(), e.span()).file_message()
 }
 
 pub(crate) fn acquire_config_lock(target: &Path) -> Result<Option<File>, String> {
@@ -721,8 +711,7 @@ fn edit_config_atomic_inner(
             .map_err(|e| format!("Could not flush config.toml: {e}"))?;
         drop(file);
 
-        super::load_config_from_file(&tmp)
-            .map_err(|e| format!("Updated config.toml failed validation: {e}"))?;
+        super::load_config_from_file(&tmp).map_err(|e| format!("{REJECTED}: {e}"))?;
         if let Some(perms) = perms {
             fs::set_permissions(&tmp, perms)
                 .map_err(|e| format!("Could not keep config.toml permissions: {e}"))?;

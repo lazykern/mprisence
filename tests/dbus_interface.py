@@ -1137,7 +1137,77 @@ def main():
                 cfg_path.chmod(0o644)
                 print("PASS: broken config fallback+line, backup/restore/undo with symlink, read-only config")
 
-                # 10. Caller that never reads replies + large messages + bursts + Discord disconnect
+                # 10. No reply or log line repeats text from a config with a mistake
+                mark = "MARKSECRET9f2c"
+                imgbb = "[cover.provider.imgbb]\n"
+                catbox = "[cover.provider.catbox]\n"
+                mistakes = [
+                    imgbb + f'api_key = "{mark}\n',
+                    imgbb + f"api_key = '{mark}\n",
+                    imgbb + f'api_key = {mark}"\n',
+                    imgbb + f'api_key = "{mark}" {mark}\n',
+                    catbox + f"user_hash = {mark}\n",
+                    imgbb + f'api_key = """{mark}\nexpiration = 0\n',
+                    imgbb + f'expiration = "\napi_key = "{mark}"\n',
+                    imgbb + f"{mark}\n",
+                    imgbb + f"{mark} = 1\n{mark} = 2\n",
+                    f"[{mark}\n",
+                    imgbb + "api_key = 918273645\n",
+                    imgbb + f'api_key = ["{mark}"]\n',
+                    f"[cover.provider.imgbb.api_key]\n{mark} = 1\n",
+                    catbox + "user_hash = 918273645\n",
+                    catbox + f'user_hash = ["{mark}"]\n',
+                    catbox + f'user_hash = {{ {mark} = "{mark}" }}\n',
+                    f'interval = "{mark}"\n',
+                    f'[player.{mark}]\nshow_icon = "{mark}"\n',
+                    f'[web_player.{mark}]\nignore = "{mark}"\n',
+                    f"[interval]\n{mark} = 1\n",
+                ]
+                secrets = (mark, "918273645")
+                no_undo = dbus.Array([], signature="(ass)")
+                interval = dbus.Array(["interval"], signature="s")
+                good = "event_driven = true\n"
+
+                def reply_of(method, *args):
+                    try:
+                        return str(getattr(p, method)(*args))
+                    except dbus.exceptions.DBusException as e:
+                        return str(e)
+
+                for text in mistakes:
+                    cfg_path.write_text(good)
+                    wait_for(lambda: call_json(p, "GetState")["config_error"] is None, "good config", timeout=6.0)
+                    token = call_json(p, "SetSetting", interval, "3000")["undo"]
+                    cfg_path.write_text(text)
+                    wait_for(lambda: call_json(p, "GetState")["config_error"], f"config_error for {text!r}", timeout=6.0)
+                    for method, *args in (
+                        ("GetState",),
+                        ("GetSettings",),
+                        ("GetPlayers",),
+                        ("SetSetting", interval, "4000"),
+                        ("SetSettings", dbus.Array([(interval, "4000")], signature="(ass)")),
+                        ("ResetSetting", interval),
+                        ("UndoWrite", token, no_undo),
+                        ("SetPlayerShown", "player:vlc", False),
+                        ("AllowAndShowPlayer", "player:vlc"),
+                        ("AddPlayer", "NewApp", "player", "newapp"),
+                        ("AddPlayerWithDetails", "NewApp", "player", "newapp", "", ""),
+                        ("RemoveEntry", "player", "newapp"),
+                        ("PreviewText", dbus.Array(["{{title}}"], signature="s")),
+                        ("BackupConfig",),
+                        ("RestoreDefaults",),
+                        ("UndoRestoreDefaults",),
+                    ):
+                        reply = reply_of(method, *args)
+                        assert not any(x in reply for x in secrets), f"{method} repeats text from {text!r}: {reply}"
+                cfg_path.write_text(good)
+                wait_for(lambda: call_json(p, "GetState")["config_error"] is None, "good config", timeout=6.0)
+                stderr_file.flush()
+                log = (root / "daemon.log").read_text()
+                assert not any(x in log for x in secrets), [l for l in log.splitlines() if any(x in l for x in secrets)][:5]
+                print("PASS: no D-Bus reply or log line repeats text from a config with a mistake")
+
+                # 11. Caller that never reads replies + large messages + bursts + Discord disconnect
                 raw_conn = dbus.bus.BusConnection(os.environ["DBUS_SESSION_BUS_ADDRESS"])
                 for _ in range(5):
                     m = dbus.lowlevel.MethodCallMessage(BUS_NAME, OBJ_PATH, IFACE, "GetState")

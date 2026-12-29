@@ -77,5 +77,24 @@ pub enum TemplateError {
     HandlebarsRender(#[from] handlebars::RenderError),
 
     #[error("Template error: {0}")]
-    HandlebarsTemplate(#[from] handlebars::TemplateError),
+    HandlebarsTemplate(TemplatePosition),
+}
+
+/// Where a template is wrong. handlebars prints the template itself, which is file text.
+#[derive(Debug)]
+pub struct TemplatePosition(pub Option<(usize, usize)>);
+
+impl std::fmt::Display for TemplatePosition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some((line, column)) => write!(f, "line {line}, column {column}"),
+            None => f.write_str("syntax error"),
+        }
+    }
+}
+
+impl From<handlebars::TemplateError> for TemplateError {
+    fn from(err: handlebars::TemplateError) -> Self {
+        Self::HandlebarsTemplate(TemplatePosition(err.pos()))
+    }
 }
