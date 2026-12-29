@@ -529,6 +529,52 @@ fn never_shows_on_discord_without_an_answer_from_discord() {
     assert!(harness.query_by_label("On Discord").is_none());
 }
 
+#[test]
+fn rows_with_a_status_do_not_overlap() {
+    for width in [480.0, 700.0, 1000.0] {
+        let mut harness = build_harness(playing_snapshot(), width, 700.0);
+        harness.run();
+        let layout = &harness.state().layout;
+        let rows = [
+            "web:youtube_music",
+            "player:strawberry",
+            "new-web:example.com",
+        ]
+        .map(|id| layout[&format!("row_highlight:{id}")]);
+        assert!(layout.contains_key("row_status:web:youtube_music"));
+        for pair in rows.windows(2) {
+            assert!(
+                pair[1].top() >= pair[0].bottom() + 3.0,
+                "rows overlap at {width}: {pair:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_switch_in_an_unknown_state_cannot_be_clicked() {
+    let (mut harness, actions) = recording(in_state(ServiceConnection::Connecting), 700.0);
+    harness.run();
+    harness
+        .get_by_role_and_label(Role::Switch, "Show on Discord")
+        .click();
+    harness.run();
+    assert!(actions.borrow().is_empty());
+}
+
+#[test]
+fn the_card_says_why_discord_refused() {
+    let mut snap = playing_snapshot();
+    let act = &mut snap.state.as_mut().unwrap().activities[0];
+    act.discord_status = Some(DiscordAnswer::Refused);
+    act.discord_error = Some("Unknown Application ID".into());
+    let mut harness = build_harness(snap, 700.0, 640.0);
+    harness.run();
+    assert!(harness
+        .query_by_label("Discord refused it: Unknown Application ID")
+        .is_some());
+}
+
 mod egui_system_font_provider_stub {
     use egui::epaint::text::{FallbackRequest, FontInsert, FontProvider};
     pub struct Noop;

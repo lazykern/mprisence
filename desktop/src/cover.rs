@@ -141,12 +141,42 @@ fn local_path(url: &str) -> Option<PathBuf> {
 
 pub fn decode_and_downscale(bytes: &[u8]) -> Option<ColorImage> {
     let img = image::load_from_memory(bytes).ok()?;
-    let resized = if img.width() > TARGET_SIZE || img.height() > TARGET_SIZE {
-        img.resize_to_fill(TARGET_SIZE, TARGET_SIZE, FilterType::Triangle)
+    let side = img.width().min(img.height());
+    let square = img.crop_imm(
+        (img.width() - side) / 2,
+        (img.height() - side) / 2,
+        side,
+        side,
+    );
+    let resized = if side > TARGET_SIZE {
+        square.resize_exact(TARGET_SIZE, TARGET_SIZE, FilterType::Triangle)
     } else {
-        img
+        square
     };
     let rgba = resized.to_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
     Some(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wide_picture_is_cut_to_a_square() {
+        for (width, height, side) in [(160, 90, 90), (90, 160, 90), (640, 360, TARGET_SIZE)] {
+            let mut bytes = Vec::new();
+            image::RgbaImage::new(width, height)
+                .write_to(
+                    &mut std::io::Cursor::new(&mut bytes),
+                    image::ImageFormat::Png,
+                )
+                .unwrap();
+            let image = decode_and_downscale(&bytes).unwrap();
+            assert_eq!(
+                (image.width(), image.height()),
+                (side as usize, side as usize)
+            );
+        }
+    }
 }

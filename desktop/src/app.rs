@@ -15,7 +15,8 @@ use crate::cover::{is_web_url, CoverCache};
 use crate::ipc::{BackendClient, BackendCommand, BackendEvent};
 use crate::model::{
     activity_verb, format_duration, shorten_home, ActivityInfo, AppSnapshot, ColorScheme,
-    PlayerRow, PowerTransition, RowStatus, ServiceConnection, TrayStatus, UiAction, EXTENSION_URL,
+    DiscordAnswer, PlayerRow, PowerTransition, RowStatus, ServiceConnection, TrayStatus, UiAction,
+    EXTENSION_URL,
 };
 use crate::portal::{read_initial_theme, PortalEvent, PortalWatcher};
 use crate::single_instance::InstanceGuard;
@@ -246,8 +247,9 @@ impl StatusView {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = SPACE_8;
                 let on = self.snapshot.connection.is_on();
-                let enabled =
-                    self.snapshot.transition.is_none() && !self.snapshot.is_broken_stopped();
+                let enabled = self.snapshot.transition.is_none()
+                    && !self.snapshot.is_broken_stopped()
+                    && self.snapshot.connection != ServiceConnection::Connecting;
                 let label = self.snapshot.power_label();
                 let resp = theme::switch(ui, on, enabled, "Show on Discord", p);
                 self.mark("switch", resp.rect);
@@ -421,6 +423,26 @@ impl StatusView {
             self.draw_preview_picker(ui, slot, &activities, selected, p);
         }
         ui.add_space(SPACE_8);
+
+        if let Some(act) = activities.get(selected) {
+            if act.discord_status == Some(DiscordAnswer::Refused) {
+                let text = match &act.discord_error {
+                    Some(reason) => format!("Discord refused it: {reason}"),
+                    None => "Discord refused it.".to_string(),
+                };
+                ui.allocate_ui(Vec2::new(card_width, 0.0), |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(text)
+                                .font(theme::font_regular(13.0))
+                                .color(p.bad),
+                        )
+                        .wrap(),
+                    );
+                });
+                ui.add_space(SPACE_8);
+            }
+        }
 
         match activities.get(selected) {
             Some(act) => {
@@ -722,10 +744,9 @@ impl StatusView {
                 ),
                 galley.size(),
             );
-            let resp = ui.put(
-                slot,
-                egui::Label::new(RichText::new(status_text).font(font).color(color)).extend(),
-            );
+            let mut status_ui = ui.new_child(UiBuilder::new().max_rect(slot));
+            let resp = status_ui
+                .add(egui::Label::new(RichText::new(status_text).font(font).color(color)).extend());
             self.mark(format!("row_status:{}", player.id), resp.rect);
             if let RowStatus::Refused(Some(reason)) = &status {
                 resp.on_hover_text(reason);

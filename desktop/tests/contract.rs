@@ -158,5 +158,28 @@ fn checked_pictures() {
     let reply: ImageReply = read(&result);
     assert!(reply.ok);
     let image = decode_reply(&serde_json::to_string(&result).unwrap()).unwrap();
-    assert_eq!((image.width(), image.height()), (3, 2));
+    assert_eq!((image.width(), image.height()), (2, 2));
+}
+
+#[test]
+fn the_real_settings_keys_give_a_player_its_icon() {
+    let path = std::env::temp_dir().join(format!("mprisence-icons-{}.toml", std::process::id()));
+    std::fs::write(
+        &path,
+        "[player.my_player]\nicon = \"https://example.com/mine.png\"\n",
+    )
+    .unwrap();
+    let settings = mprisence::config::settings::get_settings(&path);
+    std::fs::remove_file(&path).unwrap();
+    let sent = serde_json::to_value(settings.unwrap()).unwrap();
+    let icons = PlayerIcons::from_settings(&serde_json::from_value::<SettingsReply>(sent).unwrap());
+    assert_eq!(
+        icons.for_player("player:my_player").unwrap().icon,
+        "https://example.com/mine.png"
+    );
+    let vlc = &icons.for_player("player:vlc").unwrap().icon;
+    assert!(vlc.starts_with("http"), "{vlc}");
+    let web = &icons.for_player("web:youtube_music").unwrap().icon;
+    assert!(web.starts_with("http"), "{web}");
+    assert_ne!(web, &icons.for_player("player:default").unwrap().icon);
 }
