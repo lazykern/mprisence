@@ -13,6 +13,7 @@
  */
 
 import { detectBrowser, makeSourceId } from "./utils/browser-detect";
+import { tidyMetadata } from "./utils/text";
 import type { ExtMessage, Capabilities, PlaybackState, MediaMetadata } from "./types";
 import type { ProviderResult } from "./providers/base";
 import { YouTubeMusicProvider } from "./providers/youtube-music";
@@ -99,11 +100,11 @@ if (!contentAlreadyLoaded) {
 window.addEventListener("mprisence-media-state", ((event: CustomEvent) => {
   const data = event.detail;
   if (data?.type === "media-state") {
-    const metadata: MediaMetadata = {
+    const metadata: MediaMetadata = tidyMetadata({
       ...(data.metadata || {}),
       artist: normalizeStringList(data?.metadata?.artist),
       album_artist: normalizeStringList(data?.metadata?.album_artist),
-    };
+    });
     const result: ProviderResult = {
       metadata,
       playback: data.playback || { status: "stopped", position_ms: 0, duration_ms: 0 },
@@ -352,6 +353,7 @@ function startObserving(): void {
 // ─── Message sending ─────────────────────────────────────────────
 
 function sendUpdate(result: ProviderResult, force = false): void {
+  result.metadata = tidyMetadata(result.metadata);
   const sourceId = `${sourceIdBase}:frame`;
   // Prefer provider-supplied URL. When the update source provides no
   // URL fields (e.g. page-world script), reuse last known good URL -
