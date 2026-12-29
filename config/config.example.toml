@@ -57,7 +57,7 @@
 # Available Handlebars Helpers:
 # - Built-in Helpers: https://handlebarsjs.com/guide/builtin-helpers.html
 # - eq: Compare two values for equality
-#   Example: {{#if (eq status "playing")}}Playing{{/if}}
+#   Example: {{#if (eq status "Playing")}}Playing{{/if}}
 # - contains: Check whether one string contains another
 #   Example: {{#if (contains player "Spotify")}}Spotify{{/if}}
 # - icontains: Check whether one string contains another, case-insensitively
