@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -11,6 +13,7 @@ use mprisence_desktop::model::{
     ActivityInfo, AppSnapshot, BrokenConfig, ColorScheme, DiscordAnswer, PlayerRow,
     PowerTransition, ServiceConnection, ServiceState, TrayStatus, UiAction,
 };
+use mprisence_desktop::store::{key, Change};
 
 fn build_harness(snap: AppSnapshot, width: f32, height: f32) -> Harness<'static, View> {
     let view = View::new(snap);
@@ -587,4 +590,104 @@ mod egui_system_font_provider_stub {
     pub fn noop_or_default() -> Noop {
         Noop
     }
+}
+
+fn streaming_off(id: &str, shown: bool) -> AppSnapshot {
+    let mut snap = running(true);
+    snap.players = vec![PlayerRow {
+        id: id.into(),
+        name: "Spotify".into(),
+        kind: "player".into(),
+        title: Some("A song".into()),
+        state: Some("playing".into()),
+        shown,
+        running: true,
+        blocked_option: Some("allow_streaming".into()),
+        ..Default::default()
+    }];
+    snap.settings = Some(Default::default());
+    snap
+}
+
+fn acting(snap: AppSnapshot) -> (Harness<'static, View>, Rc<RefCell<Vec<UiAction>>>) {
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let recorded = actions.clone();
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(480.0, 720.0))
+        .build_ui_state(
+            move |ui, view: &mut View| {
+                ui.ctx()
+                    .set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+                recorded.borrow_mut().extend(view.show(ui, Instant::now()));
+            },
+            View::new(snap),
+        );
+    harness.run();
+    (harness, actions)
+}
+
+#[test]
+fn a_ticked_player_with_online_music_off_says_so_and_can_turn_it_on() {
+    let (mut harness, actions) = acting(streaming_off("player:spotify", true));
+    harness.get_by_label("Online music is off for this player");
+    harness.get_by_label("Spotify is playing");
+    harness.get_by_label("Online music is off for this player.");
+    assert!(harness.query_by_label("Nothing playing").is_none());
+    let check = harness.get_by_role_and_label(Role::CheckBox, "Show Spotify on Discord");
+    assert!(!check.accesskit_node().is_disabled());
+    assert_eq!(
+        check.accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::True)
+    );
+
+    harness
+        .get_by_role_and_label(Role::Button, "Turn on online music for Spotify")
+        .click();
+    harness.run();
+    let sent: Vec<_> = actions
+        .borrow()
+        .iter()
+        .filter_map(|a| match a {
+            UiAction::Write { changes, .. } => Some(changes.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        [vec![Change::set(
+            &key("player.spotify.allow_streaming"),
+            true
+        )]]
+    );
+}
+
+#[test]
+fn a_player_without_an_entry_is_turned_on_by_the_service() {
+    let (mut harness, actions) = acting(streaming_off("new-player:bus:spotify", true));
+    harness
+        .get_by_role_and_label(Role::Button, "Turn on online music for Spotify")
+        .click();
+    harness.run();
+    assert!(actions.borrow().contains(&UiAction::TogglePlayer {
+        id: "new-player:bus:spotify".into(),
+        shown: true,
+    }));
+}
+
+#[test]
+fn an_unticked_player_says_nothing_about_online_music() {
+    let (harness, _) = acting(streaming_off("player:spotify", false));
+    assert!(harness
+        .query_by_label("Online music is off for this player")
+        .is_none());
+    harness.get_by_label("Nothing playing");
+}
+
+#[test]
+fn a_ticked_player_that_is_playing_is_never_called_nothing() {
+    let mut snap = streaming_off("player:spotify", true);
+    snap.players[0].blocked_option = None;
+    let (harness, _) = acting(snap);
+    harness.get_by_label("Spotify is playing");
+    harness.get_by_label("It is not on Discord yet.");
 }
