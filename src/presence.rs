@@ -9,7 +9,7 @@ use std::{
 
 use discord_rich_presence::{
     activity::{Activity, Assets, Timestamps},
-    DiscordIpc, DiscordIpcClient,
+    DiscordIpc,
 };
 use log::{debug, error, info, trace, warn};
 use mime_guess::mime;
@@ -28,6 +28,7 @@ use crate::{
         ConfigManager,
     },
     cover::{sources::ArtSource, CoverManager},
+    discord::{DiscordClient, IpcSocket},
     error::DiscordError,
     metadata::{self, MediaMetadata},
     player::{
@@ -408,7 +409,7 @@ pub struct Presence {
     cover_manager: Arc<CoverManager>,
     last_player_state: Option<PlaybackState>,
     cmus: cmus::CmusState,
-    discord_client: Option<Arc<Mutex<DiscordIpcClient>>>,
+    discord_client: Option<Arc<Mutex<DiscordClient>>>,
     /// The Discord application id the current `discord_client` was opened with.
     /// Each cycle re-resolves the effective app id (player + web_player overlay).
     /// A mismatch triggers IPC client recycling so the new app's icon/name
@@ -574,11 +575,23 @@ impl Presence {
     }
 
     fn initialize_discord_client_with_app_id(&mut self, app_id: &str) -> Result<(), DiscordError> {
-        let client = DiscordIpcClient::new(app_id);
+        let client = DiscordClient::new(app_id);
         self.discord_client = Some(Arc::new(Mutex::new(client)));
         self.needs_initial_connection.store(true, Ordering::Relaxed);
         *self.last_effective_app_id.lock() = Some(app_id.to_string());
         Ok(())
+    }
+
+    #[cfg(unix)]
+    pub fn connected_socket(&self) -> Option<IpcSocket> {
+        self.discord_client
+            .as_ref()
+            .and_then(|client| client.lock().connected_socket().cloned())
+    }
+
+    #[cfg(not(unix))]
+    pub fn connected_socket(&self) -> Option<IpcSocket> {
+        None
     }
 
     pub fn destroy_discord_client(&mut self) -> Result<(), DiscordError> {
