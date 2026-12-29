@@ -1360,7 +1360,7 @@ icon = "user-icon"
             Some(serde_json::json!(["own.example"]))
         );
         assert!(entry("match_pattern").modified);
-        assert!(!entry("match_patterns").modified);
+        assert!(entry("match_patterns").modified);
     }
 
     #[test]

@@ -342,16 +342,11 @@ pub fn written(editor: &Editor) -> Option<String> {
     (typed && editor.parts.error().is_none()).then(|| editor.pattern(false))
 }
 
-/// Writes the list, and drops the single pattern a bundled entry may carry.
 fn save(rows: &mut Rows, path: &[String], items: Vec<String>, said: &str) {
     let Some(settings) = rows.snapshot.settings.as_ref() else {
         return;
     };
-    let single = [&path[..2], &["match_pattern".to_string()]].concat();
-    let mut changes = vec![Change::set(path, items)];
-    if settings.entry(&single).is_some_and(|e| e.modified) {
-        changes.push(Change::reset(&single));
-    }
+    let changes = vec![Change::set(path, items)];
     let action = rows.forms.submit(settings, changes, said, true);
     rows.actions.push(action);
 }

@@ -9,6 +9,8 @@
   Music, Bandcamp or Deezer, add the old address to your list to keep it.
 - `match_patterns = []` now matches no address on a website and no name on a
   player.
+- Changing or resetting `match_patterns` in the app or over D-Bus also covers a
+  `match_pattern` in the same entry.
 
 ### Added
 

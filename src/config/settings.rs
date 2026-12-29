@@ -8,7 +8,7 @@ use crate::{
     config::{
         config_error_with_line,
         edit::{
-            edit_config_atomic, load_config_fresh, remove_keeping_comments,
+            edit_config_atomic, fold_single_pattern, load_config_fresh, remove_keeping_comments,
             replace_value_keeping_decor, Removal,
         },
         load_config_from_file, load_default_config,
@@ -96,6 +96,31 @@ fn user_has_path(user: &toml::Value, path: &[String]) -> bool {
     true
 }
 
+/// A `match_patterns` path. It and `match_pattern` are one setting.
+fn is_pattern_list(path: &[String]) -> bool {
+    matches!(path, [section, _, field]
+        if matches!(section.as_str(), "player" | "web_player") && field == "match_patterns")
+}
+
+fn single_pattern(path: &[String]) -> Vec<String> {
+    [&path[..2], &["match_pattern".to_string()]].concat()
+}
+
+fn both_patterns(entry: &Map<String, Value>) -> Value {
+    let single = entry.get("match_pattern").and_then(Value::as_str);
+    let list = entry.get("match_patterns").and_then(Value::as_array);
+    let mut patterns: Vec<&str> = Vec::new();
+    for pattern in single
+        .into_iter()
+        .chain(list.into_iter().flatten().filter_map(Value::as_str))
+    {
+        if !pattern.is_empty() && !patterns.contains(&pattern) {
+            patterns.push(pattern);
+        }
+    }
+    patterns.into()
+}
+
 fn collect_global_entries(
     prefix: &mut Vec<String>,
     eff: &Value,
@@ -163,15 +188,25 @@ fn collect_map_entries<T: Serialize + Default>(
         fields.sort();
         for field in fields {
             let path = vec![section.to_string(), key.clone(), field.clone()];
-            let ev = eff_map.get(field).cloned().unwrap_or(Value::Null);
+            let own_list = is_pattern_list(&path)
+                && (user_has_path(user, &path) || user_has_path(user, &single_pattern(&path)));
+            let ev = if own_list {
+                both_patterns(eff_map)
+            } else {
+                eff_map.get(field).cloned().unwrap_or(Value::Null)
+            };
             let dv = def_map.get(field).cloned().unwrap_or(Value::Null);
             let res_field = resolved_val
                 .as_ref()
+                .filter(|_| !own_list)
                 .and_then(|v| v.as_object())
                 .and_then(|m| m.get(field))
                 .cloned()
                 .unwrap_or_else(|| ev.clone());
             push_entry(path, ev, dv, Some(res_field), user, out);
+            if let Some(entry) = out.last_mut().filter(|_| own_list) {
+                entry.modified = true;
+            }
         }
     }
 }
@@ -604,7 +639,7 @@ fn resolve_map_key_like(table: &dyn TableLike, idx: usize, path: &[String]) -> S
     }
 }
 
-fn remove_path_and_prune(doc: &mut DocumentMut, path: &[String]) -> Result<(), String> {
+fn keys_in(doc: &DocumentMut, path: &[String]) -> Vec<String> {
     let mut table: Option<&dyn TableLike> = Some(doc.as_table());
     let mut keys = Vec::with_capacity(path.len());
     for idx in 0..path.len() {
@@ -612,7 +647,18 @@ fn remove_path_and_prune(doc: &mut DocumentMut, path: &[String]) -> Result<(), S
         table = table.and_then(|t| t.get(&key)?.as_table_like());
         keys.push(key);
     }
-    remove_keeping_comments(doc, &keys, Removal::Setting)
+    keys
+}
+
+fn remove_path_and_prune(doc: &mut DocumentMut, path: &[String]) -> Result<(), String> {
+    remove_keeping_comments(doc, &keys_in(doc, path), Removal::Setting)
+}
+
+fn reset_path(doc: &mut DocumentMut, path: &[String]) -> Result<(), String> {
+    if is_pattern_list(path) {
+        remove_path_and_prune(doc, &single_pattern(path))?;
+    }
+    remove_path_and_prune(doc, path)
 }
 
 enum PreparedChange {
@@ -642,8 +688,12 @@ fn prepare_setting(
 
 fn apply_prepared_change(doc: &mut DocumentMut, change: PreparedChange) -> Result<(), String> {
     match change {
-        PreparedChange::Reset(path) => remove_path_and_prune(doc, &path),
+        PreparedChange::Reset(path) => reset_path(doc, &path),
         PreparedChange::Set(path, item) => {
+            if is_pattern_list(&path) {
+                let single = keys_in(doc, &single_pattern(&path));
+                fold_single_pattern(doc, &single)?;
+            }
             let mut table: &mut dyn TableLike = doc.as_table_mut();
             for (idx, _) in path[..path.len() - 1].iter().enumerate() {
                 let key = resolve_map_key_like(table, idx, &path);
@@ -709,7 +759,7 @@ pub fn set_settings(cfg_path: &Path, changes: &[(Vec<String>, String)]) -> Resul
 pub fn reset_setting(cfg_path: &Path, path: &[String]) -> Result<(), String> {
     let defaults = load_default_config().map_err(|e| e.to_string())?;
     validate_path(path, &defaults)?;
-    edit_config_atomic(cfg_path, |doc| remove_path_and_prune(doc, path))
+    edit_config_atomic(cfg_path, |doc| reset_path(doc, path))
 }
 
 #[cfg(test)]
@@ -1060,5 +1110,119 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             "interval = 5\n\n# about mine\n"
         );
+    }
+
+    #[test]
+    fn writing_the_list_takes_the_single_key_with_it() {
+        for table in ["web_player.deezer", "player.vlc"] {
+            let list = format!("{table}.match_patterns");
+            for (before, after) in [
+                (
+                    "match_pattern = \"own\" # mine\nname = \"N\"\n",
+                    "match_patterns = [] # mine\nname = \"N\"\n",
+                ),
+                (
+                    "match_pattern = \"own\" # mine\nmatch_patterns = [\"two\"] # list\n",
+                    "# mine\nmatch_patterns = [] # list\n",
+                ),
+                (
+                    "match_patterns = [\"two\"]\n# above\nmatch_pattern = \"own\"\n",
+                    "match_patterns = []\n# above\n",
+                ),
+            ] {
+                let (_dir, path) = temp_config(&format!("[{table}]\n{before}"));
+                set_setting(&path, &path_of(&list), "[]").unwrap();
+                assert_eq!(
+                    std::fs::read_to_string(&path).unwrap(),
+                    format!("[{table}]\n{after}"),
+                    "{before:?}"
+                );
+            }
+        }
+        let (_dir, path) = temp_config("[player]\nvlc = { match_pattern = \"own\" }\n");
+        let batch = [(path_of("player.vlc.match_patterns"), "[\"a\"]".to_string())];
+        set_settings(&path, &batch).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "[player]\nvlc = { match_patterns = [\"a\"] }\n"
+        );
+    }
+
+    #[test]
+    fn resetting_the_list_resets_both_keys() {
+        let both =
+            "[web_player.deezer]\nmatch_pattern = \"a\"\nmatch_patterns = [\"b\"]\nname = \"N\"\n";
+        assert_eq!(
+            reset_text(both, "web_player.deezer.match_patterns"),
+            "[web_player.deezer]\nname = \"N\"\n"
+        );
+        assert_eq!(
+            reset_text(both, "web_player.deezer.match_pattern"),
+            "[web_player.deezer]\nmatch_patterns = [\"b\"]\nname = \"N\"\n"
+        );
+        assert_eq!(
+            reset_text(
+                "[player.vlc]\nmatch_pattern = \"a\"\n",
+                "player.vlc.match_patterns"
+            ),
+            ""
+        );
+    }
+
+    #[test]
+    fn the_list_counts_as_changed_when_either_key_is_set() {
+        for table in ["web_player.deezer", "player.vlc"] {
+            for (keys, value) in [
+                ("match_pattern = \"own\"", vec!["own"]),
+                (
+                    "match_pattern = \"a\"\nmatch_patterns = [\"a\", \"b\"]",
+                    vec!["a", "b"],
+                ),
+            ] {
+                let (_dir, path) = temp_config(&format!("[{table}]\n{keys}\n"));
+                let settings = get_settings(&path).unwrap().settings;
+                let list = path_of(&format!("{table}.match_patterns"));
+                let entry = settings.iter().find(|s| s.path == list).unwrap();
+                assert!(entry.modified, "{table} {keys}");
+                assert_eq!(entry.value, serde_json::json!(value), "{table} {keys}");
+                assert_eq!(entry.effective, Some(serde_json::json!(value)), "{table}");
+            }
+        }
+    }
+
+    #[test]
+    fn folds_the_single_key_in_dotted_inline_and_respelled_tables() {
+        for (before, after) in [
+            (
+                "[player]\nvlc.match_pattern = \"x\" # mine\n",
+                "[player]\nvlc.match_patterns = [\"y\"] # mine\n",
+            ),
+            (
+                "[player]\nvlc.match_pattern = \"x\" # mine\nvlc.match_patterns = []\n",
+                "[player]\n# mine\nvlc.match_patterns = [\"y\"]\n",
+            ),
+            (
+                "[player]\nvlc = { match_pattern = \"x\", match_patterns = [] }\n",
+                "[player]\nvlc = { match_patterns = [\"y\"] }\n",
+            ),
+            (
+                "[player.VLC]\n  match_pattern = \"x\" # mine\n  match_patterns = []\n",
+                "[player.VLC]\n  # mine\n  match_patterns = [\"y\"]\n",
+            ),
+        ] {
+            let (_dir, path) = temp_config(before);
+            set_setting(&path, &path_of("player.vlc.match_patterns"), "[\"y\"]").unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(text.replace("{match", "{ match"), after, "{before:?}");
+        }
+    }
+
+    #[test]
+    fn a_null_list_in_a_batch_resets_both_keys() {
+        let (_dir, path) =
+            temp_config("[player.vlc]\nmatch_pattern = \"a\"\nmatch_patterns = [\"b\"]\n");
+        let batch = [(path_of("player.vlc.match_patterns"), "null".to_string())];
+        set_settings(&path, &batch).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
     }
 }

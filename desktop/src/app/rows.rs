@@ -641,12 +641,6 @@ impl Rows<'_> {
         };
         let items: Vec<String> =
             serde_json::from_value(self.forms.value(settings, path)).unwrap_or_default();
-        // A single bundled `match_pattern` is replaced by the list once it is edited.
-        let single = path
-            .last()
-            .filter(|f| *f == "match_patterns")
-            .map(|_| [&path[..2], &["match_pattern".to_string()]].concat())
-            .filter(|p| settings.entry(p).is_some_and(|e| e.modified));
         let enabled = self.enabled(setting, path);
         if setting.key == "allowed_players" {
             patterns::allowed(ui, self, setting, path, name, items);
@@ -724,12 +718,8 @@ impl Rows<'_> {
         let Some(next) = next else {
             return;
         };
-        let mut changes = vec![Change::set(path, next)];
-        if let Some(single) = single {
-            changes.push(Change::reset(&single));
-        }
         let text = format!("{} changed", setting.label);
-        self.submit(changes, &text, true);
+        self.submit(vec![Change::set(path, next)], &text, true);
     }
 
     fn providers(&mut self, ui: &mut Ui, setting: &Setting, path: &[String], name: &str) {

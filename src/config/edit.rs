@@ -374,6 +374,49 @@ fn lookup<'a>(root: &'a Item, path: &[String]) -> Option<&'a Item> {
         .try_fold(root, |item, key| item.as_table_like()?.get(key))
 }
 
+/// Takes `match_pattern` out of a table whose `match_patterns` is about to be written: the key
+/// is renamed when it is alone, and otherwise dropped. Its comments stay either way.
+pub(crate) fn fold_single_pattern(doc: &mut DocumentMut, path: &[String]) -> Result<(), String> {
+    let text = doc.to_string();
+    let parsed = toml_edit::Document::parse(text.as_str()).map_err(|e| e.to_string())?;
+    let (name, parents) = path.split_last().ok_or("Empty setting path.")?;
+    let mut table: &dyn TableLike = parsed.as_table();
+    let mut inline = false;
+    for key in parents {
+        let Some(item) = table.get(key) else {
+            return Ok(());
+        };
+        inline |= item.is_inline_table();
+        let Some(child) = item.as_table_like() else {
+            return Ok(());
+        };
+        table = child;
+    }
+    let Some((key, item)) = table.get_key_value(name) else {
+        return Ok(());
+    };
+    let (Some(key), Some(value)) = (key.span(), item.span()) else {
+        return Ok(());
+    };
+    let mut rest = text.clone();
+    if !table.contains_key("match_patterns") {
+        rest.replace_range(key, "match_patterns");
+    } else {
+        let after = &text[value.end..line_end(&text, value.end)];
+        if inline || !after.trim_start().starts_with('#') {
+            return remove_keeping_comments(doc, path, Removal::Setting);
+        }
+        let line = line_start(&text, key.start);
+        let indent = text[line..].len() - text[line..].trim_start().len();
+        let comment = value.end + after.len() - after.trim_start().len();
+        rest.replace_range(line + indent..comment, "");
+    }
+    *doc = rest
+        .parse()
+        .map_err(|e: toml_edit::TomlError| e.to_string())?;
+    Ok(())
+}
+
 /// Cuts one item, without looking at its parents. A table that still has subtables keeps
 /// them when only its own header is meant.
 fn cut(doc: &mut DocumentMut, path: &[String], removal: Removal) -> Result<bool, String> {

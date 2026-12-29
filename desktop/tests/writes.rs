@@ -9,7 +9,10 @@ use std::time::{Duration, Instant};
 
 use common::Bus;
 use dbus::blocking::Connection;
-use mprisence::config::{edit::config_path, Config, ConfigManager};
+use mprisence::config::{
+    edit::{config_path, load_config_fresh},
+    Config, ConfigManager,
+};
 use mprisence::{dbus_api, service};
 use mprisence_desktop::catalog::{has_no_control, lookup, Kind, Setting, SETTINGS};
 use mprisence_desktop::store::{self, key, Change, Settings};
@@ -149,6 +152,8 @@ fn change_every_option(conn: &Connection, config: &Path, settings: &Settings, mo
         }
     }
 
+    edit_a_single_address_as_the_list(conn, config, mode);
+
     // Two settings in one write.
     std::fs::write(config, "# top of the file\n").unwrap();
     let both = [
@@ -165,6 +170,77 @@ fn change_every_option(conn: &Connection, config: &Path, settings: &Settings, mo
     let reason = store::write(Some(conn), config, &refused).unwrap_err();
     assert!(reason.contains("digits"), "{mode}: {reason}");
     assert_eq!(std::fs::read_to_string(config).unwrap(), before);
+}
+
+fn matches(config: &Path, url: &str, identity: &str) -> (bool, bool) {
+    let loaded = load_config_fresh(config).unwrap();
+    let site = loaded.matched_web_player_for_url(Some(url));
+    let player = loaded.resolve_player_config(identity, identity);
+    (
+        site.is_some_and(|(name, _)| name == "youtube_music"),
+        player.matches.iter().any(|m| m.config_key == "vlc"),
+    )
+}
+
+/// A `match_pattern` in the user's table is edited through `match_patterns`.
+fn edit_a_single_address_as_the_list(conn: &Connection, config: &Path, mode: &str) {
+    let seed = "[web_player.youtube_music]\nmatch_pattern = \"own.example\" # my site\n\n\
+                [player.vlc]\nmatch_pattern = \"own_player\" # my player\n";
+    let lists = [
+        key("web_player.youtube_music.match_patterns"),
+        key("player.vlc.match_patterns"),
+    ];
+    let read = || {
+        store::read_service(conn)
+            .or_else(|_| store::read_file(config))
+            .unwrap()
+    };
+    let own = || matches(config, "https://own.example/x", "own_player");
+    let text = || std::fs::read_to_string(config).unwrap();
+
+    std::fs::write(config, seed).unwrap();
+    assert_eq!(own(), (true, true), "{mode}");
+    let before = read();
+    for path in &lists {
+        assert!(before.entry(path).unwrap().modified, "{mode}: {path:?}");
+    }
+    let undo: Vec<Change> = lists.iter().map(|p| before.inverse(p).unwrap()).collect();
+
+    let empty: Vec<Change> = lists.iter().map(|p| Change::set(p, json!([]))).collect();
+    store::write(Some(conn), config, &empty).unwrap();
+    assert_eq!(own(), (false, false), "{mode}: {}", text());
+    assert!(!text().contains("match_pattern ="), "{mode}: {}", text());
+    assert!(text().contains("# my site") && text().contains("# my player"));
+
+    store::write(Some(conn), config, &undo).unwrap();
+    assert_eq!(own(), (true, true), "{mode}: {}", text());
+
+    // Removing a player undoes through every changed key of its entry.
+    std::fs::write(config, seed).unwrap();
+    let before = read();
+    let paths: Vec<Vec<String>> = before
+        .entries()
+        .filter(|e| e.modified && e.path.get(1).is_some_and(|k| k == "vlc"))
+        .map(|e| e.path.clone())
+        .collect();
+    let undo: Vec<Change> = paths.iter().filter_map(|p| before.inverse(p)).collect();
+    let reset: Vec<Change> = paths.iter().map(|p| Change::reset(p)).collect();
+    store::write(Some(conn), config, &reset).unwrap();
+    store::write(Some(conn), config, &undo).unwrap();
+    assert!(own().1, "{mode}: {}", text());
+    let player = text().split_once("[player.vlc]").unwrap().1.to_string();
+    assert!(!player.contains("match_pattern ="), "{mode}: {player}");
+
+    for seeded in [false, true] {
+        if seeded {
+            std::fs::write(config, seed).unwrap();
+        }
+        for path in &lists {
+            store::write(Some(conn), config, &[Change::reset(path)]).unwrap();
+            assert!(!read().entry(path).unwrap().modified, "{mode}: {path:?}");
+        }
+        assert_eq!(own(), (false, false), "{mode}: {}", text());
+    }
 }
 
 #[test]
