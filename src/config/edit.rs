@@ -35,6 +35,19 @@ pub fn load_config_fresh(path: &Path) -> Result<super::Config, String> {
     super::load_config_from_file(path).map_err(|e| e.to_string())
 }
 
+pub fn replace_value_keeping_decor(existing: &mut Item, mut new_item: Item) {
+    if let (Some(old_val), Some(new_val)) = (existing.as_value(), new_item.as_value_mut()) {
+        let old_decor = old_val.decor();
+        if let Some(prefix) = old_decor.prefix() {
+            new_val.decor_mut().set_prefix(prefix.clone());
+        }
+        if let Some(suffix) = old_decor.suffix() {
+            new_val.decor_mut().set_suffix(suffix.clone());
+        }
+    }
+    *existing = new_item;
+}
+
 pub fn set_source_ignore(
     path: &Path,
     kind: SourceKind,
@@ -50,7 +63,12 @@ pub fn set_source_ignore(
             .map(|(k, _)| k.to_string());
         let entry_key = existing_key.as_deref().unwrap_or(key);
         let entry = ensure_table_like_mut(section, entry_key)?;
-        entry.insert("ignore", toml_edit::value(ignore));
+        let item = toml_edit::value(ignore);
+        if let Some(existing) = entry.get_mut("ignore") {
+            replace_value_keeping_decor(existing, item);
+        } else {
+            entry.insert("ignore", item);
+        }
         Ok(())
     })
 }
@@ -64,32 +82,126 @@ pub fn add_source_entry(
     allow_streaming: bool,
     bundled_keys: &HashSet<String>,
 ) -> Result<String, String> {
+    add_source_entry_with_details(
+        path,
+        kind,
+        name,
+        match_pattern,
+        ignore,
+        allow_streaming,
+        None,
+        None,
+        bundled_keys,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn add_source_entry_with_details(
+    path: &Path,
+    kind: SourceKind,
+    name: &str,
+    match_pattern: &str,
+    ignore: bool,
+    allow_streaming: bool,
+    icon: Option<&str>,
+    app_id: Option<&str>,
+    bundled_keys: &HashSet<String>,
+) -> Result<String, String> {
     let mut chosen = String::new();
     edit_config_atomic(path, |doc| {
-        let mut taken: HashSet<String> = bundled_keys.iter().cloned().collect();
-        if let Some(table) = doc
-            .get(kind.table_name())
-            .and_then(|item| item.as_table_like())
-        {
-            for (k, _) in table.iter() {
-                taken.insert(normalize_player_identity(k));
-            }
-        }
-        let slug = slugify_key(name, &taken, kind);
-        let section = ensure_table_mut(doc, kind.table_name())?;
-        let entry = ensure_table_like_mut(section, &slug)?;
-        let mut patterns = Array::new();
-        patterns.push(match_pattern);
-        entry.insert("match_patterns", Item::Value(patterns.into()));
-        entry.insert("name", toml_edit::value(name));
-        entry.insert("ignore", toml_edit::value(ignore));
-        if kind == SourceKind::Player && allow_streaming {
-            entry.insert("allow_streaming", toml_edit::value(true));
-        }
-        chosen = slug;
+        chosen = insert_source_entry(
+            doc,
+            kind,
+            name,
+            match_pattern,
+            ignore,
+            allow_streaming,
+            icon,
+            app_id,
+            bundled_keys,
+        )?;
         Ok(())
     })?;
     Ok(chosen)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn insert_source_entry(
+    doc: &mut DocumentMut,
+    kind: SourceKind,
+    name: &str,
+    match_pattern: &str,
+    ignore: bool,
+    allow_streaming: bool,
+    icon: Option<&str>,
+    app_id: Option<&str>,
+    bundled_keys: &HashSet<String>,
+) -> Result<String, String> {
+    let mut taken: HashSet<String> = bundled_keys.iter().cloned().collect();
+    if let Some(table) = doc
+        .get(kind.table_name())
+        .and_then(|item| item.as_table_like())
+    {
+        for (k, _) in table.iter() {
+            taken.insert(normalize_player_identity(k));
+        }
+    }
+    let slug = slugify_key(name, &taken, kind);
+    let section = ensure_table_mut(doc, kind.table_name())?;
+    let entry = ensure_table_like_mut(section, &slug)?;
+    let mut patterns = Array::new();
+    patterns.push(match_pattern);
+    entry.insert("match_patterns", Item::Value(patterns.into()));
+    entry.insert("name", toml_edit::value(name));
+    entry.insert("ignore", toml_edit::value(ignore));
+    if kind == SourceKind::Player && allow_streaming {
+        entry.insert("allow_streaming", toml_edit::value(true));
+    }
+    if let Some(icon) = icon.map(str::trim).filter(|s| !s.is_empty()) {
+        entry.insert("icon", toml_edit::value(icon));
+    }
+    if let Some(app_id) = app_id.map(str::trim).filter(|s| !s.is_empty()) {
+        entry.insert("app_id", toml_edit::value(app_id));
+    }
+    Ok(slug)
+}
+
+pub fn allow_and_show_entry(
+    doc: &mut DocumentMut,
+    kind: SourceKind,
+    entry_key: &str,
+    allowed_rule: Option<&str>,
+) -> Result<(), String> {
+    if let Some(rule) = allowed_rule {
+        let mut arr = match doc.get("allowed_players").and_then(Item::as_array) {
+            Some(existing) => existing.clone(),
+            None => Array::new(),
+        };
+        let already = arr.iter().any(|v| v.as_str() == Some(rule));
+        if !already {
+            arr.push(rule);
+            let new_item = Item::Value(arr.into());
+            if let Some(existing) = doc.get_mut("allowed_players") {
+                replace_value_keeping_decor(existing, new_item);
+            } else {
+                doc.insert("allowed_players", new_item);
+            }
+        }
+    }
+    let section = ensure_table_mut(doc, kind.table_name())?;
+    let existing_key = section
+        .iter()
+        .find(|(k, _)| normalize_player_identity(k) == normalize_player_identity(entry_key))
+        .map(|(k, _)| k.to_string());
+    let key = existing_key.as_deref().unwrap_or(entry_key);
+    let entry = ensure_table_like_mut(section, key)?;
+    let item = toml_edit::value(false);
+    if let Some(existing) = entry.get_mut("ignore") {
+        replace_value_keeping_decor(existing, item);
+    } else {
+        entry.insert("ignore", item);
+    }
+    Ok(())
 }
 
 pub fn slugify_key(name: &str, existing: &HashSet<String>, kind: SourceKind) -> String {
@@ -212,7 +324,7 @@ pub fn edit_config_atomic(
     edit_config_atomic_inner(path, mutate, |_| {})
 }
 
-fn acquire_config_lock(target: &Path) -> Result<Option<File>, String> {
+pub(crate) fn acquire_config_lock(target: &Path) -> Result<Option<File>, String> {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     if !parent.exists() {
         let _ = fs::create_dir_all(parent);
@@ -267,9 +379,24 @@ fn edit_config_atomic_inner(
         }
         let content =
             fs::read_to_string(&target).map_err(|e| format!("Could not read config.toml: {e}"))?;
-        let doc = content
-            .parse::<DocumentMut>()
-            .map_err(|e| format!("config.toml has a syntax error: {e}"))?;
+        let doc = content.parse::<DocumentMut>().map_err(|e| {
+            let line = e.span().map(|s| {
+                content[..s.start.min(content.len())]
+                    .bytes()
+                    .filter(|&b| b == b'\n')
+                    .count()
+                    + 1
+            });
+            match line {
+                Some(l) => format!(
+                    "config.toml has a syntax error on line {l}: {}",
+                    e.message()
+                ),
+                None => format!("config.toml has a syntax error: {e}"),
+            }
+        })?;
+        super::load_config_from_file(&target)
+            .map_err(|e| format!("config.toml is broken and cannot be changed: {e}"))?;
         (doc, Some(meta.permissions()))
     } else {
         (DocumentMut::new(), None)
@@ -334,6 +461,24 @@ fn edit_config_atomic_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preserves_inline_comment_when_replacing_value() {
+        let mut doc: DocumentMut =
+            "interval = 2000 # keep this note\n[player.vlc]\nignore = false # vlc note\n"
+                .parse()
+                .unwrap();
+        if let Some(existing) = doc.get_mut("interval") {
+            replace_value_keeping_decor(existing, toml_edit::value(3500));
+        }
+        let vlc = doc["player"]["vlc"].as_table_mut().unwrap();
+        if let Some(existing) = vlc.get_mut("ignore") {
+            replace_value_keeping_decor(existing, toml_edit::value(true));
+        }
+        let out = doc.to_string();
+        assert!(out.contains("interval = 3500 # keep this note"), "{out}");
+        assert!(out.contains("ignore = true # vlc note"), "{out}");
+    }
 
     #[test]
     fn parses_website_hosts() {

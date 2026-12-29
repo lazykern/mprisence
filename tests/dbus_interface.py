@@ -690,18 +690,101 @@ def main():
                 assert "cover = { cache = { max_size_mb = 64, ttl_hours = 24 } }" in itxt, itxt
                 print("PASS: inline tables edited in place at both depths")
 
-                # 7. SetPlayerShown, AddPlayer, RemoveEntry
-                call_json(p, "AddPlayer", "Custom App", "player", "customapp")
+                # 7. SetPlayerShown, AddPlayer, AddPlayerWithDetails, AllowAndShowPlayer, RemoveEntry
+                added = call_json(p, "AddPlayerWithDetails", "Custom App", "player", "customapp", "my_icon-1", "1234567890")
+                assert added["key"] == "custom_app" and added["id"] == "player:custom_app" and added["created"] is True
+                txt_added = cfg_path.read_text()
+                assert 'icon = "my_icon-1"' in txt_added and 'app_id = "1234567890"' in txt_added
                 gp2 = {it["id"]: it for it in call_json(p, "GetPlayers")["players"]}
                 assert gp2["player:custom_app"]["built_in"] is False
-                call_json(p, "SetPlayerShown", "player:custom_app", False)
+
+                shown_res = call_json(p, "SetPlayerShown", "player:custom_app", False)
+                assert shown_res["key"] == "custom_app" and shown_res["id"] == "player:custom_app"
                 assert {it["id"]: it for it in call_json(p, "GetPlayers")["players"]}["player:custom_app"]["shown"] is False
+
+                # Adding existing player changes nothing and reports which entry it is
+                before_dup = cfg_path.read_text()
+                dup = call_json(p, "AddPlayer", "Custom App Again", "player", "customapp")
+                assert dup["already_exists"] is True and dup["created"] is False and dup["key"] == "custom_app", dup
+                assert cfg_path.read_text() == before_dup
+
+                # Validation for app_id, name, icon
+                for path, bad in [
+                    (["player", "custom_app", "app_id"], '"abc123"'),
+                    (["player", "custom_app", "app_id"], '""'),
+                    (["player", "custom_app", "name"], '""'),
+                    (["player", "custom_app", "icon"], '"file:///tmp/a.png"'),
+                    (["player", "custom_app", "icon"], '"ftp://example.com/a.png"'),
+                    (["player", "custom_app", "icon"], '"bad icon"'),
+                    (["player", "custom_app", "icon"], '"a/b"'),
+                ]:
+                    expect_dbus_err(p, "SetSetting", dbus.Array(path, signature="s"), bad)
+                assert cfg_path.read_text() == before_dup
+
+                # Inline comment preserved + SetSettings atomic batch with single Changed signal
+                cfg_path.write_text(
+                    "interval = 2000 # keep inline\n"
+                    "event_driven = true\n"
+                    "fallback_poll_interval = 1000\n"
+                    "allowed_players = [\"player:vlc\"]\n"
+                    "[cover.provider]\nprovider = []\n"
+                    "[player.custom_app]\nignore = true # stay here\n"
+                )
+                time.sleep(0.35)
+                while not changed.empty():
+                    changed.get_nowait()
+                before_batch = cfg_path.read_text()
+                expect_dbus_err(
+                    p,
+                    "SetSettings",
+                    dbus.Array(
+                        [
+                            (dbus.Array(["interval"], signature="s"), "3333"),
+                            (dbus.Array(["player", "custom_app", "app_id"], signature="s"), '"nope"'),
+                        ],
+                        signature="(ass)",
+                    ),
+                )
+                assert cfg_path.read_text() == before_batch
+                call_json(
+                    p,
+                    "SetSettings",
+                    dbus.Array(
+                        [
+                            (dbus.Array(["interval"], signature="s"), "3333"),
+                            (dbus.Array(["fallback_poll_interval"], signature="s"), "1500"),
+                        ],
+                        signature="(ass)",
+                    ),
+                )
+                batch_txt = cfg_path.read_text()
+                assert "interval = 3333 # keep inline" in batch_txt, batch_txt
+                assert "fallback_poll_interval = 1500" in batch_txt, batch_txt
+                got_settings_sigs = []
+                t_dead = time.monotonic() + 1.0
+                while time.monotonic() < t_dead:
+                    try:
+                        s = changed.get(timeout=0.05)
+                        if s == "settings":
+                            got_settings_sigs.append(s)
+                    except queue.Empty:
+                        pass
+                assert len(got_settings_sigs) == 1, f"expected 1 settings signal, got {got_settings_sigs}"
+
+                # AllowAndShowPlayer adds one entry, removes nothing, and shows player
+                allowed_res = call_json(p, "AllowAndShowPlayer", "player:custom_app")
+                assert allowed_res["key"] == "custom_app" and allowed_res["added_rule"] == "player:custom_app", allowed_res
+                after_allow = cfg_path.read_text()
+                assert "player:vlc" in after_allow and "player:custom_app" in after_allow
+                assert "ignore = false # stay here" in after_allow, after_allow
+
                 expect_dbus_err(p, "RemoveEntry", "player", "vlc")
                 expect_dbus_err(p, "RemoveEntry", "player", "default")
                 expect_dbus_err(p, "RemoveEntry", "player", "missing")
                 call_json(p, "RemoveEntry", "player", "custom_app")
-                assert "custom_app" not in cfg_path.read_text()
-                print("PASS: SetPlayerShown, AddPlayer, RemoveEntry")
+                assert "[player.custom_app]" not in cfg_path.read_text()
+                call_json(p, "ResetSetting", dbus.Array(["allowed_players"], signature="s"))
+                print("PASS: SetPlayerShown, AddPlayerWithDetails, SetSettings, inline comments, AllowAndShowPlayer, RemoveEntry")
 
                 # 8. Concurrent edits via D-Bus and CLI at the same time
                 def dbus_set(k, v):
@@ -735,13 +818,66 @@ def main():
                 print("PASS: concurrent D-Bus and CLI edits")
 
                 # 9. Broken config and read-only config
-                cfg_path.write_text("broken = [toml\n")
+                cfg_path.write_text("event_driven = true\nbroken = [toml\n")
                 st_err = wait_for(
                     lambda: (s := call_json(p, "GetState")) if call_json(p, "GetState")["config_error"] else None,
                     "config_error on broken TOML",
                     timeout=6.0,
                 )
                 assert st_err["config_error"]
+                assert st_err["config_error_line"] == 2, st_err
+                gs_broken = call_json(p, "GetSettings")
+                assert gs_broken["config_error"] and gs_broken["config_error_line"] == 2, gs_broken
+                assert gs_broken["settings"], "GetSettings should return last loaded settings"
+                gp_broken = call_json(p, "GetPlayers")
+                assert gp_broken["config_error"] and gp_broken["config_error_line"] == 2, gp_broken
+                assert gp_broken["players"], "GetPlayers should return last loaded players"
+                broken_bytes = cfg_path.read_bytes()
+                expect_dbus_err(p, "SetSetting", dbus.Array(["interval"], signature="s"), "4000")
+                expect_dbus_err(
+                    p,
+                    "SetSettings",
+                    dbus.Array([(dbus.Array(["interval"], signature="s"), "4000")], signature="(ass)"),
+                )
+                expect_dbus_err(p, "AddPlayer", "NewApp", "player", "newapp")
+                expect_dbus_err(p, "SetPlayerShown", "player:vlc", False)
+                assert cfg_path.read_bytes() == broken_bytes
+
+                # Backup & RestoreDefaults & UndoRestoreDefaults (with symlink + private mode)
+                real_cfg = root / "real_config.toml"
+                real_cfg.write_bytes(broken_bytes)
+                real_cfg.chmod(0o640)
+                cfg_path.unlink()
+                cfg_path.symlink_to(real_cfg)
+
+                b1 = call_json(p, "BackupConfig")
+                b2 = call_json(p, "BackupConfig")
+                b1_path = Path(b1["backup_path"])
+                b2_path = Path(b2["backup_path"])
+                assert b1_path.parent == real_cfg.parent
+                assert b1_path.name.startswith("config.toml.bak-")
+                assert b2_path.name == f"{b1_path.name}-2", (b1_path.name, b2_path.name)
+                assert b1_path.read_bytes() == broken_bytes
+                assert (b1_path.stat().st_mode & 0o777) <= 0o600
+
+                rd = call_json(p, "RestoreDefaults")
+                rd_bak = Path(rd["backup_path"])
+                assert rd["can_undo"] is True
+                assert rd_bak.read_bytes() == broken_bytes
+                assert call_json(p, "GetState")["restore_undo_available"] is True
+                wait_for(lambda: call_json(p, "GetState")["config_error"] is None, "config_error cleared after restore", timeout=6.0)
+
+                # Undo works while unchanged
+                call_json(p, "UndoRestoreDefaults")
+                assert real_cfg.read_bytes() == broken_bytes
+                assert call_json(p, "GetState")["restore_undo_available"] is False
+
+                # Undo refused after file changes
+                call_json(p, "RestoreDefaults")
+                real_cfg.write_text("# modified\nevent_driven = true\nfallback_poll_interval = 1000\n[cover.provider]\nprovider = []\n")
+                assert call_json(p, "GetState")["restore_undo_available"] is False
+                expect_dbus_err(p, "UndoRestoreDefaults")
+                cfg_path.unlink()
                 cfg_path.write_text("# restored\nevent_driven = true\nfallback_poll_interval = 1000\n[cover.provider]\nprovider = []\n")
                 wait_for(lambda: call_json(p, "GetState")["config_error"] is None, "config_error cleared", timeout=6.0)
 
@@ -749,7 +885,7 @@ def main():
                 assert call_json(p, "GetState")["config_writable"] is False
                 expect_dbus_err(p, "SetSetting", dbus.Array(["interval"], signature="s"), "4000")
                 cfg_path.chmod(0o644)
-                print("PASS: broken config error reporting and read-only config")
+                print("PASS: broken config fallback+line, backup/restore/undo with symlink, read-only config")
 
                 # 10. Caller that never reads replies + large messages + bursts + Discord disconnect
                 raw_conn = dbus.bus.BusConnection(os.environ["DBUS_SESSION_BUS_ADDRESS"])
