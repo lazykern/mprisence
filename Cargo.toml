@@ -41,7 +41,6 @@ dirs = "7.0.0"
 env_logger = "0.11.11"
 figment = { version = "0.10.19", features = ["toml"] }
 handlebars = "6.4.4"
-handlebars_misc_helpers = { version = "0.17.0", features = ["string", "regex"] }
 log = "0.4.34"
 mime_guess = "2.0.5"
 dbus = { version = "0.9.12", features = ["futures"] }
@@ -70,7 +69,6 @@ futures = "0.3.34"
 base64 = "0.23.1"
 lofty = "0.25.4"
 semver = "1.0.28"
-walkdir = "2.5.0"
 regex = "1"
 catbox = { package = "catbox-rs", version = "0.9.3", default-features = false, features = ["rustls-tls"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
