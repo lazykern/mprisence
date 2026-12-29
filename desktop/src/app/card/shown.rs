@@ -8,6 +8,7 @@ use super::{Part, Target};
 use crate::app::view::View;
 use crate::controls;
 use crate::model::{ActivityInfo, UiAction};
+use crate::store::Change;
 use crate::theme::{Palette, SPACE_4};
 
 const LONG: &str = "Shortened to 128 characters, the most Discord takes.";
@@ -54,6 +55,7 @@ impl View {
             return;
         }
         self.drop_saved_drafts();
+        self.save_checked_picture(actions);
         let player = self.preview_player();
         let mut sources = Vec::new();
         for line in Line::ALL {
@@ -85,6 +87,32 @@ impl View {
         if let Some(action) = self.card.preview.want(&player, track, sources) {
             actions.push(UiAction::Card(action));
         }
+    }
+
+    /// A link that passed its check is written, even with its panel left.
+    fn save_checked_picture(&mut self, actions: &mut Vec<UiAction>) {
+        let left = self.card.open.is_none();
+        let Some(picture) = self.card.picture.clone() else {
+            return;
+        };
+        if left && !picture.checking && !picture.accepted {
+            self.card.picture = None;
+            if let Some(error) = picture.error {
+                let said = format!("Picture link not saved. {error}");
+                self.snapshot.status_message = Some(said);
+            }
+            return;
+        }
+        if !picture.accepted {
+            return;
+        }
+        self.card.picture = None;
+        let Some(settings) = self.snapshot.settings.as_ref() else {
+            return;
+        };
+        let change = Change::set(&picture.path, picture.text.trim().to_string());
+        let said = "Player icon changed";
+        actions.push(self.forms.submit(settings, vec![change], said, true));
     }
 
     /// A draft goes once the file holds the same text.

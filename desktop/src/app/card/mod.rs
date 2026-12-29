@@ -6,6 +6,7 @@ use egui::{
 };
 
 pub mod lines;
+mod panels;
 mod piece_view;
 pub mod pieces;
 pub mod preview;
@@ -17,7 +18,7 @@ mod text;
 use self::lines::Line;
 use self::pieces::{At, Piece};
 use super::rows::Rows;
-use super::view::{View, HEADING_ROW};
+use super::view::{Tab, View, HEADING_ROW};
 use std::collections::BTreeMap;
 
 use mprisence::config::schema::DEFAULT_PLAYER_APP_ID;
@@ -128,6 +129,10 @@ pub struct CardEditor {
     query: String,
     /// The text field of a piece was left in this frame.
     left_field: bool,
+    pub picture: Option<panels::PictureEdit>,
+    focus_picture: bool,
+    /// The friends list choice is for every player.
+    friends_every: bool,
     pub preview: preview::Cache,
 }
 
@@ -141,6 +146,8 @@ impl CardEditor {
         self.focus_back = true;
         self.leave_line();
         self.every = None;
+        self.friends_every = false;
+        self.picture = None;
     }
 
     pub fn close(&mut self) {
@@ -165,7 +172,11 @@ impl CardEditor {
     pub fn reply(&mut self, reply: Reply) {
         match reply {
             Reply::Preview { ticket, result } => self.preview.answer(ticket, result),
-            Reply::Picture { .. } => {}
+            Reply::Picture { url, result } => {
+                if let Some(picture) = self.picture.as_mut() {
+                    picture.answer(&url, result);
+                }
+            }
         }
     }
 
@@ -215,6 +226,14 @@ impl View {
             return;
         }
         ui.add_space(SPACE_8);
+        let activity = self
+            .snapshot
+            .state
+            .as_ref()
+            .and_then(|s| s.activities.iter().find(|a| a.player_id == panel.player_id))
+            .cloned()
+            .or_else(|| self.example_activity());
+        let shown = activity.map(|a| self.card_shown(&a).0).unwrap_or_default();
         let mut editor = Editor {
             card: &mut self.card,
             rows: Rows {
@@ -230,15 +249,17 @@ impl View {
             Part::Third => Some(Line::Third),
             _ => None,
         };
-        match line {
-            Some(line) => editor.line_panel(ui, line, &panel),
-            None => {
-                ui.label(
-                    RichText::new(panel.player_name)
-                        .font(theme::font_regular(13.0))
-                        .color(p.dim),
-                );
-            }
+        let mut cover_files = false;
+        match (line, panel.part) {
+            (Some(line), _) => editor.line_panel(ui, line, &panel),
+            (None, Part::Name) => editor.name_panel(ui, &panel),
+            (None, Part::Cover) => cover_files = editor.cover_panel(ui),
+            (None, Part::Icon) => editor.icon_panel(ui, &panel, &mut self.cover_cache),
+            (None, Part::Time) => editor.time_panel(ui),
+            (None, _) => editor.friends_panel(ui, &panel, &shown),
+        }
+        if cover_files {
+            self.open_tab(Tab::Settings, actions);
         }
     }
 

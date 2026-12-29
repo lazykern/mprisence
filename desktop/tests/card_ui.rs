@@ -10,8 +10,8 @@ use egui::accesskit::Role;
 use egui::{Key, Modifiers};
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::Harness;
-use mprisence_desktop::app::card::{preview, Action, Part};
-use mprisence_desktop::app::View;
+use mprisence_desktop::app::card::{preview, Part};
+use mprisence_desktop::app::{Tab, View};
 use mprisence_desktop::model::{
     ActivityInfo, AppSnapshot, PlayerRow, ServiceConnection, ServiceState, UiAction,
 };
@@ -85,7 +85,7 @@ fn answer(harness: &mut Harness<'static, View>, actions: &Actions) {
         harness.run();
         let asked: Vec<_> = actions
             .borrow_mut()
-            .extract_if(.., |a| matches!(a, UiAction::Card(Action::Preview { .. })))
+            .extract_if(.., |a| matches!(a, UiAction::Card(_)))
             .collect();
         if asked.is_empty() {
             return;
@@ -191,6 +191,8 @@ impl Page {
     fn field<'a>(&'a mut self, label: &'a str) -> egui_kittest::Node<'a> {
         let role = if label.ends_with("code") {
             Role::MultilineTextInput
+        } else if label.ends_with("key") || label.ends_with("account") {
+            Role::PasswordInput
         } else {
             Role::TextInput
         };
@@ -201,7 +203,11 @@ impl Page {
         self.field(label).focus();
         self.settle();
         self.harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
-        self.field(label).type_text(text);
+        if text.is_empty() {
+            self.harness.key_press(Key::Backspace);
+        } else {
+            self.field(label).type_text(text);
+        }
         self.settle();
     }
 }
@@ -455,4 +461,204 @@ fn the_panel_stays_with_its_player_when_it_stops() {
         harness.state().selected_player.as_deref(),
         Some("player:vlc")
     );
+}
+
+/// Sections and keys with a comment each, so a lost one shows.
+const PANELS: &str = "# mine
+[activity_type] # words
+use_content_type = true # first
+default = \"listening\" # second
+[time]
+show = true # t1
+as_elapsed = false # t2
+[cover]
+while_artwork_loads = \"icon\" # c1
+artwork_timeout_ms = 2000 # c2
+[cover.provider]
+provider = [\"catbox\", \"musicbrainz\"] # c3
+[cover.provider.catbox]
+use_litter = false # c4
+[cover.provider.musicbrainz]
+min_score = 90 # c5
+[player.vlc]
+name = \"VLC\" # p1
+show_icon = false # p2
+status_display_type = \"name\" # p3
+override_activity_type = \"listening\" # p4
+";
+
+impl Page {
+    fn value(&self, dotted: &str) -> toml::Value {
+        let mut at: toml::Value = toml::from_str(&self.file()).unwrap();
+        for part in dotted.split('.') {
+            at = at[part].clone();
+        }
+        at
+    }
+
+    fn holds(&self, dotted: &str, wanted: impl Into<toml::Value>) {
+        assert_eq!(self.value(dotted), wanted.into(), "{}", self.file());
+    }
+
+    fn all_comments(&self, but: &[&str]) {
+        for comment in ["# mine", "# words", "# first", "# second"] {
+            assert!(self.file().contains(comment), "{}", self.file());
+        }
+        for line in PANELS.lines() {
+            let Some((_, comment)) = line.split_once(" # ") else {
+                continue;
+            };
+            let comment = format!("# {comment}");
+            if !but.contains(&comment.as_str()) {
+                assert!(self.file().contains(&comment), "{comment}: {}", self.file());
+            }
+        }
+    }
+
+    fn choose(&mut self, name: &str, option: &str) {
+        self.click(Role::ComboBox, name);
+        self.button(option);
+    }
+}
+
+#[test]
+fn the_name_panel_writes_the_name_and_activity() {
+    let mut page = Page::new(PANELS, Part::Name);
+    page.type_into("Name", "Big player");
+    page.button("Save Name");
+    page.holds("player.vlc.name", "Big player");
+    page.choose("Activity", "Watching");
+    page.holds("player.vlc.override_activity_type", "watching");
+    page.click(
+        Role::CheckBox,
+        "Say “Listening to” for songs and “Watching” for videos",
+    );
+    page.holds("activity_type.use_content_type", false);
+    page.choose("Otherwise say", "Playing");
+    page.holds("activity_type.default", "playing");
+    page.all_comments(&[]);
+    page.type_into("Name", "");
+    page.button("Save Name");
+    assert!(!page.file().contains("name ="), "{}", page.file());
+}
+
+#[test]
+fn the_time_panel_writes_both_options() {
+    let mut page = Page::new(PANELS, Part::Time);
+    page.choose("Count", "Time played");
+    page.holds("time.as_elapsed", true);
+    page.click(Role::CheckBox, "Show the time");
+    page.holds("time.show", false);
+    page.all_comments(&[]);
+}
+
+#[test]
+fn the_friends_panel_writes_for_one_player_or_every_player() {
+    let mut page = Page::new(PANELS, Part::Friends);
+    page.click(Role::RadioButton, "Second line");
+    page.holds("player.vlc.status_display_type", "state");
+    page.button("Change it for every player");
+    page.click(Role::RadioButton, "First line");
+    page.holds("player.default.status_display_type", "details");
+    page.holds("player.vlc.status_display_type", "state");
+    page.all_comments(&[]);
+}
+
+#[test]
+fn the_cover_panel_writes_sources_and_their_options() {
+    let mut page = Page::new(PANELS, Part::Cover);
+    page.harness
+        .get_by_label("Uploaded covers are public. Anyone with the link can open them.");
+    page.button("Try MusicBrainz earlier");
+    page.holds(
+        "cover.provider.provider",
+        toml::Value::from(vec!["musicbrainz", "catbox"]),
+    );
+    page.click(Role::CheckBox, "Delete uploads after a while");
+    page.holds("cover.provider.catbox.use_litter", true);
+    page.harness
+        .get_by_label("Litterbox can be unstable. Covers are missing while it is down.");
+    page.choose("Delete them after", "3 days");
+    page.holds("cover.provider.catbox.litter_hours", 72);
+    page.type_into("Minimum match score", "50");
+    page.harness.key_press(Key::Tab);
+    page.settle();
+    page.holds("cover.provider.musicbrainz.min_score", 50);
+    page.choose("While a cover loads, show", "Nothing");
+    page.holds("cover.while_artwork_loads", "hidden");
+    page.type_into("Wait for a cover up to", "3");
+    page.harness.key_press(Key::Tab);
+    page.settle();
+    page.holds("cover.artwork_timeout_ms", 3000);
+    page.click(Role::CheckBox, "ImgBB");
+    page.harness
+        .get_by_label("ImgBB is skipped until you add a key.");
+    page.button("Add ImgBB key");
+    page.type_into("ImgBB key", "not-a-real-key");
+    page.button("Save ImgBB key");
+    page.holds("cover.provider.imgbb.api_key", "not-a-real-key");
+    assert!(page.harness.query_by_label("not-a-real-key").is_none());
+    page.button("Add Catbox account");
+    page.type_into("Catbox account", "not-a-real-hash");
+    page.button("Save Catbox account");
+    page.holds("cover.provider.catbox.user_hash", "not-a-real-hash");
+    page.click(Role::CheckBox, "Catbox");
+    page.holds(
+        "cover.provider.provider",
+        toml::Value::from(vec!["musicbrainz", "imgbb"]),
+    );
+    page.all_comments(&[]);
+    page.button("Music folders and saved covers");
+    assert_eq!(page.harness.state().tab, Tab::Settings);
+}
+
+#[test]
+fn the_icon_panel_writes_the_switch_the_link_and_the_hover_text() {
+    let mut page = Page::new(PANELS, Part::Icon);
+    page.click(Role::CheckBox, "Show the player icon on covers");
+    page.holds("player.vlc.show_icon", true);
+    page.button("Add a picture link");
+    page.type_into("Picture link", "/home/me/icon.png");
+    page.button("Save picture link");
+    page.harness
+        .get_by_label("This is a file on this computer. Discord takes a public link.");
+    page.type_into("Picture link", "my_asset");
+    page.button("Save picture link");
+    page.holds("player.vlc.icon", "my_asset");
+    page.button("Change player icon link");
+    page.type_into("Picture link", "https://example.invalid/a.png");
+    page.button("Save picture link");
+    page.holds("player.vlc.icon", "my_asset");
+    page.button("Use anyway");
+    page.holds("player.vlc.icon", "https://example.invalid/a.png");
+    page.button("Remove player icon link");
+    assert!(!page.file().contains("\nicon ="), "{}", page.file());
+    page.click(Role::RadioButton, "Leave empty: Empty");
+    assert_eq!(page.template("small_text"), "");
+    page.all_comments(&[]);
+}
+
+#[test]
+fn a_checked_link_is_written_after_its_panel_is_left() {
+    let mut page = Page::new(PANELS, Part::Icon);
+    page.button("Add a picture link");
+    page.type_into("Picture link", "https://example.invalid/a.png");
+    page.harness
+        .get_by_role_and_label(Role::Button, "Save picture link")
+        .click();
+    page.harness.run();
+    page.actions.borrow_mut().clear();
+    page.button("Back");
+    page.harness
+        .state_mut()
+        .card
+        .reply(mprisence_desktop::app::card::Reply::Picture {
+            url: "https://example.invalid/a.png".into(),
+            result: Ok(preview::Picture {
+                ok: true,
+                ..Default::default()
+            }),
+        });
+    page.settle();
+    page.holds("player.vlc.icon", "https://example.invalid/a.png");
 }
