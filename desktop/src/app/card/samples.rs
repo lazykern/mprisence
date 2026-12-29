@@ -12,7 +12,7 @@ use super::text::{normalized, section};
 use super::{CardEditor, Editor, Target};
 use crate::bidi::reorder_for_display;
 use crate::controls;
-use crate::theme::{self, Palette, SPACE_4, SPACE_8};
+use crate::theme::{self, Palette, SPACE_8};
 
 fn some(text: &str) -> Option<String> {
     Some(text.to_string())
@@ -115,6 +115,7 @@ impl CardEditor {
         let Some(panel) = self.open.clone() else {
             return;
         };
+        let gap = std::mem::take(&mut ui.spacing_mut().item_spacing.y);
         ui.add_space(SPACE_8);
         section(ui, "With other tracks", p);
         let now = if self.preview.live {
@@ -143,6 +144,7 @@ impl CardEditor {
                 ui.ctx().request_repaint();
             }
         }
+        ui.spacing_mut().item_spacing.y = gap;
     }
 }
 
@@ -171,7 +173,7 @@ fn row(
     let name = galley(ui, label, 13.0, p.dim, LABEL - SPACE_8, 1);
     let value = galley(ui, said, 14.0, p.ink, room, 1);
     let note = long.then(|| galley(ui, LONG, 13.0, p.dim, room, 3));
-    let height = value.size().y + note.as_ref().map_or(0.0, |n| n.size().y) + SPACE_8;
+    let height = value.size().y + note.as_ref().map_or(0.0, |n| n.size().y) + 6.0;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     response.widget_info(|| WidgetInfo::selected(Role::Button, true, chosen, label));
     controls::named(ui, &response, &format!("{label}: {said}"));
@@ -184,7 +186,7 @@ fn row(
     if response.has_focus() {
         theme::draw_focus_ring(ui, bar, 4.0, p);
     }
-    let top = rect.top() + SPACE_4;
+    let top = rect.top() + 3.0;
     let left = rect.left();
     let below = top + value.size().y;
     ui.painter().galley(Pos2::new(left, top), name, p.dim);
