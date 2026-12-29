@@ -530,7 +530,11 @@ fn a_new_player_is_turned_on_and_an_unseen_website_says_so() {
         .get_by_label("Turn on Tauon to change its settings.");
     page.button("Turn on Tauon");
     let id = "new-player:bus:tauon".to_string();
-    assert_eq!(page.asked(), vec![Action::TurnOn { id }]);
+    assert!(matches!(
+        page.asked().as_slice(),
+        [Action::TurnOn { id: asked, label, known }]
+            if *asked == id && label == "Tauon" && known.contains(&"player:vlc".to_string())
+    ));
     page.button("Back to Players");
     page.button("NTS Radio เพลง 🎧 settings");
     page.harness.get_by_label_contains("Not seen yet.");
@@ -743,23 +747,38 @@ fn a_player_and_a_website_of_one_name_are_told_apart() {
     page.harness.get_by_label("Website settings");
 }
 
+fn turned_on(label: &str, id: &str) -> Reply {
+    Reply::TurnedOn {
+        asked: format!("new-player:bus:{id}"),
+        label: label.into(),
+        known: vec!["player:vlc".into()],
+        result: Ok(format!("player:{id}")),
+    }
+}
+
 #[test]
 fn what_was_just_added_can_be_undone() {
     let mut page = page_sized(OWN, many(), 700.0);
     page.button("Add a player or website");
-    page.button("Add Tauon");
-    page.answer(Reply::TurnedOn {
-        asked: "new-player:bus:tauon".into(),
-        result: Ok("player:tauon".into()),
-    });
-    page.harness.get_by_label("Tauon added");
+    page.answer(turned_on("Tauon", "tauon"));
+    page.answer(turned_on("Quod Libet", "quodlibet"));
+    page.harness.get_by_label("Quod Libet added");
     page.button("Undo");
     assert_eq!(
         page.asked().pop(),
         Some(Action::Remove {
-            id: "player:tauon".into(),
-            label: "Tauon".into(),
+            id: "player:quodlibet".into(),
+            label: "Quod Libet".into(),
             undo: Vec::new(),
         })
     );
+}
+
+#[test]
+fn turning_on_an_entry_that_was_there_offers_no_undo() {
+    let mut page = page_sized(OWN, many(), 700.0);
+    page.button("Add a player or website");
+    page.answer(turned_on("VLC media player", "vlc"));
+    assert!(page.harness.query_by_label_contains("added").is_none());
+    assert!(page.harness.query_by_label("Undo").is_none());
 }

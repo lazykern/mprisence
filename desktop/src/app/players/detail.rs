@@ -144,9 +144,7 @@ fn one(
             let spoken = format!("Turn on {}", source.label);
             let button = ("Turn on", spoken.as_str(), !rows.readonly());
             if widgets::note(ui, &text, Some(button), &p) {
-                let id = source.id.clone();
-                page.adding = Some(source.label.clone());
-                PlayersPage::ask(rows, Action::TurnOn { id });
+                PlayersPage::turn_on(rows, source);
             }
         }
         return;

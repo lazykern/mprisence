@@ -488,6 +488,7 @@ impl Rows<'_> {
         };
         let placeholder = match (field, current) {
             ("icon", "") => "https://".to_string(),
+            ("app_id", id) if !modified && !id.is_empty() => format!("Default {id}"),
             _ => current.to_string(),
         };
         let mut text = self

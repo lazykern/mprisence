@@ -72,6 +72,8 @@ fn scenario(conn: &Connection, config: &Path, mode: &str) {
         Some(conn),
         Action::TurnOn {
             id: "new-player:bus:quodlibet".into(),
+            label: "Quod Libet".into(),
+            known: Vec::new(),
         },
     );
     let Reply::TurnedOn { result: Ok(id), .. } = turned else {

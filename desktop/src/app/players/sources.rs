@@ -125,6 +125,11 @@ pub fn sources(snapshot: &AppSnapshot) -> Vec<Source> {
     out
 }
 
+/// The id of every player and website the settings name.
+pub fn known(settings: &Settings) -> Vec<String> {
+    from_settings(settings).into_iter().map(|s| s.id).collect()
+}
+
 fn from_settings(settings: &Settings) -> Vec<Source> {
     let names: BTreeSet<(bool, String)> = settings
         .entries()

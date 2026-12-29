@@ -22,6 +22,9 @@ pub enum Action {
     },
     TurnOn {
         id: String,
+        label: String,
+        /// The ids the settings named when asked, so only a new one can be undone.
+        known: Vec<String>,
     },
     Add {
         name: String,
@@ -80,6 +83,8 @@ pub enum Reply {
     },
     TurnedOn {
         asked: String,
+        label: String,
+        known: Vec<String>,
         result: Result<String, String>,
     },
     Added(Result<Added, String>),
@@ -122,10 +127,12 @@ pub fn run(conn: Option<&Connection>, action: Action) -> Reply {
                 result,
             }
         }
-        Action::TurnOn { id } => {
-            let result = store::turn_on(conn, &id);
-            Reply::TurnedOn { asked: id, result }
-        }
+        Action::TurnOn { id, label, known } => Reply::TurnedOn {
+            result: store::turn_on(conn, &id),
+            asked: id,
+            label,
+            known,
+        },
         Action::Add {
             name,
             website,
