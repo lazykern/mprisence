@@ -192,9 +192,9 @@ impl super::CardEditor {
     }
 }
 
-/// A last backslash would swallow a tag put after the text.
+/// A last backslash would swallow a tag put after the text, or be lost to it.
 fn ends_in_escape(text: &str) -> bool {
-    (text.len() - text.trim_end_matches('\\').len()) % 2 == 1
+    text.ends_with('\\')
 }
 
 /// Whether the line around `text` would stop it from being read.

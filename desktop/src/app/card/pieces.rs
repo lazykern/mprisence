@@ -161,6 +161,36 @@ fn path(a: &Arg) -> Result<&str, NoPieces> {
     }
 }
 
+/// Text the engine shows as typed. What it would read as a tag, or what would
+/// run into the tag after it, is written as a string.
+fn plain(text: &str) -> String {
+    if text.contains("{{") || text.ends_with(['{', '\\']) {
+        format!("{{{{#with {}}}}}{{{{{{this}}}}}}{{{{/with}}}}", quote(text))
+    } else {
+        text.to_string()
+    }
+}
+
+/// The text of a node `plain` wrote.
+fn as_text(node: &Node) -> Option<&str> {
+    match node {
+        Node::Text(s) => Some(s),
+        Node::Block(Block {
+            kind,
+            subject: Arg::Str(s),
+            body,
+            has_else: false,
+            ..
+        }) if kind == "with" => match body.as_slice() {
+            [Node::Value {
+                call, triple: true, ..
+            }] if call.path() == Some("this") && call.is_bare() => Some(s),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn each(block: &Block) -> Result<Piece, NoPieces> {
     let this = |node: &Node| matches!(node, Node::Value { call, .. } if call.path() == Some("this") && call.is_bare());
     let between = match block.body.as_slice() {
@@ -168,8 +198,8 @@ fn each(block: &Block) -> Result<Piece, NoPieces> {
         [first, Node::Block(u)]
             if this(first) && u.kind == "unless" && u.subject == Arg::Path("@last".into()) =>
         {
-            match u.body.first() {
-                Some(Node::Text(s)) => s.clone(),
+            match u.body.as_slice() {
+                [node] => as_text(node).ok_or(NoPieces)?.to_string(),
                 _ => return Err(NoPieces),
             }
         }
@@ -198,17 +228,10 @@ fn condition(block: &Block) -> Result<Piece, NoPieces> {
         Arg::Path(p) => when.value = p.clone(),
         Arg::Call(call) => {
             let helper = call.path().unwrap_or_default();
-            let all_text = block.body.iter().all(|n| matches!(n, Node::Text(_)));
-            if block.kind == "if" && helper == "and" && !block.has_else && all_text {
-                let text = block
-                    .body
-                    .iter()
-                    .filter_map(|n| match n {
-                        Node::Text(s) => Some(s.as_str()),
-                        _ => None,
-                    })
-                    .collect();
-                return Ok(Piece::Separator(text));
+            if block.kind == "if" && helper == "and" && !block.has_else {
+                if let Some(text) = block.body.iter().map(as_text).collect() {
+                    return Ok(Piece::Separator(text));
+                }
             }
             when.op = Op::ALL
                 .into_iter()
@@ -255,6 +278,9 @@ fn convert(nodes: &[Node]) -> Result<Vec<Piece>, NoPieces> {
     nodes
         .iter()
         .map(|node| match node {
+            node if as_text(node).is_some() => {
+                Ok(Piece::Text(as_text(node).unwrap_or_default().to_string()))
+            }
             Node::Text(s) => Ok(Piece::Text(s.clone())),
             Node::Value { call, triple, .. } => {
                 let name = call.path().ok_or(NoPieces)?;
@@ -278,7 +304,7 @@ fn convert(nodes: &[Node]) -> Result<Vec<Piece>, NoPieces> {
 pub fn pieces(source: &str) -> Option<Vec<Piece>> {
     let nodes = template::parse(source).ok()?;
     let pieces = convert(&nodes).ok()?;
-    (write(&pieces) == source).then_some(pieces)
+    (write(&pieces) == template::requote(source, quote)).then_some(pieces)
 }
 
 fn or2(mut tests: Vec<String>) -> String {
@@ -371,7 +397,7 @@ fn write_between(pieces: &[Piece], left: &str, right: &str) -> String {
         .iter()
         .enumerate()
         .map(|(i, piece)| match piece {
-            Piece::Text(s) => s.clone(),
+            Piece::Text(s) => plain(s),
             Piece::Value { name, escaped } => {
                 if *escaped {
                     format!("{{{{{name}}}}}")
@@ -383,6 +409,7 @@ fn write_between(pieces: &[Piece], left: &str, right: &str) -> String {
                 let joined = if between.is_empty() {
                     String::new()
                 } else {
+                    let between = plain(between);
                     format!("{{{{#unless @last}}}}{between}{{{{/unless}}}}")
                 };
                 format!("{{{{#each {name}}}}}{{{{this}}}}{joined}{{{{/each}}}}")
@@ -397,6 +424,7 @@ fn write_between(pieces: &[Piece], left: &str, right: &str) -> String {
                 };
                 match piece {
                     Piece::Separator(s) => {
+                        let s = plain(s);
                         format!("{{{{#if (and {before} {after})}}}}{s}{{{{/if}}}}")
                     }
                     Piece::When(w) => write_when(w, &before, &after),

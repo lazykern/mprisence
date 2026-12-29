@@ -196,23 +196,20 @@ impl Split {
     }
 }
 
+/// A string the engine reads back as `text`, whatever it holds.
 pub fn quote(text: &str) -> String {
-    if text.contains('"') {
-        format!("'{text}'")
-    } else {
-        format!("\"{text}\"")
-    }
+    serde_json::Value::from(text).to_string()
 }
 
 /// Where the next block tag starts and ends, with what kind it is.
 fn tags(text: &str, from: usize) -> impl Iterator<Item = (usize, usize, &str)> {
     let mut at = from;
     std::iter::from_fn(move || {
-        let start = at + text.get(at..)?.find("{{")?;
+        let start = template::raw(text, at).1?;
         let triple = text[start + 2..].starts_with('{');
         let closing = if triple { "}}}" } else { "}}" };
         let inner = start + 2 + usize::from(triple);
-        let end = inner + text[inner..].find(closing)? + closing.len();
+        let end = template::tag_end(text, inner, closing)? + closing.len();
         at = end;
         let body = text[inner..end - closing.len()].trim_matches('~').trim();
         Some((start, end, body))
@@ -247,12 +244,12 @@ fn end_of_block(text: &str, from: usize) -> Option<End> {
     None
 }
 
-fn rule(text: &str) -> Option<(&str, usize)> {
+fn rule(text: &str) -> Option<(String, usize)> {
     let rest = text.strip_prefix("{{#if (eq player_id ")?;
-    let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\''))?;
-    let name = &rest[1..1 + rest[1..].find(quote)?];
-    rest[2 + name.len()..].strip_prefix(")}}")?;
-    Some((name, text.len() - rest.len() + 2 + name.len() + ")}}".len()))
+    let len = template::string_end(rest)?;
+    rest[len..].strip_prefix(")}}")?;
+    let name = template::unquote(&rest[..len]);
+    Some((name, text.len() - rest.len() + len + ")}}".len()))
 }
 
 /// Whether the text tests which player is playing.
@@ -316,7 +313,6 @@ pub fn unjoin(source: &str) -> Split {
                 }
             }
         };
-        let id = id.to_string();
         if !own.iter().any(|(have, _)| *have == id) {
             own.push((id, body));
         }
