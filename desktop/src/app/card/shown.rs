@@ -30,7 +30,7 @@ impl Notes {
 
 impl View {
     /// The player the previews are rendered for.
-    fn preview_player(&self) -> String {
+    pub(super) fn preview_player(&self) -> String {
         if let Some(panel) = &self.card.open {
             return panel.player_id.clone();
         }
@@ -44,7 +44,7 @@ impl View {
     }
 
     /// The line as the file holds it, counting a write on its way.
-    fn configured(&self, line: Line) -> Option<String> {
+    pub(super) fn configured(&self, line: Line) -> Option<String> {
         let settings = self.snapshot.settings.as_ref()?;
         let value = self.forms.value(settings, &line.path());
         value.as_str().map(str::to_owned)
@@ -225,12 +225,7 @@ impl View {
             controls::hint(ui, "Not saved", p);
             for target in hidden {
                 let label = target.0.label();
-                let part = match target.0 {
-                    Line::First => Part::First,
-                    Line::Second => Part::Second,
-                    Line::Third => Part::Third,
-                    Line::Icon => Part::Icon,
-                };
+                let part = Part::of(target.0);
                 let name = format!("Open the unsaved {}", label.to_lowercase());
                 if controls::button(ui, label, &name, true, p) {
                     let player = target.1.clone().unwrap_or_else(|| act.player_id.clone());

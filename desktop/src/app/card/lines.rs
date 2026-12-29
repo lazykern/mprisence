@@ -289,6 +289,15 @@ fn tests_player(text: &str) -> bool {
 }
 
 pub fn unjoin(source: &str) -> Split {
+    // A line with a mistake is left whole, so the code shows where it is.
+    let sound = template::parse(source)
+        .is_ok_and(|nodes| template::unknown_helper(source, &nodes).is_none());
+    if !sound {
+        return Split {
+            base: source.to_string(),
+            ..Default::default()
+        };
+    }
     let mut own: Vec<(String, String)> = Vec::new();
     let mut rest = source.to_string();
     while let Some((id, after)) = rule(&rest) {

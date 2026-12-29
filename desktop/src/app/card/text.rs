@@ -95,13 +95,7 @@ impl super::CardEditor {
     /// The text the open panel edits for this line.
     pub(super) fn edited(&self, line: Line, whole: &str) -> Option<Target> {
         let panel = self.open.as_ref()?;
-        let part = match line {
-            Line::First => super::Part::First,
-            Line::Second => super::Part::Second,
-            Line::Third => super::Part::Third,
-            Line::Icon => super::Part::Icon,
-        };
-        if panel.part != part {
+        if panel.part != super::Part::of(line) {
             return None;
         }
         let split = lines::unjoin(whole);

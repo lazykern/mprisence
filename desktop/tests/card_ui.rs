@@ -662,3 +662,46 @@ fn a_checked_link_is_written_after_its_panel_is_left() {
     page.settle();
     page.holds("player.vlc.icon", "https://example.invalid/a.png");
 }
+
+#[test]
+fn a_line_with_a_mistake_is_named_on_the_card_and_opens_on_its_code() {
+    for bad in [
+        "{{#if",
+        "{{#if (eq player_id \\\"player:strawberry\\\")}}{{#if (foo title)}}a{{/if}}{{/if}}",
+    ] {
+        let file = format!("[template]\nstate = \"{bad}\"\n");
+        let (config, settings) = settings_from(&file);
+        let mut snap = playing();
+        snap.settings = Some(settings);
+        let (mut harness, actions) = harness(snap, 700.0);
+        answer(&mut harness, &actions);
+        harness.get_by_label("The second line in config.toml has a mistake.");
+        harness
+            .get_by_role_and_label(Role::Button, "Open the second line")
+            .click();
+        answer(&mut harness, &actions);
+        assert_eq!(part(&harness), Some(Part::Second));
+        let code = harness.get_by_role_and_label(Role::MultilineTextInput, "Second line code");
+        assert_eq!(code.accesskit_node().value(), Some(bad.replace('\\', "")));
+        std::fs::remove_file(config).unwrap();
+    }
+}
+
+#[test]
+fn a_mistake_is_said_without_a_card_too() {
+    let (config, settings) = settings_from("[template]\nstate = \"{{#if\"\n");
+    let mut snap = playing();
+    snap.settings = Some(settings);
+    snap.connection = ServiceConnection::Stopped;
+    snap.state = None;
+    let (mut harness, actions) = harness(snap, 700.0);
+    answer(&mut harness, &actions);
+    harness.get_by_label("The second line in config.toml has a mistake.");
+    harness
+        .get_by_role_and_label(Role::Button, "Open the second line")
+        .click();
+    answer(&mut harness, &actions);
+    assert_eq!(part(&harness), Some(Part::Second));
+    harness.get_by_role_and_label(Role::MultilineTextInput, "Second line code");
+    std::fs::remove_file(config).unwrap();
+}

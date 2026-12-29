@@ -578,6 +578,15 @@ impl View {
             });
         }
 
+        // With no card to say it, the notice does.
+        let carded = self.has_stage() && self.idle().is_none();
+        let status = self.tab == Tab::Status && !self.search.open && self.card.open.is_none();
+        if let Some(line) = self.mistaken_line().filter(|_| status && !carded) {
+            band(root_ui, "notice_line", p.bad_bg, &mut |ui| {
+                ui.vertical(|ui| self.mistake_note(ui, line, p));
+            });
+        }
+
         // The Settings page says it under the setting itself.
         let said_below = self.tab == Tab::Settings && !self.search.open;
         if self.snapshot.show_tray_note() && !said_below {

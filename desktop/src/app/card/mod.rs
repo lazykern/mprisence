@@ -74,6 +74,15 @@ impl Part {
         }
     }
 
+    pub fn of(line: Line) -> Self {
+        match line {
+            Line::First => Part::First,
+            Line::Second => Part::Second,
+            Line::Third => Part::Third,
+            Line::Icon => Part::Icon,
+        }
+    }
+
     pub fn key(self) -> &'static str {
         match self {
             Part::Name => "name",
@@ -297,6 +306,46 @@ impl View {
         response
     }
 
+    /// Opens a line on its code, which is where its mistake shows.
+    pub(super) fn open_mistake(&mut self, line: Line) {
+        let player = self.preview_player();
+        let name = self
+            .snapshot
+            .state
+            .as_ref()
+            .and_then(|s| s.activities.iter().find(|a| a.player_id == player))
+            .map(|a| a.player_name.clone())
+            .unwrap_or_default();
+        self.card.open(Part::of(line), &player, &name);
+        let whole = self.configured(line).unwrap_or_default();
+        if let Some(target) = self.card.edited(line, &whole) {
+            self.card.steps.insert(target, Step::Code);
+        }
+    }
+
+    /// The first text line config.toml holds that the engine cannot show.
+    pub(super) fn mistaken_line(&self) -> Option<Line> {
+        Line::ALL.into_iter().find(|line| {
+            self.configured(*line)
+                .is_some_and(|whole| self.card.problem(&whole).is_some())
+        })
+    }
+
+    /// Names the line and offers to open it.
+    pub(super) fn mistake_note(&mut self, ui: &mut Ui, line: Line, p: &Palette) {
+        let name = line.label().to_lowercase();
+        ui.label(
+            RichText::new(format!("The {name} in config.toml has a mistake."))
+                .font(theme::font_regular(14.0))
+                .color(p.ink),
+        );
+        ui.add_space(SPACE_4);
+        let label = format!("Open the {name}");
+        if theme::action_button(ui, &label, false, true, true, p).clicked() {
+            self.open_mistake(line);
+        }
+    }
+
     /// The friends list line, and the parts that are not on the card just now.
     pub(super) fn draw_below_card(
         &mut self,
@@ -306,6 +355,10 @@ impl View {
         p: &Palette,
         clicked: &mut Option<Part>,
     ) {
+        if let Some(line) = self.mistaken_line() {
+            ui.allocate_ui(Vec2::new(width, 0.0), |ui| self.mistake_note(ui, line, p));
+            ui.add_space(SPACE_8);
+        }
         let member = self.member_name(act);
         let (row, _) = ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::hover());
         let avatar = egui::pos2(row.left() + 15.0, row.center().y);
