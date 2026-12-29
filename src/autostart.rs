@@ -5,8 +5,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use clap::ValueEnum;
-
 use crate::error::Error;
 
 const SERVICE_NAME: &str = "mprisence.service";
@@ -19,7 +17,7 @@ const GRAPHICAL_SESSION_VARS: [&str; 4] = [
     "DISPLAY",
 ];
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Method {
     #[default]
     Auto,
@@ -342,7 +340,9 @@ fn enable_desktop(login_only: bool) -> Result<(), Error> {
     let executable = stable_executable()?;
     if user_path.exists() && !file_is_managed(&user_path) {
         let content = fs::read_to_string(&user_path)?;
-        write_atomic(&user_path, &set_desktop_hidden(&content, false))?;
+        if desktop_hidden(&content) {
+            write_atomic(&user_path, &set_desktop_hidden(&content, false))?;
+        }
     } else if user_path.exists() || !desktop_system_paths().into_iter().any(|path| path.exists()) {
         let entry = render_desktop_entry(&executable)?;
         write_atomic(&user_path, &entry)?;
@@ -412,22 +412,22 @@ fn config_home() -> PathBuf {
 }
 
 fn stable_executable() -> Result<PathBuf, Error> {
-    let current = env::current_exe()?;
-    let canonical_current = fs::canonicalize(&current).unwrap_or_else(|_| current.clone());
+    let daemon = crate::service::find_daemon_exe().map_err(autostart_error)?;
+    let canonical_daemon = fs::canonicalize(&daemon).unwrap_or_else(|_| daemon.clone());
 
     if let Some(path) = env::var_os("PATH") {
         for directory in env::split_paths(&path) {
-            let candidate = directory.join("mprisence");
+            let candidate = directory.join("mprisenced");
             if !candidate.is_file() {
                 continue;
             }
-            if fs::canonicalize(&candidate).ok().as_ref() == Some(&canonical_current) {
+            if fs::canonicalize(&candidate).ok().as_ref() == Some(&canonical_daemon) {
                 return Ok(candidate);
             }
         }
     }
 
-    Ok(current)
+    Ok(daemon)
 }
 
 fn render_systemd_unit(executable: &Path) -> Result<String, Error> {

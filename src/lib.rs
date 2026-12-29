@@ -1,11 +1,15 @@
 pub mod anitomy;
+pub mod autostart;
 pub mod config;
 pub mod cover;
+pub mod daemon;
 pub mod discord;
 pub mod error;
 pub mod metadata;
 pub mod player;
+pub mod players;
 pub mod presence;
+pub mod service;
 pub mod template;
 pub mod utils;
 pub mod web_bridge;

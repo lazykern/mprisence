@@ -5,6 +5,7 @@ resolver = "2"
 name = "mprisence"
 version = "1.11.1"
 edition = "2021"
+default-run = "mprisence"
 authors = ["Phusit Somboonyingsuk"]
 readme = "README.md"
 homepage = "https://github.com/lazykern/mprisence"
@@ -21,8 +22,21 @@ exclude = [
     "*.sh",
 ]
 
+[features]
+default = ["cli"]
+cli = ["dep:clap"]
+
+[[bin]]
+name = "mprisence"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[[bin]]
+name = "mprisenced"
+path = "src/bin/mprisenced.rs"
+
 [dependencies]
-clap = { version = "4.6.7", features = ["derive"] }
+clap = { version = "4.6.7", features = ["derive"], optional = true }
 dirs = "7.0.0"
 env_logger = "0.11.11"
 figment = { version = "0.10.19", features = ["toml"] }
@@ -70,6 +84,7 @@ license-file = ["LICENSE", "0"]
 depends = "$auto, libgcc-s1, ca-certificates"
 assets = [
     ["target/release/mprisence", "usr/bin/mprisence", "755"],
+    ["target/release/mprisenced", "usr/bin/mprisenced", "755"],
     ["config/config.example.toml", "etc/mprisence/config.example.toml", "644"],
     ["packaging/deb/mprisence.service", "usr/lib/systemd/user/mprisence.service", "644"]
 ]

@@ -3,7 +3,7 @@ Description=Discord Rich Presence for MPRIS media players
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/mprisence
+ExecStart=/usr/bin/mprisenced
 Restart=always
 RestartSec=10
 

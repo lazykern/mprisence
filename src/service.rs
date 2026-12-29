@@ -1,6 +1,7 @@
 use std::{
-    env,
+    env, fs,
     os::unix::process::CommandExt,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -12,9 +13,57 @@ use log::warn;
 use crate::autostart;
 
 pub const BUS_NAME: &str = "io.github.lazykern.mprisence";
+const DAEMON_NAME: &str = "mprisenced";
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_STEP: Duration = Duration::from_millis(50);
+
+fn is_valid_daemon_candidate(candidate: &Path, real_current: &Path) -> bool {
+    if !candidate.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let is_exec = fs::metadata(candidate)
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false);
+        if !is_exec {
+            return false;
+        }
+    }
+    fs::canonicalize(candidate).ok().as_deref() != Some(real_current)
+}
+
+pub fn find_daemon_exe() -> Result<PathBuf, String> {
+    let current =
+        env::current_exe().map_err(|e| format!("Could not resolve current program path: {e}"))?;
+    let real_current = fs::canonicalize(&current).unwrap_or_else(|_| current.clone());
+    if real_current.file_name().and_then(|n| n.to_str()) == Some(DAEMON_NAME) {
+        return Ok(real_current);
+    }
+    if let Some(dir) = real_current.parent() {
+        let candidate = dir.join(DAEMON_NAME);
+        if is_valid_daemon_candidate(&candidate, &real_current) {
+            return Ok(candidate);
+        }
+    }
+    if let Some(path) = env::var_os("PATH") {
+        for dir in env::split_paths(&path) {
+            let candidate = dir.join(DAEMON_NAME);
+            if is_valid_daemon_candidate(&candidate, &real_current) {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err("Could not find mprisenced next to mprisence or in PATH.".to_string())
+}
+
+pub fn exec_daemon() -> Result<(), String> {
+    let daemon = find_daemon_exe()?;
+    let err = Command::new(&daemon).exec();
+    Err(format!("Could not start {}: {err}", daemon.display()))
+}
 
 pub fn claim_bus_name() -> Option<Connection> {
     let conn = match Connection::new_session() {
@@ -68,8 +117,7 @@ pub fn start() -> Result<String, String> {
         autostart::start_systemd().map_err(|e| e.to_string())?;
         None
     } else {
-        let exe =
-            env::current_exe().map_err(|e| format!("Could not find mprisence binary: {e}"))?;
+        let exe = find_daemon_exe()?;
         let child = Command::new(exe)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
