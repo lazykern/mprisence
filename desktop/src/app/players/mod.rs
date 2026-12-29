@@ -291,6 +291,7 @@ impl PlayersPage {
     fn already(&mut self, id: &str, label: &str, forms: &mut Forms) {
         self.open_settings(id);
         forms.saved = Some(Saved {
+            ticket: 0,
             text: format!("{label} is already added"),
             undo: Undo::None,
         });
