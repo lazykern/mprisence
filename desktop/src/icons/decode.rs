@@ -36,6 +36,40 @@ pub fn picture(bytes: &[u8], px: u32, square: bool) -> Option<ColorImage> {
     }
 }
 
+/// A website icon as a row shows it. The pictures are a logo on a black square
+/// made for Discord's round badge, so the margin is cut and the corners rounded.
+pub fn filled_tile(bytes: &[u8], px: u32) -> Option<ColorImage> {
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (width, height) = img.dimensions();
+    let margin = img
+        .enumerate_pixels()
+        .filter(|(_, _, p)| p[3] > 0 && p.0[..3].iter().any(|c| *c > 32))
+        .map(|(x, y, _)| x.min(y).min(width - 1 - x).min(height - 1 - y))
+        .min()?;
+    let cut = image::imageops::crop_imm(
+        &img,
+        margin,
+        margin,
+        width - 2 * margin,
+        height - 2 * margin,
+    );
+    let mut tile = image::imageops::resize(&*cut, px, px, FilterType::Lanczos3);
+    // The same rounding as the letter tile.
+    let radius = px as f32 * 0.23;
+    for (x, y, pixel) in tile.enumerate_pixels_mut() {
+        let past = |at: u32| {
+            let at = at as f32 + 0.5;
+            (radius - at).max(at - (px as f32 - radius)).max(0.0)
+        };
+        let cover = (radius - past(x).hypot(past(y)) + 0.5).clamp(0.0, 1.0);
+        pixel[3] = (f32::from(pixel[3]) * cover).round() as u8;
+    }
+    Some(ColorImage::from_rgba_unmultiplied(
+        [px as usize; 2],
+        tile.as_raw(),
+    ))
+}
+
 fn raster(bytes: &[u8], px: u32, square: bool) -> Option<ColorImage> {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_SIDE);
@@ -120,6 +154,25 @@ mod tests {
         ] {
             assert!(picture(&bytes, 52, false).is_none());
         }
+    }
+
+    #[test]
+    fn a_website_tile_loses_its_margin_evenly_and_has_round_corners() {
+        let mut badge = image::RgbaImage::from_pixel(100, 100, image::Rgba([0, 0, 0, 255]));
+        for (x, y, pixel) in badge.enumerate_pixels_mut() {
+            if (20..80).contains(&x) && (35..65).contains(&y) {
+                *pixel = image::Rgba([255, 0, 0, 255]);
+            }
+        }
+        let mut bytes = Vec::new();
+        badge
+            .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        let tile = filled_tile(&bytes, 60).unwrap();
+        assert_eq!(tile.resolution(), [60, 60]);
+        assert_eq!(tile[(2, 30)], egui::Color32::RED);
+        assert_eq!(tile[(30, 3)], egui::Color32::BLACK);
+        assert_eq!(tile[(0, 0)], egui::Color32::TRANSPARENT);
     }
 
     #[test]

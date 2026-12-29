@@ -255,6 +255,13 @@ impl PlayerIcons {
         Self(map)
     }
 
+    /// Whether this is the picture every player without one of its own inherits.
+    pub fn is_default(&self, icon: &PlayerIcon) -> bool {
+        self.0
+            .get(&("player".to_owned(), "default".to_owned()))
+            .is_some_and(|default| default.icon == icon.icon)
+    }
+
     pub fn for_player(&self, player_id: &str) -> Option<&PlayerIcon> {
         let found = player_id.split_once(':').and_then(|(kind, key)| {
             let section = match kind {

@@ -321,6 +321,44 @@ fn a_failed_link_is_not_asked_again_at_once() {
 }
 
 #[test]
+fn a_row_leaves_the_inherited_link_to_the_card() {
+    let settings =
+        [("default", "blue"), ("gone", "blue"), ("other", "white")].map(|(key, file)| {
+            (
+                ("player".to_string(), key.to_string()),
+                PlayerIcon {
+                    icon: format!("https://example.com/{file}.png"),
+                    ..Default::default()
+                },
+            )
+        });
+    let players = PlayerIcons(settings.into_iter().collect());
+    let inherited = |id| players.is_default(players.for_player(id).unwrap());
+    assert!(inherited("player:gone"));
+    assert!(inherited("player:never-heard-of"));
+    assert!(!inherited("player:other"));
+}
+
+#[test]
+fn a_bundled_website_link_needs_no_request_in_a_row() {
+    let desktop = Desktop::new();
+    let icons = Icons::new(
+        {
+            let sources = desktop.sources("hicolor");
+            move || sources
+        },
+        Arc::new(|_| panic!("asked for a link")),
+    );
+    let link = format!("{SHIPPED_LINK}youtube-music.png");
+    let row = ask(
+        &icons,
+        player("player:youtube_music", "YouTube Music", &link),
+    )
+    .unwrap();
+    assert_eq!(row[(0, 0)], Color32::TRANSPARENT);
+}
+
+#[test]
 fn the_settings_say_which_link_the_user_changed() {
     let path = std::env::temp_dir().join(format!("mprisence-own-{}.toml", std::process::id()));
     std::fs::write(

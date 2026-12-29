@@ -20,6 +20,8 @@ pub use locate::{Locator, Sources};
 use crate::cover::{fetch_through_service, is_web_url, local_path};
 use crate::model::PlayerIcons;
 
+/// Lets icons that arrive together share a frame.
+const REPAINT_IN: Duration = Duration::from_millis(50);
 const RETRY_AFTER: Duration = Duration::from_secs(30);
 /// The waits after a link's first and second failure. A third one ends the tries.
 const LINK_RETRY: [Duration; 2] = [RETRY_AFTER, Duration::from_secs(10 * 60)];
@@ -30,6 +32,15 @@ const LINK_PX: u32 = 172;
 
 /// Gets the bytes behind a web link.
 pub type Fetch = Arc<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>;
+
+/// Where the bundled settings point for the website icons.
+const SHIPPED_LINK: &str =
+    "https://raw.githubusercontent.com/lazykern/mprisence/main/assets/icons/web-player/";
+
+fn shipped_by_link(link: &str) -> Option<&'static [u8]> {
+    let file = link.strip_prefix(SHIPPED_LINK)?.strip_suffix(".png")?;
+    shipped(&file.replace('-', "_"))
+}
 
 macro_rules! shipped {
     ($($key:literal => $file:literal),+ $(,)?) => {
@@ -131,6 +142,9 @@ enum Found {
 
 impl Local {
     fn link(&self, link: &str, px: u32, square: bool) -> Found {
+        if let Some(bytes) = shipped_by_link(link).filter(|_| !square) {
+            return decode::filled_tile(bytes, px).map_or(Found::Nothing, Found::Picture);
+        }
         let bytes = if is_web_url(link) {
             match self
                 .cache_dir
@@ -165,7 +179,12 @@ impl Local {
             .unwrap_or(name);
         let website = matches!(kind, "web" | "new-web");
         if let Some(bytes) = shipped(name).filter(|_| website) {
-            if let Some(image) = decode::picture(bytes, key.px, false) {
+            let image = if player.discord_first {
+                decode::picture(bytes, key.px, false)
+            } else {
+                decode::filled_tile(bytes, key.px)
+            };
+            if let Some(image) = image {
                 return Found::Picture(image);
             }
         }
@@ -209,7 +228,7 @@ impl Local {
                 }
             };
             let _ = done.send((key, image));
-            ctx.request_repaint();
+            ctx.request_repaint_after(REPAINT_IN);
         }
     }
 }
@@ -294,7 +313,7 @@ fn work_remote(
             .and_then(|b| decode::picture(&b, key.px, square))
             .or(fallback);
         let _ = done.send((key, image));
-        ctx.request_repaint();
+        ctx.request_repaint_after(REPAINT_IN);
     }
 }
 
@@ -409,6 +428,7 @@ pub fn paint(
         inner
             .players
             .for_player(id)
+            .filter(|icon| discord_first || icon.own || !inner.players.is_default(icon))
             .map_or_else(Default::default, |icon| (icon.icon.clone(), icon.own))
     };
     let scale = ctx.pixels_per_point();
