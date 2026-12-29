@@ -380,11 +380,11 @@ fn an_empty_allow_list_is_said_in_words_and_asks_before_it_empties_again() {
         .click();
     harness.run();
     harness
-        .get_by_role_and_label(Role::TextInput, "Allowed players")
+        .get_by_role_and_label(Role::TextInput, "Text to compare")
         .type_text("vlc");
     harness.run();
     harness
-        .get_by_role_and_label(Role::Button, "Add to Allowed players")
+        .get_by_role_and_label(Role::Button, "Add the pattern")
         .click();
     harness.run();
     let sent = writes(&actions);
@@ -420,6 +420,34 @@ fn type_in(harness: &mut Harness<'static, View>, name: &str, text: &str) {
         .get_by_role_and_label(Role::TextInput, name)
         .type_text(text);
     harness.run();
+}
+
+#[test]
+fn the_allowed_players_are_written_with_the_same_help_as_recognition() {
+    let (mut harness, actions) = page(
+        snapshot("allowed_players = [\"player:vlc\", \"*mpv*\"]\n"),
+        Tab::Settings,
+    );
+    harness.get_by_label("Saved player is VLC Media Player");
+    harness.get_by_label("Name contains mpv");
+    harness
+        .get_by_role_and_label(Role::Button, "Change *mpv* in Allowed players")
+        .click();
+    harness.run();
+    harness.get_by_role_and_label(Role::ComboBox, "What to look at");
+    harness.get_by_role_and_label(Role::ComboBox, "How to compare");
+    type_in(&mut harness, "Text to compare", "cmus");
+    harness
+        .get_by_role_and_label(Role::Button, "Save the pattern")
+        .click();
+    harness.run();
+    assert_eq!(
+        writes(&actions)[0].1,
+        vec![Change::set(
+            &key("allowed_players"),
+            json!(["player:vlc", "*cmus*"])
+        )]
+    );
 }
 
 #[test]

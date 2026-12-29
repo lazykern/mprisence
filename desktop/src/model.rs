@@ -143,6 +143,9 @@ pub struct PlayerRow {
     pub blocked_option: Option<String>,
     pub not_shown_reason: Option<String>,
     pub built_in: Option<bool>,
+    /// Only for added entries: whether it has run since the service started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen_since_start: Option<bool>,
 }
 
 /// The one block a player can have while staying ticked.
