@@ -4,7 +4,7 @@ use std::time::Instant;
 use egui::accesskit::Role;
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::Harness;
-use mprisence_desktop::app::StatusView;
+use mprisence_desktop::app::View;
 use mprisence_desktop::bidi::reorder_for_display;
 use mprisence_desktop::cover::CoverCache;
 use mprisence_desktop::model::{
@@ -12,12 +12,12 @@ use mprisence_desktop::model::{
     PowerTransition, ServiceConnection, ServiceState, TrayStatus, UiAction,
 };
 
-fn build_harness(snap: AppSnapshot, width: f32, height: f32) -> Harness<'static, StatusView> {
-    let view = StatusView::new(snap);
+fn build_harness(snap: AppSnapshot, width: f32, height: f32) -> Harness<'static, View> {
+    let view = View::new(snap);
     Harness::builder()
         .with_size(egui::vec2(width, height))
         .build_ui_state(
-            |ui, view: &mut StatusView| {
+            |ui, view: &mut View| {
                 ui.ctx()
                     .set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
                 let _ = view.show(ui, Instant::now());
@@ -302,19 +302,19 @@ fn tray_note_needs_the_tray_and_can_be_closed() {
 
 type Actions = std::rc::Rc<std::cell::RefCell<Vec<UiAction>>>;
 
-fn recording(snap: AppSnapshot, width: f32) -> (Harness<'static, StatusView>, Actions) {
+fn recording(snap: AppSnapshot, width: f32) -> (Harness<'static, View>, Actions) {
     let captured = Actions::default();
     let cap_in = captured.clone();
     let harness = Harness::builder()
         .with_size(egui::vec2(width, 640.0))
         .build_ui_state(
-            move |ui, view: &mut StatusView| {
+            move |ui, view: &mut View| {
                 ui.ctx()
                     .set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
                 let out = view.show(ui, Instant::now());
                 cap_in.borrow_mut().extend(out);
             },
-            StatusView::new(snap),
+            View::new(snap),
         );
     (harness, captured)
 }
@@ -492,7 +492,7 @@ fn pictures_load_off_the_drawing_thread_once_per_link() {
 
     let mut snap = playing_snapshot();
     snap.state.as_mut().unwrap().activities[0].cover_url = Some("https://example.com/c.png".into());
-    let mut view = StatusView::new(snap);
+    let mut view = View::new(snap);
     view.cover_cache = CoverCache::with_loader(Arc::new(move |url| {
         let off_thread = std::thread::current().id() != drawing;
         seen.lock().unwrap().push((url.to_owned(), off_thread));
@@ -502,7 +502,7 @@ fn pictures_load_off_the_drawing_thread_once_per_link() {
     let mut harness = Harness::builder()
         .with_size(egui::vec2(700.0, 640.0))
         .build_ui_state(
-            |ui, view: &mut StatusView| {
+            |ui, view: &mut View| {
                 ui.ctx()
                     .set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
                 let _ = view.show(ui, Instant::now());
