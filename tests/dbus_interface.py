@@ -1,0 +1,486 @@
+"""Acceptance tests for the io.github.lazykern.mprisence1 D-Bus interface."""
+import json
+import os
+import queue
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+import dbus
+import dbus.service
+from dbus.mainloop.glib import DBusGMainLoop
+from gi.repository import GLib
+
+DBusGMainLoop(set_as_default=True)
+BUS_NAME = "io.github.lazykern.mprisence"
+OBJ_PATH = "/io/github/lazykern/mprisence"
+IFACE = "io.github.lazykern.mprisence1"
+PROPERTIES = "org.freedesktop.DBus.Properties"
+PLAYER = "org.mpris.MediaPlayer2.Player"
+ROOT = "org.mpris.MediaPlayer2"
+
+
+class FakePlayer(dbus.service.Object):
+    def __init__(self, bus_suffix, identity, delay=0.0):
+        self.conn = dbus.bus.BusConnection(os.environ["DBUS_SESSION_BUS_ADDRESS"])
+        self.name = dbus.service.BusName(f"org.mpris.MediaPlayer2.{bus_suffix}", self.conn)
+        super().__init__(self.conn, "/org/mpris/MediaPlayer2")
+        self.identity = identity
+        self.delay = delay
+        self.props = {
+            "Identity": identity,
+            "Volume": 1.0,
+            "Position": dbus.Int64(12_000_000),
+            "PlaybackStatus": "Playing",
+            "Metadata": dbus.Dictionary(
+                {
+                    "xesam:title": "DBus Test Song",
+                    "xesam:artist": dbus.Array(["DBus Artist"], signature="s"),
+                    "xesam:album": dbus.String("DBus Album"),
+                    "mpris:trackid": dbus.ObjectPath("/t/1"),
+                    "mpris:length": dbus.Int64(200_000_000),
+                    "xesam:url": dbus.String(f"file:///music/{bus_suffix}.flac"),
+                },
+                signature="sv",
+            ),
+        }
+
+    def close(self):
+        self.remove_from_connection()
+        self.conn.close()
+
+    @dbus.service.method(PROPERTIES, in_signature="ss", out_signature="v")
+    def Get(self, interface, name):
+        if self.delay and interface == ROOT and name == "Identity":
+            time.sleep(self.delay)
+        return self.props[name]
+
+    @dbus.service.method(PROPERTIES, in_signature="s", out_signature="a{sv}")
+    def GetAll(self, interface):
+        if self.delay and interface == ROOT:
+            time.sleep(self.delay)
+        if interface == ROOT:
+            return {"Identity": self.identity}
+        return dict(self.props)
+
+
+def read_frame(stream):
+    header = stream.read(8)
+    if not header:
+        return None, None
+    opcode, length = struct.unpack("<II", header)
+    return opcode, json.loads(stream.read(length))
+
+
+def serve_discord(listener, events):
+    while True:
+        try:
+            conn, _ = listener.accept()
+        except OSError:
+            return
+
+        def handle(c):
+            with c, c.makefile("rb") as s:
+                try:
+                    op, _ = read_frame(s)
+                    if op != 0:
+                        return
+                    c.sendall(struct.pack("<II", 1, 2) + b"{}")
+                    while True:
+                        op, msg = read_frame(s)
+                        if op is None or op == 2:
+                            events.put({"_closed": True})
+                            break
+                        if op == 1:
+                            args = msg.get("args", {})
+                            if "activity" in args:
+                                events.put(args["activity"])
+                            c.sendall(
+                                struct.pack("<II", 1, len(b'{"evt":null}'))
+                                + b'{"evt":null}'
+                            )
+                except OSError:
+                    pass
+
+        threading.Thread(target=handle, args=(conn,), daemon=True).start()
+
+
+def wait_for(fn, desc, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < deadline:
+        val = fn()
+        if val:
+            return val
+        last = val
+        time.sleep(0.05)
+    raise AssertionError(f"timed out waiting for {desc}; last={last!r}")
+
+
+def wait_for_bus(timeout=6.0):
+    bus = dbus.SessionBus()
+    return wait_for(lambda: bus.name_has_owner(BUS_NAME), f"bus name {BUS_NAME}", timeout)
+
+
+def iface_proxy(bus):
+    obj = bus.get_object(BUS_NAME, OBJ_PATH)
+    return dbus.Interface(obj, IFACE)
+
+
+def call_json(proxy, method, *args):
+    raw = getattr(proxy, method)(*args)
+    data = json.loads(str(raw))
+    assert data.get("format") == 1, f"{method} missing format=1: {data}"
+    return data
+
+
+def expect_dbus_err(proxy, method, *args):
+    try:
+        getattr(proxy, method)(*args)
+    except dbus.exceptions.DBusException as e:
+        return str(e)
+    raise AssertionError(f"expected D-Bus error for {method}{args!r}")
+
+
+def main():
+    cli_bin = Path(sys.argv[1]).resolve()
+    daemon_bin = Path(sys.argv[2]).resolve()
+    loop = GLib.MainLoop()
+    threading.Thread(target=loop.run, daemon=True).start()
+
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            for sub in ("cfg/mprisence", "rt", "cache"):
+                (root / sub).mkdir(parents=True, mode=0o700)
+            cfg_path = root / "cfg/mprisence/config.toml"
+            cfg_path.write_text(
+                "# keep this comment\n\n"
+                "event_driven = true\n"
+                "fallback_poll_interval = 1000\n"
+                "[cover.provider]\n"
+                "provider = []\n"
+            )
+            env = dict(
+                os.environ,
+                XDG_CONFIG_HOME=str(root / "cfg"),
+                XDG_RUNTIME_DIR=str(root / "rt"),
+                XDG_CACHE_HOME=str(root / "cache"),
+                RUST_LOG="mprisence=debug",
+            )
+            bus = dbus.SessionBus()
+            changed = queue.Queue()
+            bus.add_signal_receiver(
+                lambda what: changed.put(str(what)),
+                signal_name="Changed",
+                dbus_interface=IFACE,
+                bus_name=BUS_NAME,
+                path=OBJ_PATH,
+            )
+
+            stderr_file = open(root / "daemon.log", "w+")
+            proc = subprocess.Popen(
+                [str(daemon_bin)],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=stderr_file,
+                text=True,
+            )
+            player = None
+            slow_player = None
+            sock = None
+            sock_path = root / "rt/discord-ipc-0"
+            discord_events = queue.Queue()
+            try:
+                wait_for_bus()
+                p = iface_proxy(bus)
+
+                # 1. GetState when Discord is disconnected
+                st = call_json(p, "GetState")
+                assert st["discord_connected"] is False
+                assert st["config_error"] is None
+                assert st["config_writable"] is True
+                assert st["activities"] == []
+
+                # 2. PreviewText with sample context when nothing plays
+                prev = call_json(p, "PreviewText", dbus.Array(["{{{title}}}", "{{#bad}}"], signature="s"))
+                assert prev["lines"][0]["text"] == "Sample Track" and prev["lines"][0]["error"] is None
+                assert prev["lines"][1]["text"] is None and prev["lines"][1]["error"]
+
+                # 3. Connect Discord + start player -> Changed("state") and live fields
+                sock = socket.socket(socket.AF_UNIX)
+                sock.bind(str(sock_path))
+                sock.listen()
+                threading.Thread(target=serve_discord, args=(sock, discord_events), daemon=True).start()
+                player = FakePlayer("vlc", "VLC Media Player")
+
+                st = wait_for(
+                    lambda: (s := call_json(p, "GetState")) if s_ok(call_json(p, "GetState")) else None,
+                    "Discord activity in GetState",
+                    timeout=8.0,
+                )
+                assert st["discord_connected"] is True
+                act = st["activities"][0]
+                assert act["player_name"] == "VLC Media Player"
+                assert act["details"] == "DBus Test Song"
+                assert act["state"] == "DBus Artist"
+                assert act["duration_ms"] == 200000
+                assert act["playback_state"] == "playing"
+
+                # PreviewText now uses the live track
+                prev_live = call_json(p, "PreviewText", dbus.Array(["{{{title}}} - {{{player}}}"], signature="s"))
+                assert prev_live["lines"][0]["text"] == "DBus Test Song - VLC Media Player", prev_live
+
+                # Drain signals, verify NO per-second Changed("state") for position
+                pos1 = act["position_ms"]
+                time.sleep(0.25)
+                while not changed.empty():
+                    changed.get_nowait()
+                time.sleep(1.3)
+                pos2 = call_json(p, "GetState")["activities"][0]["position_ms"]
+                assert pos2 > pos1, (pos1, pos2)
+                state_sigs = []
+                while not changed.empty():
+                    state_sigs.append(changed.get_nowait())
+                assert "state" not in state_sigs, f"unexpected per-second state signals: {state_sigs}"
+                print("PASS: GetState, live position without signal spam, PreviewText")
+
+                # 4. GetPlayers with built-ins + slow player must not block GetState
+                gp = call_json(p, "GetPlayers")
+                by_id = {it["id"]: it for it in gp["players"]}
+                assert by_id["player:vlc"]["running"] is True
+                assert by_id["player:vlc"]["built_in"] is True
+                assert by_id["player:strawberry"]["running"] is False
+                assert by_id["player:strawberry"]["built_in"] is True
+                assert by_id["web:youtube_music"]["built_in"] is True
+
+                slow_player = FakePlayer("slowapp", "Slow App", delay=1.2)
+                t_resp = {}
+                def slow_get_players():
+                    slow_bus = dbus.bus.BusConnection(os.environ["DBUS_SESSION_BUS_ADDRESS"])
+                    try:
+                        raw = iface_proxy(slow_bus).GetPlayers(timeout=15)
+                        t_resp["gp"] = json.loads(str(raw))
+                    finally:
+                        slow_bus.close()
+                th = threading.Thread(target=slow_get_players, daemon=True)
+                th.start()
+                time.sleep(0.15)
+                t0 = time.monotonic()
+                call_json(p, "GetState")
+                call_json(p, "GetSettings")
+                dt = time.monotonic() - t0
+                assert dt < 0.5, f"slow player blocked interface for {dt:.2f}s"
+                th.join(timeout=15)
+                assert "gp" in t_resp and t_resp["gp"]["format"] == 1
+                slow_player.close()
+                slow_player = None
+                print("PASS: GetPlayers with built-ins and slow player non-blocking")
+
+                # 5. GetSettings / SetSetting / ResetSetting for every global option + dotted key + secrets
+                gs = call_json(p, "GetSettings")
+                paths = {tuple(e["path"]): e for e in gs["settings"]}
+                assert ("player", "default", "ignore") in paths
+                assert ("web_player", "default", "show_icon") in paths
+                assert ("player", "gelly", "ignore") in paths
+
+                secret_imgbb = "SUPER_SECRET_IMGBB_KEY_999"
+                secret_catbox = "SUPER_SECRET_CATBOX_HASH_888"
+                test_values = [
+                    (["interval"], 3500),
+                    (["event_driven"], False),
+                    (["fallback_poll_interval"], 15000),
+                    (["allowed_players"], ["vlc"]),
+                    (["web_player_enabled"], False),
+                    (["template", "details"], "{{{title}}}!"),
+                    (["template", "state"], "{{{album}}}"),
+                    (["template", "large_text"], "{{{title}}}"),
+                    (["template", "small_text"], "{{{player}}}"),
+                    (["time", "show"], False),
+                    (["time", "as_elapsed"], True),
+                    (["activity_type", "use_content_type"], False),
+                    (["activity_type", "default"], "playing"),
+                    (["cover", "while_artwork_loads"], "hidden"),
+                    (["cover", "artwork_timeout_ms"], 1200),
+                    (["cover", "file_names"], ["cover"]),
+                    (["cover", "local_search_depth"], 3),
+                    (["cover", "normalize_uploads"], False),
+                    (["cover", "cache", "max_size_mb"], 64),
+                    (["cover", "cache", "max_entries"], 1024),
+                    (["cover", "cache", "ttl_hours"], 12),
+                    (["cover", "provider", "provider"], ["musicbrainz"]),
+                    (["cover", "provider", "musicbrainz", "min_score"], 80),
+                    (["cover", "provider", "imgbb", "expiration"], 3600),
+                    (["cover", "provider", "imgbb", "api_key"], secret_imgbb),
+                    (["cover", "provider", "catbox", "user_hash"], secret_catbox),
+                    (["cover", "provider", "catbox", "use_litter"], True),
+                    (["cover", "provider", "catbox", "litter_hours"], 12),
+                    (["player", "io.m51.gelly", "ignore"], True),
+                ]
+                for path, val in test_values:
+                    call_json(p, "SetSetting", dbus.Array(path, signature="s"), json.dumps(val))
+                gs_after = call_json(p, "GetSettings")
+                gs_text = json.dumps(gs_after)
+                assert secret_imgbb not in gs_text and secret_catbox not in gs_text
+                after_map = {tuple(e["path"]): e for e in gs_after["settings"]}
+                assert after_map[("cover", "provider", "imgbb", "api_key")]["secret"] is True
+                assert after_map[("cover", "provider", "imgbb", "api_key")]["is_set"] is True
+                assert after_map[("cover", "provider", "imgbb", "api_key")]["value"] is None
+                assert after_map[("cover", "provider", "catbox", "user_hash")]["is_set"] is True
+                assert after_map[("player", "io.m51.gelly", "ignore")]["value"] is True
+                assert after_map[("player", "io.m51.gelly", "ignore")]["modified"] is True
+
+                # Reset every option we set, verify comments kept and empty tables pruned
+                for path, _ in test_values:
+                    call_json(p, "ResetSetting", dbus.Array(path, signature="s"))
+                cfg_text = cfg_path.read_text()
+                assert "# keep this comment" in cfg_text, repr(cfg_text)
+                assert "io.m51.gelly" not in cfg_text
+                assert secret_imgbb not in cfg_text and secret_catbox not in cfg_text
+                print("PASS: GetSettings, SetSetting/ResetSetting for all options, dotted key, secrets redacted")
+
+                # 6. Bad inputs rejected and config untouched
+                before = cfg_path.read_text()
+                for path, bad in [
+                    (["nonexistent"], "1"),
+                    (["template"], "{}"),
+                    (["player", "vlc", "nope"], "true"),
+                    (["event_driven"], '"true"'),
+                    (["event_driven"], "1"),
+                    (["interval"], "1.5"),
+                    (["activity_type", "default"], '"bogus"'),
+                    (["cover", "artwork_timeout_ms"], "100"),
+                    (["cover", "cache", "max_size_mb"], "0"),
+                    (["cover", "provider", "musicbrainz", "min_score"], "300"),
+                    (["cover", "provider", "catbox", "litter_hours"], "300"),
+                ]:
+                    expect_dbus_err(p, "SetSetting", dbus.Array(path, signature="s"), bad)
+                assert cfg_path.read_text() == before
+                print("PASS: bad inputs refused cleanly")
+
+                # 7. SetPlayerShown, AddPlayer, RemoveEntry
+                call_json(p, "AddPlayer", "Custom App", "player", "customapp")
+                gp2 = {it["id"]: it for it in call_json(p, "GetPlayers")["players"]}
+                assert gp2["player:custom_app"]["built_in"] is False
+                call_json(p, "SetPlayerShown", "player:custom_app", False)
+                assert {it["id"]: it for it in call_json(p, "GetPlayers")["players"]}["player:custom_app"]["shown"] is False
+                expect_dbus_err(p, "RemoveEntry", "player", "vlc")
+                expect_dbus_err(p, "RemoveEntry", "player", "default")
+                expect_dbus_err(p, "RemoveEntry", "player", "missing")
+                call_json(p, "RemoveEntry", "player", "custom_app")
+                assert "custom_app" not in cfg_path.read_text()
+                print("PASS: SetPlayerShown, AddPlayer, RemoveEntry")
+
+                # 8. Concurrent edits via D-Bus and CLI at the same time
+                def dbus_set(k, v):
+                    cb = dbus.bus.BusConnection(os.environ["DBUS_SESSION_BUS_ADDRESS"])
+                    call_json(iface_proxy(cb), "SetSetting", dbus.Array(["player", k, "ignore"], signature="s"), json.dumps(v))
+                    cb.close()
+                threads = [
+                    threading.Thread(target=dbus_set, args=(k, v))
+                    for k, v in (("vlc", True), ("mpv", True), ("strawberry", False))
+                ]
+                cli_procs = [
+                    subprocess.Popen([str(cli_bin), "players", act, name], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    for act, name in (("enable", "haruna"), ("disable", "kew"), ("enable", "elisa"))
+                ]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=10)
+                for cp in cli_procs:
+                    assert cp.wait(timeout=10) == 0
+                txt = cfg_path.read_text()
+                for k in ("vlc", "mpv", "strawberry", "haruna", "kew", "elisa"):
+                    assert f"[player.{k}]" in txt, f"missing {k}:\n{txt}"
+                print("PASS: concurrent D-Bus and CLI edits")
+
+                # 9. Broken config and read-only config
+                cfg_path.write_text("broken = [toml\n")
+                st_err = wait_for(
+                    lambda: (s := call_json(p, "GetState")) if call_json(p, "GetState")["config_error"] else None,
+                    "config_error on broken TOML",
+                    timeout=6.0,
+                )
+                assert st_err["config_error"]
+                cfg_path.write_text("# restored\nevent_driven = true\nfallback_poll_interval = 1000\n[cover.provider]\nprovider = []\n")
+                wait_for(lambda: call_json(p, "GetState")["config_error"] is None, "config_error cleared", timeout=6.0)
+
+                cfg_path.chmod(0o444)
+                assert call_json(p, "GetState")["config_writable"] is False
+                expect_dbus_err(p, "SetSetting", dbus.Array(["interval"], signature="s"), "4000")
+                cfg_path.chmod(0o644)
+                print("PASS: broken config error reporting and read-only config")
+
+                # 10. Caller that never reads replies + Discord disconnect
+                raw_conn = dbus.bus.BusConnection(os.environ["DBUS_SESSION_BUS_ADDRESS"])
+                for _ in range(5):
+                    m = dbus.lowlevel.MethodCallMessage(BUS_NAME, OBJ_PATH, IFACE, "GetState")
+                    raw_conn.send_message(m)
+                raw_conn.flush()
+                # Another client still gets replies immediately
+                assert call_json(p, "GetState")["discord_connected"] is True
+                raw_conn.close()
+
+                sock.close()
+                sock = None
+                sock_path.unlink(missing_ok=True)
+                wait_for(lambda: call_json(p, "GetState")["discord_connected"] is False, "discord disconnect", timeout=6.0)
+                print("PASS: unread caller non-blocking and Discord disconnect")
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                proc.wait(timeout=5)
+                stderr_file.flush()
+                stderr_file.close()
+                stderr = (root / "daemon.log").read_text()
+                assert "SUPER_SECRET_IMGBB_KEY_999" not in stderr, "ImgBB secret leaked to logs!"
+                assert "SUPER_SECRET_CATBOX_HASH_888" not in stderr, "Catbox secret leaked to logs!"
+                if sock:
+                    sock.close()
+                sock_path.unlink(missing_ok=True)
+                if player:
+                    player.close()
+                if slow_player:
+                    slow_player.close()
+
+            # 11. Bus name already taken -> daemon still runs and reaches Discord
+            holder = dbus.bus.BusConnection(os.environ["DBUS_SESSION_BUS_ADDRESS"])
+            _name = dbus.service.BusName(BUS_NAME, holder)
+            events2 = queue.Queue()
+            sock2 = socket.socket(socket.AF_UNIX)
+            sock2.bind(str(sock_path))
+            sock2.listen()
+            threading.Thread(target=serve_discord, args=(sock2, events2), daemon=True).start()
+            p2 = FakePlayer("vlc", "VLC Media Player")
+            err2_file = open(root / "daemon2.log", "w+")
+            d2 = subprocess.Popen([str(daemon_bin)], env=env, stdout=subprocess.DEVNULL, stderr=err2_file, text=True)
+            try:
+                wait_for(lambda: not events2.empty(), "Discord push with bus name taken", timeout=8.0)
+            finally:
+                d2.send_signal(signal.SIGTERM)
+                d2.wait(timeout=5)
+                err2_file.flush()
+                err2_file.close()
+                err2 = (root / "daemon2.log").read_text()
+                assert "already taken" in err2, err2
+                sock2.close()
+                sock_path.unlink(missing_ok=True)
+                p2.close()
+                holder.close()
+            print("PASS: bus name already taken fallback")
+    finally:
+        loop.quit()
+
+
+def s_ok(st):
+    return st["discord_connected"] and st["activities"]
+
+
+if __name__ == "__main__":
+    main()
