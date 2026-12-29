@@ -798,3 +798,24 @@ fn a_row_without_a_known_reason_stays_quiet() {
         .layout
         .contains_key("row_status:player:strawberry"));
 }
+
+#[test]
+fn the_preview_picker_comes_before_the_settings_button() {
+    let mut snap = playing_snapshot();
+    let state = snap.state.as_mut().unwrap();
+    let mut second = state.activities[0].clone();
+    second.player_id = "player:other".into();
+    second.player_name = "Other".into();
+    state.activities.push(second);
+    let mut harness = build_harness(snap, 700.0, 640.0);
+    harness.run();
+    let picker = harness.get_by_role(Role::ComboBox);
+    let at = picker.rect();
+    picker.focus();
+    harness.run();
+    harness.key_press(egui::Key::Tab);
+    harness.run();
+    let button = harness.get_by_role_and_label(Role::Button, "Website settings");
+    assert!(button.is_focused());
+    assert!(button.rect().left() > at.right());
+}

@@ -744,3 +744,86 @@ fn a_change_on_disk_wins_over_a_value_still_being_typed() {
     leave_and_return(&mut harness);
     assert!(writes(&actions).is_empty());
 }
+
+const BOX: &str = "Find a player or setting";
+
+fn press(harness: &mut Harness<'static, View>, key: Key) {
+    harness.key_press(key);
+    harness.run();
+}
+
+fn box_has_the_keyboard(harness: &Harness<'static, View>) -> bool {
+    harness
+        .get_by_role_and_label(Role::TextInput, BOX)
+        .is_focused()
+}
+
+/// Tabs from the first item of the header into the box.
+fn tab_to_the_box(harness: &mut Harness<'static, View>) {
+    harness.get_by_role_and_label(Role::Tab, "Status").focus();
+    harness.run();
+    for _ in 0..6 {
+        if box_has_the_keyboard(harness) {
+            return;
+        }
+        press(harness, Key::Tab);
+    }
+    panic!("the box was not reached");
+}
+
+#[test]
+fn tabbing_through_the_header_reaches_the_page() {
+    for (tab, role, first) in [
+        (Tab::Settings, Role::CheckBox, "Start mprisence at login"),
+        (Tab::Players, Role::Button, "Show all players"),
+    ] {
+        let (mut harness, _) = page(snapshot(""), tab);
+        tab_to_the_box(&mut harness);
+        assert!(!harness.state().search.open);
+        press(&mut harness, Key::Tab);
+        assert!(!harness.state().search.open);
+        let reached = harness.get_by_role_and_label(role, first);
+        assert!(reached.is_focused(), "{first}");
+    }
+}
+
+#[test]
+fn search_opens_on_typing_and_escape_gives_the_box_back() {
+    let (mut harness, _) = page(snapshot(""), Tab::Settings);
+    tab_to_the_box(&mut harness);
+    harness
+        .get_by_role_and_label(Role::TextInput, BOX)
+        .type_text("tray");
+    harness.run();
+    assert!(harness.state().search.open);
+    assert!(box_has_the_keyboard(&harness));
+    press(&mut harness, Key::ArrowDown);
+    let result = harness.get_by_role_and_label(Role::CheckBox, "Show a tray icon");
+    assert!(result.is_focused());
+    press(&mut harness, Key::Escape);
+    assert!(!harness.state().search.open);
+    assert!(box_has_the_keyboard(&harness));
+    press(&mut harness, Key::Tab);
+    assert!(harness
+        .get_by_role_and_label(Role::CheckBox, "Start mprisence at login")
+        .is_focused());
+}
+
+#[test]
+fn a_click_down_or_the_shortcut_opens_the_search() {
+    let (mut harness, _) = page(snapshot(""), Tab::Status);
+    harness.get_by_role_and_label(Role::TextInput, BOX).click();
+    harness.run();
+    assert!(harness.state().search.open);
+    press(&mut harness, Key::Escape);
+    assert!(!harness.state().search.open && box_has_the_keyboard(&harness));
+
+    press(&mut harness, Key::ArrowDown);
+    assert!(harness.state().search.open);
+    assert!(!box_has_the_keyboard(&harness));
+    press(&mut harness, Key::Escape);
+
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::F);
+    harness.run();
+    assert!(harness.state().search.open && box_has_the_keyboard(&harness));
+}
