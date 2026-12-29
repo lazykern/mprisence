@@ -1,5 +1,5 @@
 use crate::{
-    config::{self, get_config, ConfigManager},
+    config::{self, get_config, schema::Config, ConfigManager},
     cover::{self, CoverManager},
     dbus_api, discord,
     error::{self, MprisenceError},
@@ -46,8 +46,16 @@ pub struct Mprisence {
     discord_status_changed: Arc<Notify>,
     config_rx: config::ConfigChangeReceiver,
     config: Arc<ConfigManager>,
+    /// Copy of the loaded configuration, replaced on reload rather than
+    /// cloned on every pass.
+    loaded: Arc<Config>,
+    /// Source id of each live player, keyed by what it was derived from.
+    source_ids: HashMap<SourceKey, String>,
     dbus: Option<dbus_api::DbusHandle>,
 }
+
+/// Identity, bus name, URL and title.
+type SourceKey = (String, String, Option<String>, Option<String>);
 
 #[derive(Clone, Debug)]
 struct DedupSelection {
@@ -76,6 +84,8 @@ impl Mprisence {
             artwork_ready: Arc::new(Notify::new()),
             discord_status_changed: Arc::new(Notify::new()),
             config_rx: config.subscribe(),
+            loaded: Arc::new(config.snapshot()),
+            source_ids: HashMap::new(),
             config,
             dbus,
         })
@@ -108,6 +118,8 @@ impl Mprisence {
     async fn handle_config_change(&mut self) -> Result<(), MprisenceError> {
         info!("Configuration change detected, updating components");
         self.config = get_config();
+        self.loaded = Arc::new(self.config.snapshot());
+        self.source_ids.clear();
 
         self.template_manager = Arc::new(template::TemplateManager::new(&self.config)?);
         self.cover_manager = Arc::new(CoverManager::new(&self.config)?);
@@ -184,6 +196,18 @@ impl Mprisence {
     }
 
     pub async fn update(&mut self) -> Result<(), MprisenceError> {
+        let result = self.update_pass().await;
+        self.clear_snapshots();
+        result
+    }
+
+    fn clear_snapshots(&self) {
+        for presence in self.media_players.values() {
+            presence.clear_snapshot();
+        }
+    }
+
+    async fn update_pass(&mut self) -> Result<(), MprisenceError> {
         trace!("Starting Discord presence update cycle");
 
         let discord_running = discord::is_discord_running();
@@ -200,28 +224,41 @@ impl Mprisence {
 
         trace!("Scanning for active media players");
 
-        let cfg = self.config.snapshot();
+        let cfg = self.loaded.clone();
         let selected =
             player::listing::select_active_players(&cfg).map_err(MprisenceError::Discovery)?;
         for warning in selected.warnings {
             warn!("Skipping MPRIS player after discovery failure: {}", warning);
         }
         if let Some(dbus) = &self.dbus {
-            let seen_ids: Vec<String> = selected
+            let mut source_ids = HashMap::new();
+            for p in selected
                 .shown
                 .values()
                 .flatten()
                 .chain(selected.hidden.iter())
                 .chain(selected.suppressed.iter())
-                .map(|p| {
-                    let bus = player::canonical_player_bus_name(p.bus_name());
-                    let md = p.get_metadata().ok();
-                    let url = md.as_ref().and_then(|m| m.url());
-                    let title = md.as_ref().and_then(|m| m.title());
-                    crate::players::source_id_for_live(&cfg, p.identity(), &bus, url, title)
-                })
-                .collect();
-            dbus.record_seen_players(seen_ids);
+            {
+                let md = p.get_metadata().ok();
+                let key: SourceKey = (
+                    p.identity().to_string(),
+                    player::canonical_player_bus_name(p.bus_name()),
+                    md.as_ref().and_then(|m| m.url()).map(str::to_string),
+                    md.as_ref().and_then(|m| m.title()).map(str::to_string),
+                );
+                let id = self.source_ids.remove(&key).unwrap_or_else(|| {
+                    crate::players::source_id_for_live(
+                        &cfg,
+                        &key.0,
+                        &key.1,
+                        key.2.as_deref(),
+                        key.3.as_deref(),
+                    )
+                });
+                source_ids.insert(key, id);
+            }
+            dbus.record_seen_players(source_ids.values().cloned());
+            self.source_ids = source_ids;
             let mut sig_parts: Vec<String> = selected
                 .shown
                 .values()
@@ -690,7 +727,9 @@ impl Mprisence {
                     );
                     return;
                 }
-                match presence.handle_event(kind).await {
+                let handled = presence.handle_event(kind).await;
+                presence.clear_snapshot();
+                match handled {
                     Ok(outcome) => outcome,
                     Err(e) => {
                         warn!("handle_event failed for {}: {}", norm_id, e);

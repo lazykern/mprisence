@@ -126,6 +126,20 @@ impl PlaybackState {
         playback_status: Option<PlaybackStatus>,
         metadata: Option<&mpris::Metadata>,
     ) -> Self {
+        Self::from_read(
+            player,
+            playback_status,
+            metadata,
+            player.get_position().ok(),
+        )
+    }
+
+    pub fn from_read(
+        player: &Player,
+        playback_status: Option<PlaybackStatus>,
+        metadata: Option<&mpris::Metadata>,
+        position: Option<Duration>,
+    ) -> Self {
         let track_identifier = metadata
             .and_then(|m| {
                 m.track_id()
@@ -138,7 +152,7 @@ impl PlaybackState {
             playback_status,
             track_identifier,
             title: metadata.and_then(|m| m.title().map(|s| s.to_string().into_boxed_str())),
-            position: player.get_position().map(|d| d.as_secs() as u32).ok(),
+            position: position.map(|d| d.as_secs() as u32),
             volume: player.get_volume().map(|v| (v * 100.0) as u8).ok(),
             url: metadata.and_then(|m| m.url().map(|s| s.to_string().into_boxed_str())),
             art_url: metadata.and_then(|m| {

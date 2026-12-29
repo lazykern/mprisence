@@ -121,6 +121,30 @@ pub fn unit_is_active() -> bool {
 #[derive(Debug, Default)]
 pub struct UnitWatch {
     unowned_since: Option<Instant>,
+    /// Settings only move with the config file, and reading them costs the
+    /// service far more than the rest of a refresh.
+    settings: Option<(SettingsKey, Settings)>,
+}
+
+#[derive(Debug, PartialEq)]
+struct SettingsKey {
+    path: String,
+    stamp: Option<(SystemTime, u64)>,
+    error: Option<String>,
+    writable: bool,
+    version: String,
+}
+
+impl SettingsKey {
+    fn of(state: &ServiceState) -> Self {
+        Self {
+            path: state.config_path.clone(),
+            stamp: file_stamp(std::path::Path::new(&state.config_path)),
+            error: state.config_error.clone(),
+            writable: state.config_writable,
+            version: state.version.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -145,7 +169,7 @@ pub fn fetch(
         Ok(true) => match call_get_state(conn) {
             Ok(state) => {
                 watch.unowned_since = None;
-                return fetch_running(conn, state);
+                return fetch_running(conn, state, watch);
             }
             Err(CallError::Gone) => CallError::Gone,
             Err(_) if name_has_owner(conn) == Ok(false) => CallError::Gone,
@@ -165,6 +189,7 @@ pub fn fetch(
         return out;
     }
 
+    watch.settings = None;
     out.players = Some(Vec::new());
     if !unit_active() {
         watch.unowned_since = None;
@@ -182,7 +207,7 @@ pub fn fetch(
     out
 }
 
-fn fetch_running(conn: &Connection, state: ServiceState) -> Fetched {
+fn fetch_running(conn: &Connection, state: ServiceState, watch: &mut UnitWatch) -> Fetched {
     let (players, problem) = match call_get_players(conn) {
         Ok(list) => (Some(list), None),
         Err(err) => (
@@ -193,7 +218,15 @@ fn fetch_running(conn: &Connection, state: ServiceState) -> Fetched {
             )),
         ),
     };
-    let settings = store::read_service(conn).ok();
+    let key = SettingsKey::of(&state);
+    let settings = match &watch.settings {
+        Some((read, settings)) if *read == key => Some(settings.clone()),
+        _ => {
+            let settings = store::read_service(conn).ok();
+            watch.settings = settings.clone().map(|s| (key, s));
+            settings
+        }
+    };
     Fetched {
         retry_in: problem.is_some().then_some(RECHECK),
         connection: ServiceConnection::Running,

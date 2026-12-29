@@ -121,6 +121,7 @@ pub fn select_active_players(config: &Config) -> Result<SelectionResult, String>
             }
         };
 
+        player.take_snapshot();
         let bus = canonical_player_bus_name(player.bus_name());
         let identity = player.identity();
         let metadata = player.get_metadata().ok();

@@ -36,7 +36,7 @@ use crate::{
         canonical_player_bus_name, cmus,
         events::{self, EventOutcome, PlayerEvent, PlayerEventKind},
         health, is_browser_source as classify_browser_source, ClientError, PlaybackState, Player,
-        PlayerFinder, PlayerIdentifier,
+        PlayerIdentifier,
     },
     template::{ActivityTexts, TemplateManager},
     utils,
@@ -794,6 +794,10 @@ impl Presence {
     }
 
     /// Returns the current track's URL (xesam:url) if available.
+    pub fn clear_snapshot(&self) {
+        self.player.clear_snapshot();
+    }
+
     pub fn current_url(&self) -> Option<String> {
         self.player
             .get_metadata()
@@ -946,6 +950,8 @@ impl Presence {
             // Skip Discord update this cycle; full update happens next poll.
             return Ok(());
         }
+        // Same connection, but this object carries what this pass already read.
+        self.player = player;
 
         let Some(_discord_client) = &self.discord_client else {
             return Ok(());
@@ -953,23 +959,10 @@ impl Presence {
 
         self.ensure_connection()?;
 
-        // Stale-connection guard: bridge players get their MPRIS object
-        // recreated when the bridge prunes/re-creates sources. The stored
-        // `self.player` D-Bus connection can return stale status (Paused)
-        // even when the player is actually Playing. Verify by creating a
-        // fresh player object when status is unexpectedly non-Playing.
-        let raw_status = self.player.get_playback_status().map_err(|err| {
+        let playback_status = self.player.get_playback_status().map_err(|err| {
             error!("Failed to get playback status: {}", err);
             DiscordError::ActivityError(format!("Failed to get playback status: {}", err))
         })?;
-        let playback_status = if raw_status == PlaybackStatus::Playing {
-            PlaybackStatus::Playing
-        } else {
-            // Re-check with a fresh connection to rule out stale state.
-            recheck_playback_status(self.player.bus_name())
-                .await
-                .unwrap_or(raw_status)
-        };
         let metadata = match self.read_metadata() {
             Ok(m) => m,
             Err(e) => {
@@ -982,7 +975,8 @@ impl Presence {
             "Raw MPRIS metadata: {}",
             summarize_metadata_for_log(&metadata)
         );
-        let position = self.player.get_position().unwrap_or_default();
+        let read_position = self.player.get_position().ok();
+        let position = read_position.unwrap_or_default();
         let now = Instant::now();
         let generation = self.update_generation;
         let is_browser = Self::is_browser_source(self.player.bus_name(), self.player.identity());
@@ -1002,7 +996,12 @@ impl Presence {
         //     tick, but still let health observe normal position progress so
         //     browser sources don't look "silent" after long playback.
         let start_time = Instant::now();
-        let new_state = PlaybackState::from_with_status(&self.player, playback_status, &metadata);
+        let new_state = PlaybackState::from_read(
+            &self.player,
+            Some(playback_status),
+            Some(&metadata),
+            read_position,
+        );
         let dbus_delay = start_time.elapsed();
         let effective_interval = if self.config.event_driven() {
             self.config.fallback_poll_interval()
@@ -1205,6 +1204,7 @@ impl Presence {
         expected: &UpdateSnapshot,
         checkpoint: &str,
     ) -> bool {
+        player.take_snapshot();
         let current_status = match player.get_playback_status() {
             Ok(status) => status,
             Err(err) => {
@@ -1972,6 +1972,7 @@ impl Presence {
         };
 
         self.ensure_connection()?;
+        self.player.take_snapshot();
 
         let metadata = match self.read_metadata() {
             Ok(metadata) => metadata,
@@ -2166,17 +2167,6 @@ impl Drop for Presence {
 /// status. Used to detect stale-connection state where the stored
 /// `Presence::player` holds a connection to an old MPRIS object that was
 /// replaced (e.g. bridge pruning + re-creating its sources).
-async fn recheck_playback_status(bus_name: &str) -> Option<PlaybackStatus> {
-    let mut finder = PlayerFinder::new().ok()?;
-    finder.set_player_timeout_ms(3000);
-    let player = finder
-        .iter_players()
-        .ok()?
-        .filter_map(|p| p.ok())
-        .find(|p| p.bus_name() == bus_name)?;
-    player.get_playback_status().ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
