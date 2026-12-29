@@ -195,6 +195,29 @@ mprisence players add "Example" --website https://example.com
 JSON commands print `"format": 1` to stdout only, and errors print one plain
 sentence to stderr with a non-zero exit code.
 
+### 6. Desktop app (optional)
+
+`mprisence-desktop` is a window that shows what is being sent to Discord, lists
+the players that are open now with a checkbox for each, and has a switch to turn
+Show on Discord on or off.
+
+It is not in a published release or package yet, so build it from a clone of
+this repository. The app does not work with mprisence 1.11.1 or older, so
+install both from the same clone:
+
+```bash
+cargo install --path .
+cargo install --path desktop
+mprisence-desktop
+```
+
+It runs on Wayland and X11 and needs OpenGL, xkbcommon and fontconfig at run
+time. `cargo install` does not add an application menu entry.
+
+For a system tray icon, run `mprisence-desktop --tray`. GNOME needs the
+[AppIndicator extension](https://extensions.gnome.org/extension/615/appindicator-support/)
+to show it.
+
 ## Configuration
 
 > [!TIP]
@@ -420,7 +443,7 @@ cd extension && npm install && npm run build:firefox
 
 ### Release packages
 
-`./packaging/package.sh` builds the `.deb` and `.tar.gz` into `dist/` inside an Ubuntu 22.04 container, so it needs Docker.
+`./packaging/package.sh` builds the `.deb` and the `.tar.gz` archives into `dist/` inside an Ubuntu 22.04 container, so it needs Docker.
 
 ### Repository layout
 
@@ -428,6 +451,7 @@ cd extension && npm install && npm run build:firefox
 | --- | --- |
 | [`src/`](./src) | core daemon: MPRIS discovery, metadata, cover art, config, Discord presence |
 | [`src/web_bridge/`](./src/web_bridge) | native host mode for browser sources |
+| [`desktop/`](./desktop) | desktop app and tray icon |
 | [`extension/`](./extension) | browser extension for supported web players |
 | [`config/`](./config) | bundled defaults and example config |
 | [`tests/`](./tests) | integration and metadata tests |
