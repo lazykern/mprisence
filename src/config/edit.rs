@@ -1,10 +1,10 @@
 use crate::utils::normalize_player_identity;
 use std::{
     collections::HashSet,
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions, TryLockError},
     io::Write,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use toml_edit::{Array, DocumentMut, Item, Table, TableLike};
 use url::Url;
@@ -193,6 +193,41 @@ fn edit_config_atomic(
     edit_config_atomic_inner(path, mutate, |_| {})
 }
 
+fn acquire_config_lock(target: &Path) -> Result<Option<File>, String> {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    if !parent.exists() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.toml");
+    let lock_path = parent.join(format!(".{name}.lock"));
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let Ok(file) = opts.open(&lock_path) else {
+        return Ok(None);
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return Err("Timed out waiting for config.toml lock.".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(TryLockError::Error(_)) => return Ok(None),
+        }
+    }
+}
+
 fn edit_config_atomic_inner(
     path: &Path,
     mutate: impl FnOnce(&mut DocumentMut) -> Result<(), String>,
@@ -203,6 +238,8 @@ fn edit_config_atomic_inner(
     } else {
         path.to_path_buf()
     };
+
+    let _lock = acquire_config_lock(&target)?;
 
     let (mut doc, perms) = if target.exists() {
         let meta = fs::metadata(&target).map_err(|e| format!("Could not read config.toml: {e}"))?;
@@ -409,6 +446,51 @@ mod tests {
             fs::metadata(&new_cfg).unwrap().permissions().mode() & 0o777,
             0o640
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn works_when_lock_file_cannot_be_created_and_serializes_threads() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("mprisence-lock-test-{unique}"));
+        fs::create_dir_all(&dir).unwrap();
+
+        // When the lock file path cannot be opened (directory in its place), edits still succeed.
+        let cfg_nolock = dir.join("nolock.toml");
+        fs::create_dir(dir.join(".nolock.toml.lock")).unwrap();
+        set_source_ignore(&cfg_nolock, SourceKind::Player, "vlc", true).unwrap();
+        assert!(fs::read_to_string(&cfg_nolock)
+            .unwrap()
+            .contains("[player.vlc]"));
+
+        // Concurrent edits across threads all land without losing updates.
+        let cfg = dir.join("config.toml");
+        let names = ["vlc", "strawberry", "oddone", "mpv", "haruna", "kew"];
+        let handles: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let p = cfg.clone();
+                let n = name.to_string();
+                std::thread::spawn(move || {
+                    set_source_ignore(&p, SourceKind::Player, &n, i % 2 == 0).unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let text = fs::read_to_string(&cfg).unwrap();
+        for name in names {
+            assert!(
+                text.contains(&format!("[player.{name}]")),
+                "missing {name}: {text}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

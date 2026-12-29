@@ -61,20 +61,28 @@ pub fn get_status() -> StatusInfo {
     }
 }
 
+fn count_player_key_hits(entries: &[ListedPlayer]) -> HashMap<String, usize> {
+    let mut hits: HashMap<String, usize> = HashMap::new();
+    for entry in entries
+        .iter()
+        .filter(|e| !e.is_duplicate && !e.is_suppressed)
+    {
+        if entry.route == SourceRoute::Native {
+            if let Some(last) = entry.player_matches.last() {
+                *hits.entry(last.config_key.clone()).or_default() += 1;
+            }
+        }
+    }
+    hits
+}
+
 pub fn list_players(cfg: &Config, entries: &[ListedPlayer]) -> Vec<PlayerItem> {
     let active: Vec<&ListedPlayer> = entries
         .iter()
         .filter(|e| !e.is_duplicate && !e.is_suppressed)
         .collect();
 
-    let mut player_key_hits: HashMap<String, usize> = HashMap::new();
-    for entry in &active {
-        if entry.route == SourceRoute::Native {
-            if let Some(last) = entry.player_matches.last() {
-                *player_key_hits.entry(last.config_key.clone()).or_default() += 1;
-            }
-        }
-    }
+    let player_key_hits = count_player_key_hits(entries);
 
     let web_configs = cfg.effective_web_player_configs();
     let player_configs = cfg.effective_player_configs();
@@ -162,7 +170,10 @@ pub fn list_players(cfg: &Config, entries: &[ListedPlayer]) -> Vec<PlayerItem> {
 
     let scoped_only = allowed_players_only_scoped_keys(cfg);
     for key in cfg.user_player.keys() {
-        if key == "default" || active_player_keys.contains(key) || is_shared_player_key(cfg, key) {
+        if key == "default"
+            || active_player_keys.contains(key)
+            || is_shared_player_key(cfg, key, &player_key_hits)
+        {
             continue;
         }
         let resolved = player_configs.get(key);
@@ -282,11 +293,12 @@ pub fn set_player_enabled(input: &str, enabled: bool) -> Result<String, String> 
         let real_id = live_match.map_or(identity, |e| e.identity.as_str());
         let real_bus = live_match.map_or(bus, |e| e.player_bus_name.as_str());
         let res = cfg.resolve_player_config(real_id, real_bus);
+        let hits = count_player_key_hits(&live);
 
         if let Some(last) = res
             .matches
             .last()
-            .filter(|m| !is_shared_player_key(&cfg, &m.config_key))
+            .filter(|m| !is_shared_player_key(&cfg, &m.config_key, &hits))
         {
             if enabled {
                 ensure_player_allowed(&cfg, &live, &last.config_key)?;
@@ -377,14 +389,15 @@ pub fn add_source(
             return Err("Enter a player name.".to_string());
         }
         let norm = normalize_player_identity(target);
+        let no_hits = HashMap::new();
         let existing = cfg
             .resolve_player_config(target, target)
             .matches
             .last()
-            .filter(|m| !is_shared_player_key(&cfg, &m.config_key))
+            .filter(|m| !is_shared_player_key(&cfg, &m.config_key, &no_hits))
             .map(|m| m.config_key.clone())
             .or_else(|| {
-                (!is_shared_player_key(&cfg, &norm)
+                (!is_shared_player_key(&cfg, &norm, &no_hits)
                     && (cfg.bundled_player.contains_key(&norm)
                         || cfg.user_player.contains_key(&norm)))
                 .then_some(norm)
@@ -505,35 +518,44 @@ fn is_shared_pattern(raw: &str) -> bool {
         .strip_prefix("identity:")
         .or_else(|| raw.strip_prefix("bus:"))
         .unwrap_or(raw);
-    body.contains('*')
-        || body.contains('?')
-        || (body.starts_with("re:") && body.len() > 3)
-        || (body.starts_with('/') && body.ends_with('/') && body.len() > 2)
-        || is_proxy_bus_name(body)
-}
-
-fn is_shared_player_key(cfg: &Config, key: &str) -> bool {
-    if is_shared_pattern(key) {
+    if is_proxy_bus_name(body)
+        || (!body.is_empty() && body.contains('*') && body.chars().all(|c| matches!(c, '*' | '?')))
+    {
         return true;
     }
-    cfg.merged_player.get(key).is_some_and(|layer| {
-        layer
-            .effective_patterns()
-            .into_iter()
-            .any(is_shared_pattern)
-    })
+    let Some(re) = body
+        .strip_prefix("re:")
+        .or_else(|| body.strip_prefix('/').and_then(|s| s.strip_suffix('/')))
+    else {
+        return false;
+    };
+    let mut s = re.trim();
+    while let Some(inner) = s
+        .strip_prefix('^')
+        .or_else(|| s.strip_suffix('$'))
+        .or_else(|| s.strip_prefix("(?:").and_then(|t| t.strip_suffix(')')))
+        .or_else(|| s.strip_prefix('(').and_then(|t| t.strip_suffix(')')))
+    {
+        s = inner;
+    }
+    matches!(s, "" | ".*" | ".+" | ".*?" | ".+?")
+}
+
+fn is_shared_player_key(cfg: &Config, key: &str, hits: &HashMap<String, usize>) -> bool {
+    hits.get(key).copied().unwrap_or(0) > 1
+        || is_shared_pattern(key)
+        || cfg
+            .merged_player
+            .get(key)
+            .is_some_and(|l| l.effective_patterns().into_iter().any(is_shared_pattern))
 }
 
 fn is_shared_web_key(cfg: &Config, key: &str) -> bool {
-    if is_shared_pattern(key) {
-        return true;
-    }
-    cfg.merged_web_player.get(key).is_some_and(|layer| {
-        layer
-            .effective_patterns()
-            .into_iter()
-            .any(is_shared_pattern)
-    })
+    is_shared_pattern(key)
+        || cfg
+            .merged_web_player
+            .get(key)
+            .is_some_and(|l| l.effective_patterns().into_iter().any(is_shared_pattern))
 }
 
 fn bundled_key_wins(cfg: &Config, identity: &str, bus: &str, bundled_key: &str) -> bool {
@@ -557,9 +579,7 @@ fn native_item_id(
     entry: &ListedPlayer,
     player_key_hits: &HashMap<String, usize>,
 ) -> String {
-    let shared = |key: &str| {
-        is_shared_player_key(cfg, key) || player_key_hits.get(key).copied().unwrap_or(0) > 1
-    };
+    let shared = |key: &str| is_shared_player_key(cfg, key, player_key_hits);
     if let Some(last) = entry.player_matches.last() {
         if !shared(&last.config_key) {
             return format!("player:{}", last.config_key);
@@ -636,4 +656,39 @@ fn resolve_target_id(cfg: &Config, live: &[ListedPlayer], input: &str) -> Result
         return Ok(format!("web:{norm}"));
     }
     Err(format!("Could not find player or website '{input}'."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_shared_pattern;
+
+    #[test]
+    fn shared_pattern_only_matches_catch_alls() {
+        for p in [
+            "*",
+            "**",
+            "?*",
+            "identity:*",
+            "bus:*",
+            "re:.*",
+            "re:^.*$",
+            "identity:re:.+",
+            "bus:/^.*$/",
+            "re:(?:.*)",
+            "playerctld",
+            "bus:playerctld",
+        ] {
+            assert!(is_shared_pattern(p), "expected shared: {p}");
+        }
+        for p in [
+            "vlc",
+            "*youtube_music*",
+            "identity:re:.*mpdris2.*",
+            "bus:*mpdris2*",
+            "re:^foo.*bar$",
+            "*.example.com",
+        ] {
+            assert!(!is_shared_pattern(p), "expected specific: {p}");
+        }
+    }
 }

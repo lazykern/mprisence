@@ -571,6 +571,115 @@ def test_hidden_source_does_not_shadow_shown_sharing_url(bin_path):
             shown.close()
 
 
+def test_concurrent_edits(bin_path):
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        cfg_dir = root / "cfg/mprisence"
+        cfg_dir.mkdir(parents=True)
+        cfg_path = cfg_dir / "config.toml"
+        cfg_path.write_text('[player.oddone]\nmatch_patterns = ["bus:oddone"]\nname = "Odd One"\n')
+        env = dict(os.environ, XDG_CONFIG_HOME=str(root / "cfg"))
+        targets = [
+            ("enable", "vlc", "ignore = false"),
+            ("disable", "strawberry", "ignore = true"),
+            ("enable", "oddone", "ignore = false"),
+            ("disable", "mpv", "ignore = true"),
+            ("enable", "haruna", "ignore = false"),
+            ("disable", "kew", "ignore = true"),
+        ]
+        procs = [
+            subprocess.Popen(
+                [bin_path, "players", action, name],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for action, name, _ in targets
+        ]
+        for (action, name, _), p in zip(targets, procs):
+            out, err = p.communicate(timeout=15)
+            assert p.returncode == 0, f"{action} {name} failed: {out} {err}"
+        text = cfg_path.read_text()
+        items = players_by_id(bin_path, env)
+        for action, name, expected in targets:
+            assert f"[player.{name}]" in text, f"missing [player.{name}] in:\n{text}"
+            assert items[f"player:{name}"]["shown"] is (action == "enable"), f"{name}: {items[f'player:{name}']}"
+
+
+def test_targeted_wildcard_and_regex_entries(bin_path):
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        cfg_dir = root / "cfg/mprisence"
+        cfg_dir.mkdir(parents=True)
+        cfg_path = cfg_dir / "config.toml"
+        cfg_path.write_text(
+            '[player.mpdris2]\n'
+            'name = "My MPD"\n'
+            'match_patterns = [\'identity:re:.*mpdris2.*\', "bus:*mpdris2*"]\n'
+            'ignore = false\n'
+            '\n'
+            '[player.youtube_music]\n'
+            'ignore = false\n'
+        )
+        env = dict(os.environ, XDG_CONFIG_HOME=str(root / "cfg"))
+
+        # Both appear in the list when not running
+        items = players_by_id(bin_path, env)
+        assert items["player:mpdris2"]["name"] == "My MPD"
+        assert items["player:mpdris2"]["shown"] is True
+        assert items["player:youtube_music"]["name"] == "YouTube Music"
+        assert items["player:youtube_music"]["shown"] is True
+
+        # Switch both in place while not running; names unchanged, no second entries
+        for pid, expected_name in (("player:mpdris2", "My MPD"), ("player:youtube_music", "YouTube Music")):
+            run_cli(bin_path, env, "players", "disable", pid)
+            after = players_by_id(bin_path, env)
+            assert after[pid]["shown"] is False and after[pid]["name"] == expected_name
+            run_cli(bin_path, env, "players", "enable", pid)
+            after = players_by_id(bin_path, env)
+            assert after[pid]["shown"] is True and after[pid]["name"] == expected_name
+        text = cfg_path.read_text()
+        assert text.count("[player.") == 2, text
+
+        # Same when matching players are running
+        mpd = FakePlayer("mpdris2_rs", "Music Player Daemon (mpdris2)")
+        mpd.set_track("MPD Song", url="file:///music/mpd.flac")
+        yt = FakePlayer("youtube_music_desktop_app", "YouTube Music")
+        yt.set_track("YT Song", url="file:///music/yt.flac")
+        try:
+            items = players_by_id(bin_path, env)
+            assert items["player:mpdris2"]["running"] is True
+            assert items["player:mpdris2"]["name"] == "My MPD"
+            assert items["player:youtube_music"]["running"] is True
+            assert items["player:youtube_music"]["name"] == "YouTube Music"
+            run_cli(bin_path, env, "players", "disable", "player:mpdris2")
+            run_cli(bin_path, env, "players", "disable", "player:youtube_music")
+            after = players_by_id(bin_path, env)
+            assert after["player:mpdris2"]["shown"] is False
+            assert after["player:youtube_music"]["shown"] is False
+            run_cli(bin_path, env, "players", "add", "MPD Dup", "--player", "mpdris2_rs")
+            run_cli(bin_path, env, "players", "add", "YT Dup", "--player", "youtube_music_desktop_app")
+            after = players_by_id(bin_path, env)
+            assert after["player:mpdris2"]["shown"] is True and after["player:mpdris2"]["name"] == "My MPD"
+            assert after["player:youtube_music"]["shown"] is True and after["player:youtube_music"]["name"] == "YouTube Music"
+            assert cfg_path.read_text().count("[player.") == 2, cfg_path.read_text()
+
+            # Two running players matching youtube_music make it shared while both run
+            yt2 = FakePlayer("youtube_music_2", "YouTube Music 2")
+            yt2.set_track("YT Song 2", url="file:///music/yt2.flac")
+            try:
+                shared = players_by_id(bin_path, env)
+                assert "player:youtube_music" not in shared, shared
+                assert "new-player:bus:youtube_music_desktop_app" in shared
+                assert "new-player:bus:youtube_music_2" in shared
+            finally:
+                yt2.close()
+        finally:
+            mpd.close()
+            yt.close()
+
+
 def main():
     bin_path = os.path.abspath(sys.argv[1])
     loop = GLib.MainLoop()
@@ -590,6 +699,10 @@ def main():
         print("PASS: www website matching")
         test_hidden_source_does_not_shadow_shown_sharing_url(bin_path)
         print("PASS: hidden source does not shadow shown sharing URL")
+        test_concurrent_edits(bin_path)
+        print("PASS: concurrent edits")
+        test_targeted_wildcard_and_regex_entries(bin_path)
+        print("PASS: targeted wildcard and regex entries")
     finally:
         loop.quit()
 
