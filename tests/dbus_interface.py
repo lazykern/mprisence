@@ -1288,7 +1288,7 @@ def main():
                 if slow_player:
                     slow_player.close()
 
-            # 11. Bus name already taken -> daemon still runs and reaches Discord
+            # 11. Bus name already taken -> this daemon stops and sends nothing
             holder = dbus.bus.BusConnection(bus_addr)
             _name = dbus.service.BusName(BUS_NAME, holder)
             events2 = queue.Queue()
@@ -1301,19 +1301,20 @@ def main():
             err2_file = open(root / "daemon2.log", "w+")
             d2 = _track_proc(subprocess.Popen([str(daemon_bin)], env=env, stdout=subprocess.DEVNULL, stderr=err2_file, text=True))
             try:
-                wait_for(lambda: not events2.empty(), "Discord push with bus name taken", timeout=8.0)
+                assert d2.wait(timeout=8) == 0
+                assert events2.empty(), "a second service must not reach Discord"
             finally:
                 _stop_proc(d2)
                 err2_file.flush()
                 err2_file.close()
                 err2 = (root / "daemon2.log").read_text()
-                assert "already taken" in err2, err2
+                assert "already running" in err2, err2
                 sock2.close()
                 sock_path.unlink(missing_ok=True)
                 p2.close()
                 del _name
                 holder.close()
-            print("PASS: bus name already taken fallback")
+            print("PASS: stops when the bus name is taken")
 
             # 12. Hand-written interval = 0 and fallback_poll_interval = 0 do not panic
             for toml_text in (

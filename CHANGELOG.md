@@ -43,6 +43,7 @@
 
 - A player that stops answering no longer delays the others.
 - Send an activity again when Discord ignores it or closes the connection.
+- Send each song change to Discord once instead of twice.
 - Show a changed card text on Discord at once instead of with the next song.
 - Errors about `config.toml` no longer quote the file, which could put an ImgBB
   key or Catbox hash in the log.

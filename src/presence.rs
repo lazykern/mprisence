@@ -1244,6 +1244,7 @@ impl Presence {
                 DiscordError::ConnectionError(err.to_string())
             })?;
             debug!("Discord connection established successfully");
+            self.last_sent = None;
             self.needs_initial_connection
                 .store(false, Ordering::Relaxed);
             self.error_logged.store(false, Ordering::Relaxed);
@@ -1273,6 +1274,7 @@ impl Presence {
                 DiscordError::ReconnectionError(err.to_string())
             })?;
             debug!("Discord reconnection successful");
+            self.last_sent = None;
             self.needs_reconnection.store(false, Ordering::Relaxed);
             self.error_logged.store(false, Ordering::Relaxed);
             self.last_player_state = None;
@@ -1399,6 +1401,7 @@ impl Presence {
                 })?;
             self.discord_activity_is_set.store(false, Ordering::Relaxed);
             self.last_published = None;
+            self.last_sent = None;
         }
         Ok(())
     }
@@ -1866,10 +1869,9 @@ impl Presence {
             playback_state: format!("{playback_status:?}").to_lowercase(),
             discord_status: None,
         };
-        let unless_same_as = self
-            .refresh_pending
-            .then(|| self.last_sent.clone())
-            .flatten();
+        // Taken, so that a send that fails leaves nothing to compare with.
+        let last_sent = self.last_sent.take();
+        let unless_same_as = last_sent.clone();
         let sent = tokio::task::spawn_blocking(move || {
             if cover_for_push.is_none() || player_config.show_icon {
                 warn_if_invalid_icon(&player_config.icon, &player_identity);
@@ -1906,6 +1908,7 @@ impl Presence {
         self.discord_activity_is_set.store(true, Ordering::Relaxed);
         self.last_published = Some(published);
         let Some(sent) = sent else {
+            self.last_sent = last_sent;
             debug!("Nothing visible changed for {}", self.player.identity());
             return Ok(());
         };
