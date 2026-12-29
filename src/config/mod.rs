@@ -586,7 +586,7 @@ pub(crate) fn load_default_config() -> Result<Config, ConfigError> {
     Ok(cfg)
 }
 
-pub(crate) fn load_config_from_file(path: &Path) -> Result<Config, ConfigError> {
+pub fn load_config_from_file(path: &Path) -> Result<Config, ConfigError> {
     log::info!("Loading configuration from {}", path.display());
 
     let default_provider = Figment::new().merge(Toml::string(include_str!(

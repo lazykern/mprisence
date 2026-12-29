@@ -57,17 +57,17 @@ pub struct ActivitySnapshot {
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct StateOutput {
-    format: u8,
-    version: &'static str,
-    config_path: String,
-    config_error: Option<String>,
-    config_error_line: Option<usize>,
-    config_writable: bool,
-    last_backup_path: Option<String>,
-    restore_undo_available: bool,
-    discord_connected: bool,
-    activities: Vec<ActivitySnapshot>,
+pub struct StateOutput {
+    pub format: u8,
+    pub version: &'static str,
+    pub config_path: String,
+    pub config_error: Option<String>,
+    pub config_error_line: Option<usize>,
+    pub config_writable: bool,
+    pub last_backup_path: Option<String>,
+    pub restore_undo_available: bool,
+    pub discord_connected: bool,
+    pub activities: Vec<ActivitySnapshot>,
 }
 
 struct SharedState {
