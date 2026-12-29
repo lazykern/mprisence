@@ -409,15 +409,21 @@ impl Editor<'_> {
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let down = format!("Try {label} later");
-                    let last = i + 1 == order.len();
-                    if controls::mark_button(ui, Mark::Down, &down, writable && !last, &p) {
-                        next_order.swap(i, i + 1);
-                    }
-                    let up = format!("Try {label} earlier");
-                    if controls::mark_button(ui, Mark::Up, &up, writable && i > 0, &p) {
-                        next_order.swap(i, i - 1);
-                    }
+                    // Drawn left to right inside, so Tab meets them as they look.
+                    let gap = ui.spacing().item_spacing.x;
+                    let size = egui::vec2(2.0 * 24.0 + gap, 24.0);
+                    let row = egui::Layout::left_to_right(egui::Align::Center);
+                    ui.allocate_ui_with_layout(size, row, |ui| {
+                        let up = format!("Try {label} earlier");
+                        if controls::mark_button(ui, Mark::Up, &up, writable && i > 0, &p) {
+                            next_order.swap(i, i - 1);
+                        }
+                        let down = format!("Try {label} later");
+                        let last = i + 1 == order.len();
+                        if controls::mark_button(ui, Mark::Down, &down, writable && !last, &p) {
+                            next_order.swap(i, i + 1);
+                        }
+                    });
                 });
             });
             let shown: Vec<&str> = keys

@@ -15,7 +15,8 @@ use mprisence_desktop::app::card::{preview, Part};
 use mprisence_desktop::app::players::backend::{self, PictureCheck};
 use mprisence_desktop::app::{Tab, View};
 use mprisence_desktop::model::{
-    ActivityInfo, AppSnapshot, BrokenConfig, PlayerRow, ServiceConnection, ServiceState, UiAction,
+    ActivityInfo, AppSnapshot, BrokenConfig, PlayerIcon, PlayerRow, ServiceConnection,
+    ServiceState, UiAction,
 };
 use mprisence_desktop::store::{self, read_file, Settings};
 
@@ -1332,4 +1333,133 @@ fn closing_with_a_mistake_does_not_offer_to_save() {
     assert!(page.harness.query_by_label("Save and close").is_none());
     page.button("Discard and close");
     assert_eq!(page.template("details"), "{{{title}}}");
+}
+
+#[test]
+fn the_card_shows_the_time_discord_gets() {
+    let video = |mut snap: AppSnapshot| {
+        for act in &mut snap.state.as_mut().unwrap().activities {
+            act.activity_type = "watching".into();
+        }
+        snap
+    };
+    for (time, listening, watching) in [
+        ("show = false", None, None),
+        (
+            "as_elapsed = true",
+            Some("1:38 played"),
+            Some("1:38 played"),
+        ),
+        (
+            "as_elapsed = false",
+            Some("1:38 of 4:21"),
+            Some("2:43 left"),
+        ),
+    ] {
+        let file = format!("{FILE}[time]\n{time}\n");
+        let still = || {
+            let mut snap = playing();
+            snap.state_fetched_at = None;
+            snap
+        };
+        for (snap, shown) in [(still(), listening), (video(still()), watching)] {
+            let page = Page::with(snap, &file, Part::Name);
+            for said in ["played", "left", " of "] {
+                let there = shown.is_some_and(|s| s.contains(said));
+                let found = page.harness.query_all_by_label_contains(said).count();
+                assert_eq!(found > 0, there, "{time} {said}");
+            }
+            if let Some(shown) = shown {
+                page.harness.get_by_label(shown);
+            }
+            let listed = page.harness.query_by_label("Not on the card now");
+            assert!(listed.is_some());
+        }
+    }
+}
+
+#[test]
+fn the_player_icon_stays_when_its_picture_does_not_load() {
+    let mut snap = playing();
+    for act in &mut snap.state.as_mut().unwrap().activities {
+        act.cover_url = Some("https://example.invalid/cover.png".into());
+    }
+    let icon = PlayerIcon {
+        icon: "https://example.invalid/icon.png".into(),
+        show_icon: true,
+        own: true,
+    };
+    snap.icons.0.insert(("player".into(), "vlc".into()), icon);
+    let (harness, _) = harness(snap, 700.0);
+    harness.get_by_role_and_label(Role::Button, "Change player icon");
+}
+
+#[test]
+fn a_last_line_break_is_not_a_cut_and_a_blank_line_is_not_drawn() {
+    let mut snap = playing();
+    for act in &mut snap.state.as_mut().unwrap().activities {
+        act.state = "Test Album\n".into();
+        act.large_text = " \n".into();
+    }
+    let (harness, _) = harness(snap, 700.0);
+    harness.get_by_label("Test Album");
+    assert!(harness.query_by_label_contains("\n").is_none());
+    harness.get_by_label("Not on the card now");
+    // Only the button that brings it back, with no part on the card.
+    let third = harness.get_by_role_and_label(Role::Button, "Change third line");
+    assert!(third.rect().height() < 24.0);
+}
+
+#[test]
+fn back_returns_the_keyboard_to_the_part() {
+    for part_name in ["Change second line", "Change player icon"] {
+        let (mut harness, _) = harness(playing(), 700.0);
+        harness
+            .get_by_role_and_label(Role::Button, part_name)
+            .focus();
+        harness.run();
+        harness.key_press(Key::Enter);
+        harness.run();
+        harness.get_by_role_and_label(Role::Button, "Back");
+        harness.key_press(Key::Enter);
+        harness.run();
+        assert!(harness
+            .get_by_role_and_label(Role::Button, part_name)
+            .is_focused());
+    }
+}
+
+#[test]
+fn tab_meets_the_cover_arrows_as_they_are_drawn() {
+    let mut page = Page::new(
+        "[cover.provider]\nprovider = [\"musicbrainz\", \"catbox\"]\n",
+        Part::Cover,
+    );
+    let arrow = |page: &Page, way: &str| {
+        let label = format!("Try Catbox {way}");
+        page.harness
+            .get_by_role_and_label(Role::Button, &label)
+            .rect()
+    };
+    assert!(arrow(&page, "earlier").left() < arrow(&page, "later").left());
+    page.harness
+        .get_by_role_and_label(Role::Button, "Try MusicBrainz later")
+        .focus();
+    page.settle();
+    page.harness.key_press(Key::Tab);
+    page.settle();
+    let mut met = Vec::new();
+    for _ in 0..12 {
+        for way in ["earlier", "later"] {
+            let label = format!("Try Catbox {way}");
+            let node = page.harness.get_by_role_and_label(Role::Button, &label);
+            if node.is_focused() {
+                met.push(way);
+            }
+        }
+        page.harness.key_press(Key::Tab);
+        page.settle();
+    }
+    // The last source has no later place, so only the arrow that works is met.
+    assert_eq!(met.first(), Some(&"earlier"));
 }

@@ -413,9 +413,9 @@ pub const VALUES: &[(&str, &[(&str, &str)])] = &[
     (
         "Lists",
         &[
-            ("artists", "Artists"),
-            ("album_artists", "Album artists"),
-            ("genres", "Genres"),
+            ("artists", "Artist list"),
+            ("album_artists", "Album artist list"),
+            ("genres", "Genre list"),
         ],
     ),
     (

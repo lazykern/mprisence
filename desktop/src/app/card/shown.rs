@@ -199,6 +199,10 @@ impl View {
                 }
             }
         }
+        // What Discord draws: nothing for a blank line, and no break after the words.
+        for text in [&mut shown.details, &mut shown.state, &mut shown.large_text] {
+            *text = normalized(text).trim_end().replace(['\r', '\n'], " ");
+        }
         (shown, notes)
     }
 

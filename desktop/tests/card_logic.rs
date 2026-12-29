@@ -394,3 +394,11 @@ fn a_condition_takes_any_text() {
     let hand = r#"{{#if (eq title 'say "x"')}}yes{{/if}}"#;
     assert!(pieces::pieces(hand).is_some());
 }
+
+#[test]
+fn every_value_has_its_own_name() {
+    let mut names = std::collections::BTreeSet::new();
+    for (name, label) in lines::VALUES.iter().flat_map(|(_, values)| values.iter()) {
+        assert!(names.insert(label), "{name} is also called {label}");
+    }
+}

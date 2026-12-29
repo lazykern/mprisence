@@ -123,7 +123,10 @@ impl View {
         match activities.get(selected) {
             Some(act) => {
                 let dimmed = !self.snapshot.discord_connected() || act.playback_state == "paused";
-                let pos_ms = self.snapshot.live_position_ms(act, now);
+                let pos_ms = self
+                    .snapshot
+                    .live_position_ms(act, now)
+                    .filter(|_| self.time_counts_up().is_some());
                 self.draw_discord_card(ui, card_width, act, pos_ms, dimmed, p);
             }
             None => match self.example_activity() {
@@ -196,16 +199,13 @@ impl View {
             });
     }
 
-    fn icon_texture(&self, ctx: &Context, player_id: &str) -> (Option<TextureHandle>, bool) {
-        let Some(icon) = self.snapshot.icons.for_player(player_id) else {
-            return (None, false);
-        };
-        let (url, show) = (icon.icon.clone(), icon.show_icon);
+    /// The player's own picture, when it has a link that loads.
+    fn icon_texture(&self, ctx: &Context, player_id: &str) -> Option<TextureHandle> {
+        let url = self.snapshot.icons.for_player(player_id)?.icon.clone();
         // Discord asset names cannot be fetched.
-        let texture = is_web_url(&url)
+        is_web_url(&url)
             .then(|| crate::icons::link(ctx, &url))
-            .flatten();
-        (texture, show)
+            .flatten()
     }
 
     fn draw_discord_card(
@@ -232,7 +232,9 @@ impl View {
             .cover_url
             .as_deref()
             .and_then(|u| self.cover_cache.get_or_load(ui.ctx(), u));
-        let (icon, show_icon) = self.icon_texture(ui.ctx(), &act.player_id);
+        let icon = self.icon_texture(ui.ctx(), &act.player_id);
+        let badge_shown = self.badge_shown(act);
+        let counts_up = self.time_counts_up() == Some(true);
         let inner_width = card_width - 2.0 * (SPACE_12 + 1.0);
         let mut part = None;
 
@@ -310,12 +312,19 @@ impl View {
                 }
             }
             self.hot_picture(ui, Part::Cover, cover_rect, p, &mut part);
-            if let (Some(_), Some(icon), true) = (&cover, &icon, show_icon) {
+            if badge_shown {
                 let badge = Rect::from_min_size(
                     cover_rect.max - Vec2::splat(BADGE - 6.0),
                     Vec2::splat(BADGE),
                 );
-                paint_picture(ui, icon, badge, tint, p);
+                match &icon {
+                    Some(icon) => paint_picture(ui, icon, badge, tint, p),
+                    None => {
+                        if !crate::icons::paint(ui, badge, id, name, true, tint) {
+                            theme::draw_letter_tile(ui, badge, id, name);
+                        }
+                    }
+                }
                 self.hot_picture(ui, Part::Icon, badge, p, &mut part);
             }
 
@@ -348,10 +357,9 @@ impl View {
             if let Some(pos) = pos_ms {
                 let rect = Rect::from_min_size(Pos2::new(left, top), Vec2::new(text_width, PART));
                 let under = ui.painter().add(egui::Shape::Noop);
-                let duration = act
-                    .duration_ms
-                    .filter(|&d| d > 0)
-                    .filter(|_| act.activity_type.eq_ignore_ascii_case("listening"));
+                // Discord gets an end only when the time counts down.
+                let ends = act.duration_ms.filter(|&d| d > 0 && !counts_up);
+                let duration = ends.filter(|_| act.activity_type.eq_ignore_ascii_case("listening"));
                 let font = theme::font_regular(if duration.is_some() { 12.0 } else { 13.0 });
                 let line = ui.fonts_mut(|f| f.row_height(&font));
                 let inner = Rect::from_center_size(
@@ -372,11 +380,13 @@ impl View {
                         self.mark("time_end", end);
                     }
                     None => {
-                        child.label(
-                            RichText::new(format!("{} played", format_duration(pos)))
-                                .font(font)
-                                .color(elapsed_color),
-                        );
+                        let said = match ends {
+                            Some(end) => {
+                                format!("{} left", format_duration(end.saturating_sub(pos)))
+                            }
+                            None => format!("{} played", format_duration(pos)),
+                        };
+                        child.label(RichText::new(said).font(font).color(elapsed_color));
                     }
                 }
                 self.hot(ui, Part::Time, rect, under, p, &mut part);

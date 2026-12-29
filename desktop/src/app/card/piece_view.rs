@@ -56,10 +56,7 @@ impl Editor<'_> {
             Piece::Text(s) => (visible(s), format!("Text: {s}")),
             Piece::Separator(s) => (visible(s), format!("Separator: {s}")),
             Piece::Value { name, .. } => (label(name), format!("Value: {}", label(name))),
-            Piece::List { name, .. } => (
-                format!("Each of {}", label(name)),
-                format!("List: {}", label(name)),
-            ),
+            Piece::List { name, .. } => (label(name).to_string(), format!("List: {}", label(name))),
             Piece::When(w) => {
                 let words = self.condition_words(w);
                 (words.clone(), words)
@@ -364,9 +361,7 @@ impl Editor<'_> {
             Piece::Separator(_) => "Separator".to_string(),
             Piece::When(_) => "Condition".to_string(),
             Piece::Value { name, .. } => lines::value_label(name).unwrap_or(name).to_string(),
-            Piece::List { name, .. } => {
-                format!("Each of {}", lines::value_label(name).unwrap_or(name))
-            }
+            Piece::List { name, .. } => lines::value_label(name).unwrap_or(name).to_string(),
         };
         let (place, count) = match pieces::list(&mut list, at) {
             Some((siblings, i)) => (i, siblings.len()),
