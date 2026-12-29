@@ -13,8 +13,8 @@ use crate::{
             set_source_ignore, SourceKind,
         },
         schema::{
-            is_regex_pattern, is_wildcard_pattern, parse_match_target, Config, PlayerMatchTarget,
-            SourceRoute,
+            is_regex_pattern, is_wildcard_pattern, matches_normalized_pattern, parse_match_target,
+            Config, PlayerMatchTarget, SourceRoute,
         },
         settings::{validate_app_id, validate_icon, validate_name},
     },
@@ -379,7 +379,6 @@ pub fn list_players(cfg: &Config, entries: &[ListedPlayer]) -> Vec<PlayerItem> {
         }
     }
 
-    let scoped_only = allowed_players_only_scoped_keys(cfg);
     for key in cfg.user_player.keys() {
         if key == "default"
             || active_player_keys.contains(key)
@@ -422,7 +421,7 @@ pub fn list_players(cfg: &Config, entries: &[ListedPlayer]) -> Vec<PlayerItem> {
         let name = resolved
             .and_then(|c| c.name.clone())
             .unwrap_or_else(|| key.clone());
-        let allowed = !scoped_only || cfg.is_source_allowed("", "", &[], Some(key));
+        let allowed = closed_website_allowed(cfg, key);
         let (blocked_reason, blocked_option) = if !cfg.web_player_enabled {
             (Some(BLOCKED_WEB_DISABLED), Some("web_player_enabled"))
         } else if !allowed {
@@ -483,7 +482,6 @@ pub fn list_players_with_builtins_and_seen(
             }
         }
     }
-    let scoped_only = allowed_players_only_scoped_keys(cfg);
     let player_configs = cfg.effective_player_configs();
     let web_configs = cfg.effective_web_player_configs();
 
@@ -503,7 +501,7 @@ pub fn list_players_with_builtins_and_seen(
                     r.and_then(|c| c.name.clone())
                         .unwrap_or_else(|| key.clone()),
                     r.is_some_and(|c| c.ignore),
-                    !scoped_only || cfg.is_source_allowed("", "", &[], Some(&key)),
+                    closed_website_allowed(cfg, &key),
                 )
             } else {
                 let r = player_configs.get(&key);
@@ -1130,10 +1128,41 @@ fn allowed_players_only_scoped_keys(cfg: &Config) -> bool {
         .all(|p| p.starts_with("player:") || p.starts_with("web_player:"))
 }
 
+/// What a browser may call itself or its bus.
+const BROWSERS: &[&str] = &[
+    "firefox",
+    "mozilla_firefox",
+    "librewolf",
+    "floorp",
+    "waterfox",
+    "zen",
+    "chromium",
+    "chrome",
+    "google-chrome",
+    "google_chrome",
+    "brave",
+    "vivaldi",
+    "edge",
+    "microsoft-edge",
+    "microsoft_edge",
+    "opera",
+    "plasma-browser-integration",
+    BRIDGE_CONFIG_KEY,
+];
+
+/// Whether `allowed_players` lets through a website that is not open, either by name or
+/// through a browser it could play in.
+fn closed_website_allowed(cfg: &Config, key: &str) -> bool {
+    cfg.is_source_allowed("", "", &[], Some(key))
+        || BROWSERS
+            .iter()
+            .any(|browser| cfg.is_source_allowed(browser, browser, &[browser.to_string()], None))
+}
+
 /// Whether `allowed_players` lets through a player that is not open, going by its key and
 /// match patterns. A player is not called blocked when those leave its names unknown:
-/// one of its patterns is a wildcard or regular expression, or a rule asks for an
-/// `identity:` or `bus:` name that none of its patterns gives.
+/// a rule and one of its patterns are both wildcards or regular expressions, or a rule
+/// asks for an `identity:` or `bus:` name that none of its patterns gives.
 fn closed_player_allowed(cfg: &Config, key: &str) -> bool {
     let keys = [key.to_string()];
     if cfg.is_source_allowed("", "", &keys, None) {
@@ -1149,7 +1178,18 @@ fn closed_player_allowed(cfg: &Config, key: &str) -> bool {
     for pattern in std::iter::once(key).chain(patterns) {
         let (target, name) = parse_match_target(pattern);
         if is_wildcard_pattern(name) || is_regex_pattern(name) {
-            unknown_names = true;
+            // A name can be tried against the pattern, two patterns cannot be compared.
+            for rule in &cfg.allowed_players {
+                let (_, rule) = parse_match_target(rule);
+                if rule.starts_with("player:") || rule.starts_with("web_player:") {
+                    continue;
+                }
+                if is_wildcard_pattern(rule) || is_regex_pattern(rule) {
+                    unknown_names = true;
+                } else if matches_normalized_pattern(name, &normalize_player_identity(rule)) {
+                    return true;
+                }
+            }
             continue;
         }
         named.extend(target);
@@ -1217,7 +1257,7 @@ fn ensure_web_allowed(
                 Err(BLOCKED_ALLOWED_PLAYERS.to_string())
             };
         }
-        if allowed_players_only_scoped_keys(cfg) && !cfg.is_source_allowed("", "", &[], Some(k)) {
+        if !closed_website_allowed(cfg, k) {
             return Err(BLOCKED_ALLOWED_PLAYERS.to_string());
         }
     }
@@ -1400,12 +1440,28 @@ mod tests {
         assert!(!blocked("re:^vlc_.*", "player:vlc"));
         assert!(blocked("re:^vlc_.*", "player:amberol"));
 
-        // Its own pattern is a wildcard, so its names are not known.
-        assert!(!blocked("vlc", "player:youtube_music"));
+        // Its own pattern is a wildcard, so only another pattern could overlap it.
+        assert!(blocked("vlc", "player:youtube_music"));
         assert!(blocked("player:vlc", "player:youtube_music"));
-        // A plain name may be the browser a website plays in.
-        assert!(!blocked("vlc", "web:soundcloud"));
+        assert!(!blocked("my_youtube_music", "player:youtube_music"));
+        assert!(!blocked("*music*", "player:youtube_music"));
+
+        // A website is let through by its name or by a browser it could play in.
+        assert!(blocked("vlc", "web:soundcloud"));
         assert!(blocked("player:vlc", "web:soundcloud"));
+        assert!(blocked("*mpv*", "web:soundcloud"));
+        assert!(!blocked("web_player:soundcloud", "web:soundcloud"));
+        assert!(!blocked("Mozilla Firefox", "web:soundcloud"));
+        assert!(!blocked("player:firefox", "web:soundcloud"));
+        assert!(!blocked("bus:chrom*", "web:soundcloud"));
+
+        // `players list` leaves out the built-in ones and reads the added ones the same way.
+        cfg.allowed_players = vec!["vlc".to_string()];
+        cfg.user_web_player
+            .insert("nts".to_string(), Default::default());
+        let listed = super::list_players(&cfg, &[]);
+        assert_eq!(listed[0].blocked_option, Some("allowed_players"));
+        assert!(!listed[0].shown);
     }
 
     fn bridge_tab(cfg: &super::Config, bus: &str, url: &str) -> super::ListedPlayer {
