@@ -182,3 +182,28 @@ fn a_second_start_hands_over_its_token_and_message() {
     thread::sleep(Duration::from_millis(50));
     assert!(guard.try_recv_activate().is_some());
 }
+
+#[test]
+fn defaults_are_restored_by_the_library_only_when_no_service_owns_the_name() {
+    let bus = Bus::start();
+    let path = bus.dir.join("config.toml");
+    std::fs::write(&path, "interval = 1234\n").unwrap();
+
+    let stub = Stub::start(&bus, |_| Some("unreadable".into()));
+    assert!(ipc::restore_defaults(&bus.connect(), &path).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "interval = 1234\n");
+    drop(stub);
+
+    let conn = bus.connect();
+    while ipc::fetch(&conn, &|| false, &mut UnitWatch::default(), Instant::now()).connection
+        != ServiceConnection::Stopped
+    {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let message = ipc::restore_defaults(&conn, &path).unwrap();
+    assert!(
+        message.starts_with("Backed up to config.toml.bak-"),
+        "{message}"
+    );
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("1234"));
+}

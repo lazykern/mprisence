@@ -27,7 +27,7 @@ const BADGE: f32 = 28.0;
 const HEADING_ROW: f32 = 28.0;
 const ROW_HEIGHT: f32 = 44.0;
 const ROW_OUTSET: f32 = 8.0;
-const COVER_GAP: f32 = 14.0;
+const COVER_GAP: f32 = SPACE_12;
 const WIDE_FROM: f32 = 820.0;
 const STAGE_WIDE: f32 = 350.0;
 

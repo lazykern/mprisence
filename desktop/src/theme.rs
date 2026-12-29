@@ -196,7 +196,7 @@ pub fn apply_theme(ctx: &Context, scheme: ColorScheme) -> Palette {
     ctx.set_theme(ThemePreference::from(egui_theme));
     ctx.style_mut_of(egui_theme, |style| {
         style.visuals = visuals;
-        style.spacing.item_spacing = Vec2::new(8.0, 6.0);
+        style.spacing.item_spacing = Vec2::new(SPACE_8, SPACE_4);
         style.spacing.button_padding = Vec2::new(11.0, 4.0);
         style.spacing.interact_size = Vec2::new(28.0, 28.0);
         style.text_styles.insert(
