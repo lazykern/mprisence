@@ -204,6 +204,25 @@ pub fn select_active_players(config: &Config) -> Result<SelectionResult, String>
     })
 }
 
+fn resolve_listed_player(
+    config: &Config,
+    identity: &str,
+    bus_name: &str,
+    url: Option<&str>,
+    title: Option<&str>,
+) -> (
+    crate::config::schema::SourceResolution,
+    Option<(String, WebPlayerConfig)>,
+    bool,
+) {
+    let (resolution, allowed) = resolve_player(config, identity, bus_name, url, title);
+    let web_player_match = resolution
+        .web_player_key
+        .as_ref()
+        .map(|key| (key.clone(), config.resolve_web_player_config(key)));
+    (resolution, web_player_match, allowed)
+}
+
 fn to_listed(
     config: &Config,
     mut player: Player,
@@ -231,22 +250,13 @@ fn to_listed(
         Err(_) => (None, None, None, None, None),
     };
 
-    let (resolution, allowed) = resolve_player(
+    let (resolution, web_player_match, allowed) = resolve_listed_player(
         config,
         &identity,
         &player_bus_name,
         url.as_deref(),
         title.as_deref(),
     );
-    let web_player_match = resolution.web_player_key.as_ref().and_then(|_| {
-        config
-            .matched_web_player_for_url(url.as_deref())
-            .or_else(|| {
-                config
-                    .matched_web_player_for_title_without_patterns(title.as_deref())
-                    .map(|(k, v, _)| (k, v))
-            })
-    });
 
     ListedPlayer {
         id,
@@ -311,4 +321,79 @@ pub fn discover_players(config: &Config) -> Result<(Vec<ListedPlayer>, Vec<Strin
             .then_with(|| a.player_bus_name.cmp(&b.player_bus_name))
     });
     Ok((entries, selected.warnings))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::schema::WebPlayerConfigLayer;
+
+    #[test]
+    fn resolve_listed_player_preserves_web_player_match_for_url_less_title_match() {
+        let mut cfg = Config::default();
+        cfg.web_player_enabled = true;
+        cfg.user_web_player.insert(
+            "custom_radio".into(),
+            WebPlayerConfigLayer {
+                match_patterns: Some(vec!["custom.radio.test".into()]),
+                name: Some("Custom Radio".into()),
+                ignore: Some(false),
+                ..Default::default()
+            },
+        );
+        cfg.user_web_player.insert(
+            "suffix_only".into(),
+            WebPlayerConfigLayer {
+                match_patterns: Some(vec![]),
+                name: Some("Suffix Radio".into()),
+                title_suffix: Some(" | Suffix Radio".into()),
+                ignore: Some(false),
+                ..Default::default()
+            },
+        );
+        cfg.rebuild_merged_web_player();
+        cfg.precompile_patterns();
+
+        let (resolution, web_match, allowed) = resolve_listed_player(
+            &cfg,
+            "Chromium",
+            "chromium",
+            None,
+            Some("Custom Radio Show | Custom Radio"),
+        );
+        assert!(allowed);
+        assert_eq!(resolution.route, SourceRoute::WebPlayer);
+        assert_eq!(resolution.web_player_key.as_deref(), Some("custom_radio"));
+        assert_eq!(
+            web_match
+                .as_ref()
+                .map(|(k, v)| (k.as_str(), v.name.as_deref())),
+            Some(("custom_radio", Some("Custom Radio")))
+        );
+
+        let (foreign_res, foreign_match, _) = resolve_listed_player(
+            &cfg,
+            "Chromium",
+            "chromium",
+            Some("https://other.example/watch"),
+            Some("Custom Radio Show | Custom Radio"),
+        );
+        assert_eq!(foreign_res.route, SourceRoute::UnmatchedWeb);
+        assert!(foreign_match.is_none());
+
+        let (title_only_res, title_only_match, _) = resolve_listed_player(
+            &cfg,
+            "Firefox",
+            "firefox",
+            Some("https://other.example/stream"),
+            Some("Night Mix | Suffix Radio"),
+        );
+        assert_eq!(title_only_res.route, SourceRoute::WebPlayer);
+        assert_eq!(
+            title_only_match
+                .as_ref()
+                .map(|(k, v)| (k.as_str(), v.name.as_deref())),
+            Some(("suffix_only", Some("Suffix Radio")))
+        );
+    }
 }

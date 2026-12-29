@@ -601,7 +601,7 @@ impl Config {
         Some((key, resolved, suffix))
     }
 
-    fn resolve_web_player_config(&self, key: &str) -> WebPlayerConfig {
+    pub fn resolve_web_player_config(&self, key: &str) -> WebPlayerConfig {
         let mut resolved = WebPlayerConfig::default();
         if let Some(layer) = self.bundled_web_player.get("default") {
             resolved = layer.default_base().apply_into_web_player(resolved);
@@ -2313,13 +2313,6 @@ fn matching_title_suffix(web: &WebPlayerConfig, title: Option<&str>) -> Option<S
         if title.ends_with(suffix) {
             return Some(suffix.to_string());
         }
-    }
-    if web
-        .title_suffix
-        .as_deref()
-        .is_some_and(|suffix| suffix.trim().is_empty())
-    {
-        return None;
     }
     if let Some(name) = web.name.as_deref() {
         let fallback = format!(" | {name}");
