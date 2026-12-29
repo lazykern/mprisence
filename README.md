@@ -465,7 +465,7 @@ Then verify provider config and metadata quality.
 
 ### Snap Discord
 
-Snap Discord needs no setup. If you switched to it from another Discord package and the activity stays hidden, restart your computer to clear the old socket file.
+Snap Discord needs no setup.
 
 ### Flatpak Discord clients
 
