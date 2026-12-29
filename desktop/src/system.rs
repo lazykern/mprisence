@@ -8,6 +8,7 @@ use dbus::blocking::Connection;
 use mprisence::autostart::{self, Method};
 
 use crate::ipc::spawn_reaped;
+use crate::portal::tray_is_running;
 use crate::single_instance::{TRAY_BUS_NAME, TRAY_IFACE, TRAY_OBJ_PATH};
 
 const TRAY_ENTRY: &str = "io.github.lazykern.mprisence.Tray.desktop";
@@ -79,6 +80,9 @@ pub fn set_tray(conn: Option<&Connection>, on: bool) -> Result<(), String> {
     if on {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         add_tray_entry(&exe.to_string_lossy())?;
+        if conn.is_some_and(tray_is_running) {
+            return Ok(());
+        }
         let mut command = Command::new(&exe);
         command.arg("--tray");
         spawn_reaped(command).map_err(|e| format!("Could not start the tray icon: {e}"))

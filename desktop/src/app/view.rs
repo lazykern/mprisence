@@ -6,9 +6,9 @@ use egui::{
     Pos2, Rect, Response, RichText, Role, ScrollArea, Sense, TextEdit, Ui, UiBuilder, Vec2,
 };
 
-use super::card::CardEditor;
+use super::card::{CardEditor, Part};
 use super::forms::{Forms, Undo};
-use super::players::PlayersPage;
+use super::players::{self, PlayersPage};
 use super::rows::Rows;
 use super::search::{self, Search};
 use super::settings;
@@ -19,6 +19,8 @@ use crate::theme::{self, Palette, SPACE_12, SPACE_4, SPACE_8};
 
 pub const HEADING_ROW: f32 = 28.0;
 const WIDE_FROM: f32 = 820.0;
+/// From this height a narrow window keeps the preview above an inner page.
+const PIN_PREVIEW_FROM: f32 = 560.0;
 const STAGE_WIDE: f32 = 350.0;
 
 pub struct View {
@@ -30,8 +32,15 @@ pub struct View {
     pub forms: Forms,
     pub players: PlayersPage,
     pub card: CardEditor,
+    pub(super) asked: Option<Asked>,
     /// Where the last frame put the things that have to line up.
     pub layout: BTreeMap<String, Rect>,
+}
+
+/// Where the preview leads away from the page it is on, once the frame is drawn.
+pub(super) enum Asked {
+    Settings(String),
+    Part(Part, String, String),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -73,6 +82,7 @@ impl View {
             forms: Forms::default(),
             players: PlayersPage::default(),
             card: CardEditor::default(),
+            asked: None,
             layout: BTreeMap::new(),
         }
     }
@@ -111,6 +121,8 @@ impl View {
         let mut actions = Vec::new();
         let ctx = ui.ctx().clone();
         let palette = theme::apply_theme(&ctx, self.snapshot.theme);
+        // This ui was made before the theme was set, and its panels copy its style.
+        ui.set_style(ctx.global_style());
         let width = ctx.content_rect().width();
         let edge = theme::edge(width);
         let wide = width >= WIDE_FROM;
@@ -147,6 +159,7 @@ impl View {
                 .flatten()
         });
         self.draw_footer(ui, footer, edge, &palette, &mut actions);
+        self.card.note_input(ui);
 
         CentralPanel::default()
             .frame(Frame::new().fill(palette.bg))
@@ -207,7 +220,22 @@ impl View {
                 }
             });
 
+        self.open_asked(&mut actions);
         actions
+    }
+
+    fn open_asked(&mut self, actions: &mut Vec<UiAction>) {
+        match self.asked.take() {
+            Some(Asked::Settings(id)) => {
+                self.open_tab(Tab::Players, actions);
+                self.players.open_settings(&id);
+            }
+            Some(Asked::Part(part, id, name)) => {
+                self.open_tab(Tab::Status, actions);
+                self.card.open(part, &id, &name);
+            }
+            None => {}
+        }
     }
 
     /// With Discord closed the service publishes nothing, so there is no card to show.
@@ -379,35 +407,112 @@ impl View {
     pub fn open_tab(&mut self, tab: Tab, actions: &mut Vec<UiAction>) {
         let palette = Palette::for_scheme(self.snapshot.theme);
         self.leave_page(&palette, actions);
+        self.players.leave();
         self.tab = tab;
         self.search.close();
         self.card.close();
         self.forms.ask = None;
         self.forms.open_editor = None;
+        self.forms.allowed.close();
         if tab == Tab::Settings {
             actions.push(UiAction::ReadStartup);
         }
     }
 
-    /// Search results, Players and Settings: one scrolling column.
+    /// Opens a card panel on the player in the preview, for every player.
+    fn open_card(&mut self, part: Part, actions: &mut Vec<UiAction>) {
+        let state = self.snapshot.state.as_ref();
+        let playing = state.and_then(|s| {
+            let chosen = s
+                .activities
+                .iter()
+                .find(|a| Some(&a.player_id) == self.selected_player.as_ref());
+            chosen.or(s.activities.first())
+        });
+        let (id, name) = match playing {
+            Some(act) => (act.player_id.clone(), act.player_name.clone()),
+            None => self
+                .snapshot
+                .open_players()
+                .first()
+                .map(|row| (row.id.clone(), row.name.clone()))
+                .unwrap_or_default(),
+        };
+        self.open_tab(Tab::Status, actions);
+        self.card.open_for_every(part, &id, &name);
+    }
+
+    /// A narrow window has the preview above the settings of a player that is showing.
+    fn draw_player_preview(&mut self, ui: &mut Ui, p: &Palette) {
+        let Some(id) = self.players.previewed() else {
+            return;
+        };
+        let state = self.snapshot.state.as_ref();
+        if state.is_some_and(|s| s.activities.iter().any(|a| a.player_id == id)) {
+            self.draw_stage(ui, false, Instant::now(), p);
+            ui.add_space(SPACE_12);
+        }
+    }
+
+    /// The Allowed players row of the Settings page.
+    fn show_allowed(&mut self, actions: &mut Vec<UiAction>) {
+        self.open_tab(Tab::Settings, actions);
+        let path = crate::store::key("allowed_players");
+        self.forms.reveal = Some(path.clone());
+        self.forms.hit = Some(path);
+    }
+
+    /// Search results, Players and Settings: one scrolling column, under the head of an
+    /// inner page of Players.
     fn draw_page(&mut self, ui: &mut Ui, edge: f32, p: &Palette, actions: &mut Vec<UiAction>) {
+        let players = !self.search.open && self.tab == Tab::Players;
+        let narrow = players && ui.ctx().content_rect().width() < WIDE_FROM;
+        let headed = players && self.players.has_head();
+        // A short window has no room to keep the preview in place as well.
+        let pinned = narrow && headed && ui.available_height() >= PIN_PREVIEW_FROM;
+        let side = edge as i8;
+        if headed {
+            let margin = Margin {
+                left: side,
+                right: side,
+                top: SPACE_12 as i8,
+                bottom: 0,
+            };
+            Frame::new().inner_margin(margin).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if pinned {
+                    self.draw_player_preview(ui, p);
+                }
+                let mut rows = Rows {
+                    forms: &mut self.forms,
+                    snapshot: &self.snapshot,
+                    p: *p,
+                    actions,
+                };
+                self.players.head(ui, &mut rows);
+            });
+        }
         let salt = if self.search.open {
-            "search_scroll"
+            Id::unique("search_scroll")
         } else if self.tab == Tab::Settings {
-            "settings_scroll"
+            Id::unique("settings_scroll")
         } else {
-            "players_scroll"
+            self.players.page_id()
         };
         ScrollArea::vertical()
             .id_salt(salt)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let margin = Margin::symmetric(edge as i8, SPACE_12 as i8);
+                let top = if headed { 0 } else { SPACE_12 as i8 };
+                let margin = Margin {
+                    left: side,
+                    right: side,
+                    top,
+                    bottom: SPACE_12 as i8,
+                };
                 Frame::new().inner_margin(margin).show(ui, |ui| {
-                    if !self.search.open && self.tab == Tab::Players {
-                        let asked = self.players.show(ui, p);
-                        actions.extend(asked.into_iter().map(UiAction::Players));
-                        return;
+                    if narrow && !pinned {
+                        self.draw_player_preview(ui, p);
                     }
                     let mut rows = Rows {
                         forms: &mut self.forms,
@@ -415,14 +520,45 @@ impl View {
                         p: *p,
                         actions,
                     };
+                    if players {
+                        let shown = self.players.page_id();
+                        let asked = self.players.show(ui, &mut rows, &mut self.cover_cache);
+                        let state = self.snapshot.state.as_ref();
+                        let has = |id: &str| {
+                            state.is_some_and(|s| s.activities.iter().any(|a| a.player_id == id))
+                        };
+                        if let Some(id) = self.players.take_preview(has) {
+                            self.selected_player = Some(id);
+                        }
+                        if asked {
+                            self.show_allowed(actions);
+                        }
+                        // The head of another page is drawn above what has just been drawn.
+                        if self.players.page_id() != shown {
+                            ui.ctx().request_discard("another inner page");
+                        }
+                        return;
+                    }
                     if self.search.open {
-                        if let Some(path) = search::show(ui, &mut rows, &mut self.search) {
+                        let found = search::show(ui, &mut rows, &mut self.search);
+                        if let Some(id) = self.search.leads.take() {
+                            self.open_tab(Tab::Players, actions);
+                            self.players.open_settings(&id);
+                            ui.ctx().request_discard("another inner page");
+                        } else if let Some(path) = found {
                             self.open_tab(Tab::Settings, actions);
                             self.forms.reveal = Some(path.clone());
                             self.forms.hit = Some(path);
                         }
-                    } else if let Some(words) = settings::show(ui, &mut rows) {
-                        self.search.start(words);
+                    } else {
+                        match settings::show(ui, &mut rows) {
+                            Some(settings::Leads::Card(part)) => self.open_card(part, actions),
+                            Some(settings::Leads::Every { website }) => {
+                                self.open_tab(Tab::Players, actions);
+                                self.players.open_every(website);
+                            }
+                            None => {}
+                        }
                     }
                 });
             });
@@ -483,6 +619,13 @@ impl View {
         match undo {
             Undo::None => {}
             Undo::Restore => actions.push(UiAction::UndoRestore),
+            Undo::Remove { id, label } => {
+                actions.push(UiAction::Players(players::Action::Remove {
+                    id,
+                    label,
+                    undo: Vec::new(),
+                }))
+            }
             Undo::Changes(changes) => {
                 if let Some(settings) = self.snapshot.settings.as_ref() {
                     actions.push(self.forms.submit(settings, changes, "Undone", false));

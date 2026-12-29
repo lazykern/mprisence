@@ -142,7 +142,11 @@ impl View {
 
     /// The card of a panel whose player sends nothing.
     pub(in crate::app) fn example_activity(&self) -> Option<ActivityInfo> {
-        let panel = self.card.open.as_ref()?;
+        let panel = self
+            .card
+            .open
+            .as_ref()
+            .filter(|p| !p.player_id.is_empty())?;
         Some(ActivityInfo {
             player_id: panel.player_id.clone(),
             player_name: panel.player_name.clone(),

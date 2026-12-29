@@ -18,6 +18,7 @@ mod text;
 
 use self::lines::Line;
 use self::pieces::{At, Piece};
+use super::players::backend::PictureCheck;
 use super::rows::Rows;
 use super::status::{CARD_GAP, PART_PAD};
 use super::view::{Tab, View, HEADING_ROW};
@@ -149,35 +150,6 @@ fn tip_button(ui: &mut Ui, label: &str, name: &str, p: &Palette) -> bool {
     response.clicked()
 }
 
-/// A drawn chevron and the word, as on the Players page.
-fn back_button(ui: &mut Ui, p: &Palette) -> Response {
-    let font = theme::font_regular(14.0);
-    let text = ui
-        .painter()
-        .layout_no_wrap("Back".to_owned(), font.clone(), p.ink);
-    let size = Vec2::new(text.size().x + 28.0, 28.0);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    let fill = if response.hovered() { p.hov } else { p.fill };
-    ui.painter().rect_filled(rect, CornerRadius::same(4), fill);
-    let c = rect.left_center() + Vec2::new(10.0, 0.0);
-    let stroke = Stroke::new(1.5, p.ink);
-    ui.painter()
-        .line_segment([c + Vec2::new(3.0, -4.0), c + Vec2::new(-1.0, 0.0)], stroke);
-    ui.painter()
-        .line_segment([c + Vec2::new(-1.0, 0.0), c + Vec2::new(3.0, 4.0)], stroke);
-    ui.painter().galley(
-        rect.left_center() + Vec2::new(19.0, -text.size().y / 2.0),
-        text,
-        p.ink,
-    );
-    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Back"));
-    controls::named(ui, &response, "Back");
-    if response.has_focus() {
-        theme::draw_focus_ring(ui, rect, 4.0, p);
-    }
-    response
-}
-
 /// The open panel. The player is kept here so a write never moves to another one
 /// when this one stops.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -247,12 +219,18 @@ impl CardEditor {
         self.picture = None;
     }
 
+    /// Opens a panel on what every player shows.
+    pub(super) fn open_for_every(&mut self, part: Part, player_id: &str, player_name: &str) {
+        self.open(part, player_id, player_name);
+        self.every = Some(true);
+    }
+
     pub fn close(&mut self) {
         self.open = None;
         self.leave_line();
     }
 
-    fn note_input(&mut self, ui: &Ui) {
+    pub(super) fn note_input(&mut self, ui: &Ui) {
         ui.input(|input| {
             for event in &input.events {
                 match event {
@@ -282,13 +260,13 @@ impl CardEditor {
     }
 
     pub fn reply(&mut self, reply: Reply) {
-        match reply {
-            Reply::Preview { ticket, result } => self.preview.answer(ticket, result),
-            Reply::Picture { url, result } => {
-                if let Some(picture) = self.picture.as_mut() {
-                    picture.answer(&url, result);
-                }
-            }
+        let Reply::Preview { ticket, result } = reply;
+        self.preview.answer(ticket, result);
+    }
+
+    pub fn picture_checked(&mut self, url: &str, result: &Result<PictureCheck, String>) {
+        if let Some(picture) = self.picture.as_mut() {
+            picture.answer(url, result);
         }
     }
 
@@ -311,7 +289,6 @@ struct Editor<'a> {
 impl View {
     /// What stands where "Open now" is: the list, or the panel of the part clicked.
     pub(super) fn draw_inspector(&mut self, ui: &mut Ui, p: &Palette, actions: &mut Vec<UiAction>) {
-        self.card.note_input(ui);
         let Some(panel) = self.card.open.clone() else {
             self.draw_open_now(ui, p, actions);
             return;
@@ -385,7 +362,7 @@ impl View {
                 .layout(Layout::left_to_right(Align::Center)),
         );
         head.spacing_mut().item_spacing.x = BACK_GAP;
-        let back = back_button(&mut head, p);
+        let back = controls::back_button(&mut head, "Back", "Back", p);
         self.mark("card_back", back.rect);
         if std::mem::take(&mut self.card.focus_back) {
             if !self.card.by_pointer {

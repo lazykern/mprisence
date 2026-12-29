@@ -110,6 +110,7 @@ class FakePlayer(dbus.service.Object):
         self._bus_suffix = bus_suffix
         self.identity = identity
         self.delay = delay
+        self.broken = False
         self.props = {
             "Identity": identity,
             "Volume": 1.0,
@@ -178,6 +179,8 @@ class FakePlayer(dbus.service.Object):
     def Get(self, interface, name):
         if self.delay and interface == ROOT and name == "Identity":
             time.sleep(self.delay)
+        if self.broken and name == "Metadata":
+            raise dbus.exceptions.DBusException("metadata is unreadable")
         return self.props[name]
 
     @dbus.service.method(PROPERTIES, in_signature="s", out_signature="a{sv}")
@@ -197,7 +200,7 @@ def read_frame(stream):
     return opcode, json.loads(stream.read(length))
 
 
-def serve_discord(listener, events, reply_mode=None):
+def serve_discord(listener, events, reply_mode=None, accepted=None):
     """Serve fake Discord IPC frames.
 
     If `reply_mode` is a dict with key `"refuse"` (a string reason or None),
@@ -209,6 +212,8 @@ def serve_discord(listener, events, reply_mode=None):
             conn, _ = listener.accept()
         except OSError:
             return
+        if accepted is not None:
+            accepted.append(conn)
 
         def handle(c):
             with c, c.makefile("rb") as s:
@@ -1204,6 +1209,91 @@ def main():
                 finally:
                     _stop_proc(dp)
             print("PASS: interval=0 and fallback_poll_interval=0 do not panic")
+
+            # 13. A ticked, playing player that is not on Discord says why
+            cfg_path.write_text(
+                "event_driven = true\nfallback_poll_interval = 500\n[cover.provider]\nprovider = []\n"
+            )
+            sock_path.unlink(missing_ok=True)
+            stale = socket.socket(socket.AF_UNIX)
+            stale.bind(str(sock_path))
+            stale.close()
+            why = FakePlayer("strawberry", "Strawberry", mainloop=glib_ml)
+            glib_conns.append(why.conn)
+            d3 = _track_proc(subprocess.Popen([str(daemon_bin)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+            sock3 = None
+            try:
+                wait_for_bus(bus=call_bus)
+                p3 = iface_proxy(call_bus)
+
+                def expect_reason(reason):
+                    told = []
+
+                    def matches():
+                        while not changed.empty():
+                            told.append(changed.get_nowait())
+                        rows = {it["id"]: it for it in call_json(p3, "GetPlayers")["players"]}
+                        row = rows["player:strawberry"]
+                        return row["running"] and row["not_shown_reason"] == reason and "players" in told
+
+                    wait_for(matches, f"not_shown_reason={reason} with a players signal", timeout=20.0)
+
+                accepted = []
+
+                def listen_again():
+                    sock_path.unlink()
+                    server = socket.socket(socket.AF_UNIX)
+                    server.bind(str(sock_path))
+                    server.listen()
+                    threading.Thread(target=serve_discord, args=(server, queue.Queue(), None, accepted), daemon=True).start()
+                    return server
+
+                expect_reason("discord_connection")
+                while not changed.empty():
+                    changed.get_nowait()
+                sock3 = listen_again()
+                expect_reason(None)
+
+                # Discord dies after a push and leaves its socket file behind
+                sock3.shutdown(socket.SHUT_RDWR)
+                sock3.close()
+                for connection in accepted:
+                    connection.shutdown(socket.SHUT_RDWR)
+                while not changed.empty():
+                    changed.get_nowait()
+                why.set_track("After The Crash", "/t/crash")
+                expect_reason("discord_connection")
+                assert call_json(p3, "GetState")["activities"] == []
+                while not changed.empty():
+                    changed.get_nowait()
+                sock3 = listen_again()
+                expect_reason(None)
+                wait_for(lambda: call_json(p3, "GetState")["activities"], "activity after Discord returns", timeout=20.0)
+
+                why.broken = True
+                _stop_proc(d3)
+                while not changed.empty():
+                    changed.get_nowait()
+                d3 = _track_proc(subprocess.Popen([str(daemon_bin)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                wait_for_bus(bus=call_bus)
+                p3 = iface_proxy(call_bus)
+                expect_reason("unreadable_player")
+                why.broken = False
+                expect_reason(None)
+
+                why.props["Position"] = dbus.Int64(200_000_000)
+                why.set_track("Ended Song", "/t/ended")
+                expect_reason("stalled")
+                why.props["Position"] = dbus.Int64(5_000_000)
+                why.set_track("Next Song", "/t/next")
+                expect_reason(None)
+            finally:
+                _stop_proc(d3)
+                if sock3 is not None:
+                    sock3.close()
+                sock_path.unlink(missing_ok=True)
+                why.close()
+            print("PASS: not_shown_reason for connection, unreadable player and stall")
     finally:
         if call_bus is not None:
             call_bus.close()

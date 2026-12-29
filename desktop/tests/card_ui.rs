@@ -6,12 +6,13 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use egui::accesskit::Role;
+use egui::accesskit::{Role, Toggled};
 use egui::{Key, Modifiers};
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::Harness;
 use mprisence::template::{render_preview_lines, sample_context_for_player};
 use mprisence_desktop::app::card::{preview, Part};
+use mprisence_desktop::app::players::backend::{self, PictureCheck};
 use mprisence_desktop::app::{Tab, View};
 use mprisence_desktop::model::{
     ActivityInfo, AppSnapshot, BrokenConfig, PlayerRow, ServiceConnection, ServiceState, UiAction,
@@ -87,16 +88,26 @@ fn answer(harness: &mut Harness<'static, View>, actions: &Actions) {
         harness.run();
         let asked: Vec<_> = actions
             .borrow_mut()
-            .extract_if(.., |a| matches!(a, UiAction::Card(_)))
+            .extract_if(.., |a| {
+                matches!(
+                    a,
+                    UiAction::Card(_) | UiAction::Players(backend::Action::CheckPicture { .. })
+                )
+            })
             .collect();
         if asked.is_empty() {
             return;
         }
         for action in asked {
-            let UiAction::Card(action) = action else {
-                unreachable!()
-            };
-            harness.state_mut().card.reply(preview::run(None, action));
+            let card = &mut harness.state_mut().card;
+            match action {
+                UiAction::Card(action) => card.reply(preview::run(None, action)),
+                UiAction::Players(action) => match backend::run(None, action) {
+                    backend::Reply::Picture { url, result } => card.picture_checked(&url, &result),
+                    _ => unreachable!(),
+                },
+                _ => unreachable!(),
+            }
         }
     }
     panic!("previews are asked for again and again");
@@ -681,14 +692,18 @@ fn the_cover_panel_writes_sources_and_their_options() {
 
 #[test]
 fn the_icon_panel_writes_the_switch_the_link_and_the_hover_text() {
-    let mut page = Page::new(PANELS, Part::Icon);
+    let own = PANELS.replace(
+        "[player.vlc]\n",
+        "[player.vlc]\napp_id = \"12345678901234567\"\n",
+    );
+    let mut page = Page::new(&own, Part::Icon);
     page.click(Role::CheckBox, "Show the player icon on covers");
     page.holds("player.vlc.show_icon", true);
     page.button("Add a picture link");
     page.type_into("Picture link", "/home/me/icon.png");
     page.button("Save picture link");
     page.harness
-        .get_by_label("This is a file on this computer. Discord takes a public link.");
+        .get_by_label("This is a file on this computer, and Discord cannot use it.");
     page.type_into("Picture link", "my_asset");
     page.button("Save picture link");
     page.holds("player.vlc.icon", "my_asset");
@@ -716,16 +731,13 @@ fn a_checked_link_is_written_after_its_panel_is_left() {
     page.harness.run();
     page.actions.borrow_mut().clear();
     page.button("Back");
-    page.harness
-        .state_mut()
-        .card
-        .reply(mprisence_desktop::app::card::Reply::Picture {
-            url: "https://example.invalid/a.png".into(),
-            result: Ok(preview::Picture {
-                ok: true,
-                ..Default::default()
-            }),
-        });
+    page.harness.state_mut().card.picture_checked(
+        "https://example.invalid/a.png",
+        &Ok(PictureCheck {
+            ok: true,
+            error: None,
+        }),
+    );
     page.settle();
     page.holds("player.vlc.icon", "https://example.invalid/a.png");
 }
@@ -1008,4 +1020,96 @@ fn the_title_row_says_who_the_panel_is_for_where_it_fits() {
             );
         }
     }
+}
+
+#[test]
+fn the_button_beside_the_picker_opens_that_players_settings() {
+    for width in [1000.0, 700.0, 480.0] {
+        let mut snap = playing();
+        snap.settings = Some(settings_from(FILE).1);
+        let (mut harness, _actions) = harness(snap, width);
+        let button = harness.state().layout["player_settings"];
+        let picker = harness.state().layout["picker"];
+        assert!(picker.right() < button.left(), "{picker:?} {button:?}");
+        harness
+            .get_by_role_and_label(Role::Button, "Player settings")
+            .click();
+        harness.run();
+        assert!(harness.state().tab == Tab::Players);
+        assert_eq!(harness.state().players.previewed(), Some("player:vlc"));
+        assert!(harness
+            .query_by_role_and_label(Role::Button, "Player settings")
+            .is_none());
+    }
+}
+
+#[test]
+fn the_settings_page_opens_the_card_panel_for_every_player() {
+    for (button, title) in [
+        ("Text: First line", "First line"),
+        ("Text: Second line", "Second line"),
+        ("Text: Third line", "Third line"),
+        ("Cover sources", "Cover"),
+    ] {
+        let mut snap = playing();
+        snap.settings = Some(settings_from(FILE).1);
+        let (mut harness, actions) = harness(snap, 1000.0);
+        harness.state_mut().tab = Tab::Settings;
+        harness.run();
+        harness.get_by_role_and_label(Role::Button, button).click();
+        answer(&mut harness, &actions);
+        assert!(harness.state().tab == Tab::Status);
+        harness.get_by_label(title);
+        assert!(!harness
+            .get_by_role_and_label(Role::Button, "Back")
+            .is_focused());
+        if title != "Cover" {
+            let every = harness.get_by_role_and_label(Role::Button, "Every player");
+            assert_eq!(every.accesskit_node().toggled(), Some(Toggled::True));
+        }
+    }
+}
+
+#[test]
+fn a_panel_opens_from_settings_with_no_player_open() {
+    let mut snap = playing();
+    snap.players.clear();
+    snap.state.as_mut().unwrap().activities.clear();
+    snap.settings = Some(settings_from(FILE).1);
+    let (mut harness, actions) = harness(snap, 1000.0);
+    harness.state_mut().tab = Tab::Settings;
+    harness.run();
+    harness
+        .get_by_role_and_label(Role::Button, "Text: First line")
+        .click();
+    answer(&mut harness, &actions);
+    harness.get_by_label_contains("Title: ");
+    assert!(harness.query_by_label_contains("Only ").is_none());
+}
+
+#[test]
+fn a_picture_name_needs_your_own_discord_app() {
+    let mut page = Page::new(PANELS, Part::Icon);
+    page.button("Add a picture link");
+    page.type_into("Picture link", "my_asset");
+    page.button("Save picture link");
+    page.harness.get_by_label(
+        "This is not a web address. The name of a picture works only with your own Discord app.",
+    );
+}
+
+#[test]
+fn a_part_clicked_on_the_players_page_preview_opens_on_status() {
+    let mut snap = playing();
+    snap.settings = Some(settings_from(FILE).1);
+    let (mut harness, actions) = harness(snap, 1000.0);
+    harness.state_mut().tab = Tab::Players;
+    harness.state_mut().players.open_settings("player:vlc");
+    harness.run();
+    harness
+        .get_by_role_and_label(Role::Button, &Part::Time.change_label())
+        .click();
+    answer(&mut harness, &actions);
+    assert!(harness.state().tab == Tab::Status);
+    harness.get_by_role_and_label(Role::CheckBox, "Show the time");
 }

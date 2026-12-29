@@ -4,7 +4,9 @@
 use egui::{Id, RichText, Sense, Ui, Vec2};
 
 use super::lines::Line;
-use super::{preview, Action, Editor, Panel};
+use super::{Editor, Panel};
+use crate::app::players::backend::{Action as PageAction, PictureCheck};
+use crate::app::players::fields::{has_own_app, link_problem, unreachable_link};
 use crate::app::rows::label_width;
 use crate::catalog;
 use crate::controls::{self, Field, Mark};
@@ -56,47 +58,27 @@ pub struct PictureEdit {
 }
 
 impl PictureEdit {
-    pub fn answer(&mut self, url: &str, result: Result<preview::Picture, String>) {
+    pub fn answer(&mut self, url: &str, result: &Result<PictureCheck, String>) {
         if !self.checking || self.text.trim() != url {
             return;
         }
         self.checking = false;
         match result {
-            Ok(picture) if picture.ok => self.accepted = true,
-            Ok(picture) => {
-                let reason = picture
+            Ok(check) if check.ok => self.accepted = true,
+            Ok(check) => {
+                let reason = check
                     .error
-                    .unwrap_or_else(|| "This link cannot be used.".to_string());
-                self.can_force = ["download", "timed out", "resolve", "HTTP"]
-                    .iter()
-                    .any(|word| reason.contains(word));
+                    .clone()
+                    .unwrap_or_else(|| "There is no picture at this link.".into());
+                self.can_force = unreachable_link(&reason);
                 self.error = Some(reason);
             }
             Err(reason) => {
                 self.can_force = true;
-                self.error = Some(reason);
+                self.error = Some(format!("Could not check the picture. {reason}"));
             }
         }
     }
-}
-
-/// What is wrong with a link before anything is asked about it.
-fn local_problem(link: &str) -> Option<&'static str> {
-    let lower = link.to_ascii_lowercase();
-    let drive =
-        lower.len() > 2 && lower.as_bytes()[1] == b':' && lower.as_bytes()[0].is_ascii_alphabetic();
-    let slash = matches!(lower.get(2..3), Some("/" | "\\"));
-    if lower.starts_with("file:")
-        || lower.starts_with(['~', '/', '\\'])
-        || lower.starts_with("./")
-        || lower.starts_with("../")
-        || (drive && slash)
-    {
-        return Some("This is a file on this computer. Discord takes a public link.");
-    }
-    let end = lower.split(['?', '#']).next().unwrap_or_default();
-    end.ends_with(".svg")
-        .then_some("This is an SVG picture. Discord takes PNG, JPEG, WebP, GIF and AVIF.")
 }
 
 /// Where the settings of one player or website are.
@@ -254,8 +236,8 @@ impl Editor<'_> {
                     self.write_picture(&path, None);
                 }
             });
-            if let Some(problem) = local_problem(&value) {
-                controls::error_line(ui, problem, &p);
+            if let Some(problem) = link_problem(&value, has_own_app(&self.rows, &path)) {
+                controls::error_line(ui, &problem, &p);
             }
         }
         if let Some(error) = self.rows.forms.errors.get(&path) {
@@ -347,14 +329,14 @@ impl Editor<'_> {
             return;
         }
         if save && writable && !link.is_empty() && !edit.checking {
-            if let Some(problem) = local_problem(&link) {
-                edit.error = Some(problem.to_string());
+            if let Some(problem) = link_problem(&link, has_own_app(&self.rows, &edit.path)) {
+                edit.error = Some(problem);
             } else if is_web_url(&link) {
                 edit.checking = true;
                 edit.error = None;
                 self.rows
                     .actions
-                    .push(UiAction::Card(Action::CheckPicture { url: link }));
+                    .push(UiAction::Players(PageAction::CheckPicture { url: link }));
             } else {
                 // The name of a picture uploaded to the person's own Discord app.
                 self.card.picture = None;

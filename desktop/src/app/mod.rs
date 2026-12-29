@@ -198,6 +198,12 @@ impl DesktopApp {
                     }
                 }
                 BackendEvent::Card(reply) => self.view.card.reply(reply),
+                BackendEvent::Players(reply) => {
+                    if let players::Reply::Picture { url, result } = &reply {
+                        self.view.card.picture_checked(url, result);
+                    }
+                    self.view.players.answered(reply, &mut self.view.forms);
+                }
                 BackendEvent::Error(err) => {
                     self.view.snapshot.status_message = Some(err);
                 }
@@ -270,7 +276,9 @@ impl DesktopApp {
                     self.backend
                         .send(BackendCommand::OpenPath(BROWSER_HELP_URL.to_string()));
                 }
-                UiAction::Players(action) => match action {},
+                UiAction::Players(request) => {
+                    self.backend.send(BackendCommand::Players(request));
+                }
                 UiAction::Card(action) => self.backend.send(BackendCommand::Card(action)),
                 UiAction::OpenExtensionUrl => {
                     self.backend

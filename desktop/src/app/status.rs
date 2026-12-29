@@ -6,7 +6,7 @@ use egui::{
 };
 
 use super::card::Part;
-use super::view::{View, HEADING_ROW};
+use super::view::{Asked, Tab, View, HEADING_ROW};
 use crate::bidi::reorder_for_display;
 use crate::controls;
 use crate::cover::is_web_url;
@@ -43,7 +43,12 @@ impl View {
             .iter()
             .position(|a| Some(&a.player_id) == self.selected_player.as_ref());
         // An open panel stays with its player, even after it stops.
-        let pinned = self.card.open.as_ref().map(|o| o.player_id.clone());
+        let pinned = self
+            .card
+            .open
+            .as_ref()
+            .map(|o| o.player_id.clone())
+            .filter(|id| !id.is_empty());
         let selected = match (&pinned, found) {
             (Some(_), None) => activities.len(),
             _ => found.unwrap_or(0),
@@ -52,7 +57,7 @@ impl View {
             Some(act) => self.selected_player = Some(act.player_id.clone()),
             None => {
                 if pinned.is_some() {
-                    self.selected_player = pinned;
+                    self.selected_player = pinned.clone();
                 }
             }
         }
@@ -64,6 +69,11 @@ impl View {
             CARD_MAX.min(ui.available_width())
         };
         let picker = activities.len() > 1 && selected < activities.len();
+        let shown = activities
+            .get(selected)
+            .map(|a| a.player_id.clone())
+            .or(pinned)
+            .filter(|_| self.tab == Tab::Status);
         let (row, _) = ui.allocate_exact_size(Vec2::new(card_width, HEADING_ROW), Sense::hover());
         let mut heading_ui = ui.new_child(
             UiBuilder::new()
@@ -72,17 +82,20 @@ impl View {
         );
         let heading = theme::heading(&mut heading_ui, "Preview", p);
         self.mark("preview_heading", heading.rect);
-        if picker && !wide {
-            let slot = Rect::from_min_max(
-                Pos2::new(heading.rect.right() + SPACE_12, row.top()),
-                row.max,
-            );
-            self.draw_preview_picker(ui, slot, &activities, selected, p);
-        }
+        let mut slot = Rect::from_min_max(
+            Pos2::new(heading.rect.right() + SPACE_12, row.top()),
+            row.max,
+        );
         if picker && wide {
             ui.add_space(SPACE_4);
-            let (slot, _) =
-                ui.allocate_exact_size(Vec2::new(card_width, HEADING_ROW), Sense::hover());
+            slot = ui
+                .allocate_exact_size(Vec2::new(card_width, HEADING_ROW), Sense::hover())
+                .0;
+        }
+        if let Some(id) = shown {
+            slot.max.x = self.draw_settings_button(ui, slot, id, p) - SPACE_8;
+        }
+        if picker {
             self.draw_preview_picker(ui, slot, &activities, selected, p);
         }
         ui.add_space(SPACE_8);
@@ -123,6 +136,26 @@ impl View {
         }
     }
 
+    /// The way to the shown player's own page. Returns where the button starts.
+    fn draw_settings_button(&mut self, ui: &mut Ui, slot: Rect, id: String, p: &Palette) -> f32 {
+        let label = if id.starts_with("web:") {
+            "Website settings"
+        } else {
+            "Player settings"
+        };
+        let mut side = ui.new_child(
+            UiBuilder::new()
+                .max_rect(slot)
+                .layout(Layout::right_to_left(Align::Center)),
+        );
+        let response = theme::action_button(&mut side, label, false, false, true, p);
+        self.mark("player_settings", response.rect);
+        if response.clicked() {
+            self.asked = Some(Asked::Settings(id));
+        }
+        response.rect.left()
+    }
+
     fn draw_preview_picker(
         &mut self,
         ui: &mut Ui,
@@ -142,6 +175,7 @@ impl View {
         child.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0, p.edge);
         let resp = ComboBox::from_id_salt("preview_player")
             .width(slot.width())
+            .icon(controls::chevron)
             .truncate()
             .selected_text(RichText::new(selected_label).color(p.ink))
             .show_ui(&mut child, |ui| {
@@ -347,7 +381,15 @@ impl View {
         ui.add_space(CARD_GAP);
         self.draw_below_card(ui, card_width, act, p, &mut part);
         if let Some(part) = part {
-            self.card.open(part, &act.player_id, &act.player_name);
+            if self.tab == Tab::Status && !self.search.open {
+                self.card.open(part, &act.player_id, &act.player_name);
+            } else {
+                self.asked = Some(Asked::Part(
+                    part,
+                    act.player_id.clone(),
+                    act.player_name.clone(),
+                ));
+            }
         }
     }
 
@@ -608,10 +650,14 @@ fn empty_card_words(open: &[&PlayerRow]) -> (String, &'static str) {
             "Online music is off for this player.",
         );
     }
-    match open.iter().find(playing) {
+    let explained = open
+        .iter()
+        .filter(playing)
+        .find(|p| p.not_shown_reason.is_some());
+    match explained.or_else(|| open.iter().find(playing)) {
         Some(player) => (
             format!("{} is playing", player.name),
-            "It is not on Discord yet.",
+            crate::model::not_shown_text(player.not_shown_reason.as_deref()),
         ),
         None => (
             "Nothing playing".into(),

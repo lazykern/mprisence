@@ -1,6 +1,8 @@
 //! Small controls the pages share. Each takes the name a screen reader says.
 
-use egui::{Id, Key, Response, RichText, Role, Sense, TextEdit, Ui, Vec2, WidgetInfo};
+use egui::style::WidgetVisuals;
+use egui::text::LayoutJob;
+use egui::{Id, Key, Rect, Response, RichText, Role, Sense, TextEdit, Ui, Vec2, WidgetInfo};
 
 use crate::theme::{self, Palette, SPACE_4, SPACE_8};
 
@@ -52,6 +54,84 @@ pub fn check(
     .inner
 }
 
+/// One of a few choices side by side. Returns the one clicked.
+pub fn segments(ui: &mut Ui, options: &[(&str, &str)], on: usize, p: &Palette) -> Option<usize> {
+    let mut picked = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        let room = ui.available_width() / options.len() as f32 - 2.0;
+        for (i, (label, name)) in options.iter().enumerate() {
+            let chosen = on == i;
+            let font = theme::font_regular(14.0);
+            let mut job = LayoutJob::simple_singleline((*label).to_owned(), font, p.ink);
+            job.wrap.max_width = room - 22.0;
+            job.wrap.max_rows = 1;
+            job.wrap.break_anywhere = true;
+            let galley = ui.fonts_mut(|f| f.layout_job(job));
+            let size = Vec2::new(galley.size().x + 22.0, 28.0);
+            let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+            let fill = if chosen {
+                p.sel
+            } else if response.hovered() {
+                p.hov
+            } else {
+                egui::Color32::TRANSPARENT
+            };
+            ui.painter().rect_filled(rect, 4.0, fill);
+            ui.painter()
+                .galley(rect.center() - galley.size() / 2.0, galley, p.ink);
+            response.widget_info(|| WidgetInfo::selected(Role::Button, true, chosen, *name));
+            named(ui, &response, name);
+            if response.has_focus() {
+                theme::draw_focus_ring(ui, rect, 4.0, p);
+            }
+            if response.clicked() {
+                picked = Some(i);
+            }
+        }
+    });
+    picked
+}
+
+/// A drawn chevron and where it leads back to.
+pub fn back_button(ui: &mut Ui, label: &str, name: &str, p: &Palette) -> Response {
+    let text = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), theme::font_regular(14.0), p.ink);
+    let size = Vec2::new(text.size().x + 28.0, 28.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let fill = if response.hovered() { p.hov } else { p.fill };
+    ui.painter().rect_filled(rect, 4.0, fill);
+    let c = rect.left_center() + Vec2::new(10.0, 0.0);
+    let stroke = egui::Stroke::new(1.5, p.ink);
+    ui.painter()
+        .line_segment([c + Vec2::new(3.0, -4.0), c + Vec2::new(-1.0, 0.0)], stroke);
+    ui.painter()
+        .line_segment([c + Vec2::new(-1.0, 0.0), c + Vec2::new(3.0, 4.0)], stroke);
+    ui.painter().galley(
+        rect.left_center() + Vec2::new(19.0, -text.size().y / 2.0),
+        text,
+        p.ink,
+    );
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+    named(ui, &response, name);
+    if response.has_focus() {
+        theme::draw_focus_ring(ui, rect, 4.0, p);
+    }
+    response
+}
+
+/// The mark that says a box opens a list.
+pub fn chevron(ui: &Ui, rect: Rect, visuals: &WidgetVisuals, _open: bool) {
+    let c = rect.center();
+    let at = |x: f32, y: f32| c + Vec2::new(x, y);
+    let stroke = egui::Stroke::new(1.5, visuals.fg_stroke.color);
+    ui.painter()
+        .line_segment([at(-4.0, -2.0), at(0.0, 2.0)], stroke);
+    ui.painter()
+        .line_segment([at(0.0, 2.0), at(4.0, -2.0)], stroke);
+}
+
 /// Returns the option picked, when it differs from the one shown.
 pub fn choice(
     ui: &mut Ui,
@@ -67,6 +147,7 @@ pub fn choice(
     let response = ui
         .add_enabled_ui(enabled, |ui| {
             egui::ComboBox::from_id_salt(id)
+                .icon(chevron)
                 .selected_text(RichText::new(shown).color(if enabled { p.ink } else { p.dim }))
                 .show_ui(ui, |ui| {
                     for (i, option) in options.iter().enumerate() {

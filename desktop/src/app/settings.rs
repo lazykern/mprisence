@@ -2,6 +2,7 @@
 
 use egui::{RichText, Ui};
 
+use super::card::Part;
 use super::rows::{label_width, Rows};
 use crate::catalog::{Home, Kind, SETTINGS};
 use crate::controls;
@@ -42,9 +43,17 @@ fn row(ui: &mut Ui, rows: &mut Rows, dotted: &str) {
     }
 }
 
-/// Returns words to search for when a button leads to a page not built yet.
-pub fn show(ui: &mut Ui, rows: &mut Rows) -> Option<&'static str> {
-    let mut search = None;
+/// Where a button of this page goes.
+pub enum Leads {
+    /// A panel of the preview card.
+    Card(Part),
+    Every {
+        website: bool,
+    },
+}
+
+pub fn show(ui: &mut Ui, rows: &mut Rows) -> Option<Leads> {
+    let mut leads = None;
     ui.set_max_width(ui.available_width().min(WIDTH));
     ui.spacing_mut().item_spacing = egui::Vec2::new(SPACE_8, SPACE_4);
     let p = rows.p;
@@ -69,19 +78,19 @@ pub fn show(ui: &mut Ui, rows: &mut Rows) -> Option<&'static str> {
 
     section(ui, rows, "Card", false);
     labelled(ui, "Text", |ui| {
-        for (label, words) in [
-            ("First line", "first line"),
-            ("Second line", "second line"),
-            ("Third line", "third line"),
+        for (label, part) in [
+            ("First line", Part::First),
+            ("Second line", Part::Second),
+            ("Third line", Part::Third),
         ] {
             if controls::button(ui, label, &format!("Text: {label}"), true, &p) {
-                search = Some(words);
+                leads = Some(Leads::Card(part));
             }
         }
     });
     labelled(ui, "Cover", |ui| {
         if controls::button(ui, "Cover sources", "Cover sources", true, &p) {
-            search = Some("cover");
+            leads = Some(Leads::Card(Part::Cover));
         }
     });
 
@@ -90,12 +99,9 @@ pub fn show(ui: &mut Ui, rows: &mut Rows) -> Option<&'static str> {
     row(ui, rows, "web_player_enabled");
     row(ui, rows, "allowed_players");
     labelled(ui, "Defaults", |ui| {
-        for (label, words) in [
-            ("Every player", "every player"),
-            ("Every website", "every website"),
-        ] {
+        for (label, website) in [("Every player", false), ("Every website", true)] {
             if controls::button(ui, label, label, true, &p) {
-                search = Some(words);
+                leads = Some(Leads::Every { website });
             }
         }
     });
@@ -138,5 +144,5 @@ pub fn show(ui: &mut Ui, rows: &mut Rows) -> Option<&'static str> {
         rows.forms.reveal = rows.forms.hit.clone();
     }
     row(ui, rows, used);
-    search
+    leads
 }

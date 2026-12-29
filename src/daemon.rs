@@ -93,7 +93,15 @@ impl Mprisence {
                 .values()
                 .filter_map(Presence::current_render_context)
                 .collect();
-            dbus.update_state(discord_connected, published, preview_contexts);
+            let not_shown = self
+                .media_players
+                .values()
+                .filter_map(|presence| {
+                    let reason = presence.not_shown_reason()?;
+                    Some((presence.player_id().player_bus_name.to_string(), reason))
+                })
+                .collect();
+            dbus.update_state(discord_connected, published, preview_contexts, not_shown);
         }
     }
 

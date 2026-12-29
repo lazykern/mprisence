@@ -261,47 +261,19 @@ impl Editor<'_> {
         controls::button(ui, label, name, enabled, &self.rows.p)
     }
 
-    /// Buttons side by side, one of them on.
+    /// Returns the option clicked, when it is not the one on.
     pub(super) fn segments(&self, ui: &mut Ui, options: &[(&str, bool)]) -> Option<usize> {
-        let p = self.p();
-        let mut picked = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            for (i, (label, on)) in options.iter().enumerate() {
-                let mut job = LayoutJob::simple_singleline(
-                    reorder_for_display(label).into_owned(),
-                    theme::font_regular(14.0),
-                    p.ink,
-                );
-                job.wrap.max_width = ui.max_rect().width() - 22.0;
-                job.wrap.max_rows = 1;
-                job.wrap.break_anywhere = true;
-                let galley = ui.fonts_mut(|f| f.layout_job(job));
-                let size = Vec2::new(galley.size().x + 22.0, 28.0);
-                let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-                let fill = if *on {
-                    p.sel
-                } else if response.hovered() {
-                    p.hov
-                } else {
-                    egui::Color32::TRANSPARENT
-                };
-                ui.painter().rect_filled(rect, 4.0, fill);
-                ui.painter()
-                    .galley(rect.center() - galley.size() / 2.0, galley, p.ink);
-                response.widget_info(|| {
-                    WidgetInfo::selected(Role::Button, true, *on, label.to_string())
-                });
-                controls::named(ui, &response, label);
-                if response.has_focus() {
-                    theme::draw_focus_ring(ui, rect, 4.0, &p);
-                }
-                if response.clicked() && !on {
-                    picked = Some(i);
-                }
-            }
-        });
-        picked
+        let shown: Vec<_> = options
+            .iter()
+            .map(|(label, _)| reorder_for_display(label))
+            .collect();
+        let named: Vec<_> = shown
+            .iter()
+            .zip(options)
+            .map(|(shown, (label, _))| (shown.as_ref(), *label))
+            .collect();
+        let on = options.iter().position(|(_, on)| *on)?;
+        controls::segments(ui, &named, on, &self.p()).filter(|i| *i != on)
     }
 
     /// The scope choice, then the line for that scope.
@@ -318,12 +290,14 @@ impl Editor<'_> {
         let own = split.own_line(&player).is_some();
         let every = self.card.every_line(&player, own);
         let only = format!("Only {}", panel.player_name);
-        if let Some(i) = self.segments(ui, &[(&only, !every), ("Every player", every)]) {
-            self.card.every = Some(i == 1);
-            self.card.leave_line();
-            return;
+        if !player.is_empty() {
+            if let Some(i) = self.segments(ui, &[(&only, !every), ("Every player", every)]) {
+                self.card.every = Some(i == 1);
+                self.card.leave_line();
+                return;
+            }
+            ui.add_space(SPACE_4);
         }
-        ui.add_space(SPACE_4);
         if every {
             let target = (line, None);
             if split.by_hand {

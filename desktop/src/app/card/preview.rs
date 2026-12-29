@@ -15,9 +15,6 @@ pub enum Action {
         player_id: String,
         lines: Vec<String>,
     },
-    CheckPicture {
-        url: String,
-    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -35,24 +32,11 @@ pub struct Previewed {
     pub lines: Vec<Rendered>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-pub struct Picture {
-    pub ok: bool,
-    #[serde(default)]
-    pub preview_data_url: Option<String>,
-    #[serde(default)]
-    pub error: Option<String>,
-}
-
 #[derive(Debug, Clone)]
 pub enum Reply {
     Preview {
         ticket: u64,
         result: Result<Previewed, String>,
-    },
-    Picture {
-        url: String,
-        result: Result<Picture, String>,
     },
 }
 
@@ -95,24 +79,14 @@ fn preview(
 }
 
 pub fn run(conn: Option<&Connection>, action: Action) -> Reply {
-    match action {
-        Action::Preview {
-            ticket,
-            player_id,
-            lines,
-        } => Reply::Preview {
-            ticket,
-            result: preview(conn, &player_id, lines),
-        },
-        Action::CheckPicture { url } => {
-            let result = match owner(conn) {
-                Some(conn) => call_text(conn, "CheckImageUrl", (url.clone(),), LIST_TIMEOUT * 2)
-                    .map_err(|e| e.message())
-                    .and_then(|json| read(&json)),
-                None => Err("The link cannot be checked while mprisence is off.".to_string()),
-            };
-            Reply::Picture { url, result }
-        }
+    let Action::Preview {
+        ticket,
+        player_id,
+        lines,
+    } = action;
+    Reply::Preview {
+        ticket,
+        result: preview(conn, &player_id, lines),
     }
 }
 
