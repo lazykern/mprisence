@@ -11,7 +11,7 @@ use crate::controls::{self, Field, Mark};
 use crate::cover::{is_web_url, CoverCache};
 use crate::model::{ActivityInfo, UiAction};
 use crate::store::{key, Change};
-use crate::theme::{self, SPACE_4, SPACE_8};
+use crate::theme::{self, SPACE_12, SPACE_4, SPACE_8};
 
 /// Order and words of the cover sources.
 const SOURCES: [(&str, &str, &str, &[&str]); 3] = [
@@ -379,7 +379,6 @@ impl Editor<'_> {
             "Uploaded covers are public. Anyone with the link can open them.",
             &p,
         );
-        ui.add_space(SPACE_4);
         self.sources(ui);
         ui.add_space(SPACE_8);
         self.rows(
@@ -417,6 +416,7 @@ impl Editor<'_> {
                 continue;
             };
             let checked = on.contains(id);
+            let gap = std::mem::take(&mut ui.spacing_mut().item_spacing.y);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = SPACE_4;
                 if controls::check(ui, checked, writable, label, Some(label), &p) {
@@ -450,6 +450,9 @@ impl Editor<'_> {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.x = SPACE_8;
                     controls::hint(ui, about, &p);
+                    if !shown.is_empty() {
+                        ui.add_space(SPACE_8);
+                    }
                     for dotted in shown {
                         self.row(ui, &key(dotted));
                     }
@@ -458,6 +461,7 @@ impl Editor<'_> {
                     }
                 });
             });
+            ui.spacing_mut().item_spacing.y = gap;
             ui.add_space(SPACE_4);
         }
         let filtered: Vec<String> = next_order
@@ -532,7 +536,7 @@ impl Editor<'_> {
             }
         }
         ui.spacing_mut().item_spacing.y = gap;
-        ui.add_space(SPACE_8);
+        ui.add_space(SPACE_12);
         if let Some(setting) = catalog::lookup(&path) {
             self.rows.reset_button(ui, setting, &path, setting.label);
         }

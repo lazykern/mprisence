@@ -323,7 +323,7 @@ impl Editor<'_> {
             self.card.leave_line();
             return;
         }
-        ui.add_space(SPACE_8);
+        ui.add_space(SPACE_4);
         if every {
             let target = (line, None);
             if split.by_hand {
