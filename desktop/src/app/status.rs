@@ -28,6 +28,14 @@ const PART_GAP: f32 = 3.0;
 const HEADER_GAP: f32 = 9.0;
 pub(super) const CARD_GAP: f32 = 10.0;
 
+fn settings_label(id: &str) -> &'static str {
+    if id.starts_with("web:") {
+        "Website settings"
+    } else {
+        "Player settings"
+    }
+}
+
 impl View {
     pub(super) fn draw_stage(&mut self, ui: &mut Ui, wide: bool, now: Instant, p: &Palette) {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -92,11 +100,19 @@ impl View {
                 .allocate_exact_size(Vec2::new(card_width, HEADING_ROW), Sense::hover())
                 .0;
         }
-        if let Some(id) = shown {
-            slot.max.x = self.draw_settings_button(ui, slot, id, p) - SPACE_8;
-        }
+        // The picker is drawn first so the keyboard reaches it first, as it reads.
+        let button = shown.map(|id| (settings_label(&id), id));
         if picker {
-            self.draw_preview_picker(ui, slot, &activities, selected, p);
+            let mut room = slot;
+            if let Some((label, _)) = &button {
+                let font = theme::font_regular(14.0);
+                let text = ui.painter().layout_no_wrap(label.to_string(), font, p.ink);
+                room.max.x -= text.size().x + 22.0 + SPACE_8;
+            }
+            self.draw_preview_picker(ui, room, &activities, selected, p);
+        }
+        if let Some((_, id)) = button {
+            self.draw_settings_button(ui, slot, id, p);
         }
         ui.add_space(SPACE_8);
 
@@ -136,13 +152,9 @@ impl View {
         }
     }
 
-    /// The way to the shown player's own page. Returns where the button starts.
-    fn draw_settings_button(&mut self, ui: &mut Ui, slot: Rect, id: String, p: &Palette) -> f32 {
-        let label = if id.starts_with("web:") {
-            "Website settings"
-        } else {
-            "Player settings"
-        };
+    /// The way to the shown player's own page.
+    fn draw_settings_button(&mut self, ui: &mut Ui, slot: Rect, id: String, p: &Palette) {
+        let label = settings_label(&id);
         let mut side = ui.new_child(
             UiBuilder::new()
                 .max_rect(slot)
@@ -153,7 +165,6 @@ impl View {
         if response.clicked() {
             self.asked = Some(Asked::Settings(id));
         }
-        response.rect.left()
     }
 
     fn draw_preview_picker(

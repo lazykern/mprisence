@@ -59,7 +59,22 @@ pub fn segments(ui: &mut Ui, options: &[(&str, &str)], on: usize, p: &Palette) -
     let mut picked = None;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
-        let room = ui.available_width() / options.len() as f32 - 2.0;
+        // Labels are cut only when all of them together do not fit.
+        let natural: f32 = options
+            .iter()
+            .map(|(label, _)| {
+                let font = theme::font_regular(14.0);
+                let text = ui
+                    .painter()
+                    .layout_no_wrap((*label).to_owned(), font, p.ink);
+                text.size().x + 24.0
+            })
+            .sum();
+        let room = if natural <= ui.available_width() {
+            f32::INFINITY
+        } else {
+            ui.available_width() / options.len() as f32 - 2.0
+        };
         for (i, (label, name)) in options.iter().enumerate() {
             let chosen = on == i;
             let font = theme::font_regular(14.0);

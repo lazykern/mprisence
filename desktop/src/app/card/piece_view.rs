@@ -4,7 +4,7 @@ use egui::{Id, Key, Modifiers, RichText, Role, Ui, Vec2, WidgetInfo};
 
 use super::lines;
 use super::pieces::{self, At, Op, Piece, When};
-use super::text::probe;
+use super::text::{probe, stored};
 use super::{Editor, Picker, Step, Target};
 use crate::bidi::reorder_for_display;
 use crate::controls::{self, Field};
@@ -166,6 +166,10 @@ impl Editor<'_> {
     fn edit(&mut self, target: &Target, list: Vec<Piece>, typed: bool) {
         let text = pieces::write(&list);
         self.card.pieces = Some((target.clone(), text.clone(), list));
+        if typed {
+            let over = stored(&self.whole(target.0), target);
+            self.card.typed.insert(target.clone(), over);
+        }
         if typed || self.card.problem(&text).is_some() {
             self.card.drafts.insert(target.clone(), text);
         } else {
@@ -317,7 +321,7 @@ impl Editor<'_> {
     fn leave_typing(&mut self, ui: &Ui, target: &Target) {
         let left = std::mem::take(&mut self.card.left_field)
             && !ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
-        if !left || self.rows.readonly() {
+        if !left || self.rows.readonly() || !self.card.typed.contains_key(target) {
             return;
         }
         let whole = self.whole(target.0);

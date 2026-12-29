@@ -74,6 +74,11 @@ impl PlayersPage {
         };
     }
 
+    pub fn close_editors(&mut self) {
+        self.field = None;
+        self.editor = None;
+    }
+
     pub fn open_every(&mut self, website: bool) {
         self.leave();
         self.sub = Sub::Source {

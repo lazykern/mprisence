@@ -254,6 +254,7 @@ impl Editor<'_> {
         }
         let whole = compose(&self.whole(target.0), target, text);
         self.card.drafts.remove(target);
+        self.card.typed.remove(target);
         self.write(
             vec![(target.0, whole)],
             format!("{} changed", target.0.label()),

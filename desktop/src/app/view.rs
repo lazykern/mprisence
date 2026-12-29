@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use egui::{
-    Align, Align2, CentralPanel, CornerRadius, Frame, Id, Key, Layout, Margin, Modifiers, Panel,
-    Pos2, Rect, Response, RichText, Role, ScrollArea, Sense, TextEdit, Ui, UiBuilder, Vec2,
+    Align, Align2, CentralPanel, Context, CornerRadius, Frame, Id, Key, Layout, Margin, Modifiers,
+    Panel, Pos2, Rect, Response, RichText, Role, ScrollArea, Sense, TextEdit, Ui, UiBuilder, Vec2,
 };
 
 use super::card::{CardEditor, Part};
@@ -22,6 +22,24 @@ const WIDE_FROM: f32 = 820.0;
 /// From this height a narrow window keeps the preview above an inner page.
 const PIN_PREVIEW_FROM: f32 = 560.0;
 const STAGE_WIDE: f32 = 350.0;
+
+fn search_id() -> Id {
+    Id::unique("search")
+}
+
+/// Gives the keyboard to the first control drawn after this.
+fn focus_what_follows(ui: &mut Ui) {
+    let id = Id::unique("focus_anchor");
+    ui.memory_mut(|m| {
+        m.request_focus(id);
+        m.move_focus(egui::FocusDirection::Next);
+    });
+    ui.interact(
+        Rect::from_min_size(ui.cursor().min, Vec2::ZERO),
+        id,
+        Sense::focusable_noninteractive(),
+    );
+}
 
 pub struct View {
     pub snapshot: AppSnapshot,
@@ -120,6 +138,8 @@ impl View {
     pub fn show(&mut self, ui: &mut Ui, now: Instant) -> Vec<UiAction> {
         let mut actions = Vec::new();
         let ctx = ui.ctx().clone();
+        // An open menu takes Escape for itself.
+        let menu_open = egui::Popup::is_any_open(&ctx);
         let palette = theme::apply_theme(&ctx, self.snapshot.theme);
         // This ui was made before the theme was set, and its panels copy its style.
         ui.set_style(ctx.global_style());
@@ -149,6 +169,11 @@ impl View {
 
         crate::icons::set_players(ui.ctx(), &self.snapshot.icons);
         self.forms.observe_mode(&self.snapshot);
+        if self.forms.observe_file(&self.snapshot) {
+            self.card.restored();
+            self.card.picture = None;
+            self.players.close_editors();
+        }
         self.request_preview(&mut actions);
         self.draw_notices(ui, edge, &palette, &mut actions);
 
@@ -222,6 +247,9 @@ impl View {
             });
 
         self.open_asked(&mut actions);
+        if !menu_open {
+            self.close_search_on_escape(&ctx, &mut actions);
+        }
         actions
     }
 
@@ -336,13 +364,15 @@ impl View {
         p: &Palette,
         actions: &mut Vec<UiAction>,
     ) {
-        let id = Id::unique("search");
+        let id = search_id();
         if self.search.open && controls::mark_button(ui, Mark::Remove, "Close search", true, p) {
             self.leave_page(p, actions);
             self.search.close();
             ui.memory_mut(|m| m.surrender_focus(id));
         }
         let wanted = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F));
+        let down = ui.memory(|m| m.has_focus(id))
+            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown));
         let hint = if narrow && !self.search.open {
             "Search"
         } else {
@@ -370,15 +400,25 @@ impl View {
         if wanted {
             field.request_focus();
         }
-        if (field.gained_focus() || field.changed()) && !self.search.open {
+        // Focus alone leaves the page as it is, so the keyboard can pass through.
+        if (wanted || down || field.clicked() || field.changed()) && !self.search.open {
             self.leave_page(p, actions);
             self.search.open = true;
             actions.push(UiAction::ReadStartup);
         }
-        if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
-            self.leave_page(p, actions);
-            self.search.close();
+        self.search.enter_results |= down;
+    }
+
+    /// Runs after the page, so a field among the results drops its text first.
+    fn close_search_on_escape(&mut self, ctx: &Context, actions: &mut Vec<UiAction>) {
+        if !self.search.open || !ctx.input(|i| i.key_pressed(Key::Escape)) {
+            return;
         }
+        let palette = Palette::for_scheme(self.snapshot.theme);
+        self.leave_page(&palette, actions);
+        self.search.close();
+        ctx.memory_mut(|m| m.request_focus(search_id()));
+        ctx.request_repaint();
     }
 
     pub fn restored(&mut self, result: Result<String, String>, can_undo: bool) {
@@ -504,7 +544,7 @@ impl View {
             .id_salt(salt)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let top = if headed { 0 } else { SPACE_12 as i8 };
+                let top = if headed { 3 } else { SPACE_12 as i8 };
                 let margin = Margin {
                     left: side,
                     right: side,
@@ -514,6 +554,9 @@ impl View {
                 Frame::new().inner_margin(margin).show(ui, |ui| {
                     if narrow && !pinned {
                         self.draw_player_preview(ui, p);
+                    }
+                    if std::mem::take(&mut self.search.enter_results) {
+                        focus_what_follows(ui);
                     }
                     let mut rows = Rows {
                         forms: &mut self.forms,

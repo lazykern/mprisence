@@ -941,3 +941,29 @@ fn the_page_head_stays_while_the_settings_scroll() {
     assert_eq!(at(&page, Role::Button, "Back to Players"), head);
     assert!(at(&page, Role::CheckBox, "Show this player") < first);
 }
+
+#[test]
+fn the_filters_keep_their_words_at_every_width() {
+    for width in [440.0, 480.0, 700.0, 1000.0] {
+        let page = page_sized(OWN, many(), width);
+        let mut whole = Vec::new();
+        for shape in &page.harness.output().shapes {
+            if let egui::Shape::Text(text) = &shape.shape {
+                if !text.galley.elided {
+                    whole.push(text.galley.text().to_string());
+                }
+            }
+        }
+        for word in ["All", "Shown", "Hidden", "Add a player or website"] {
+            assert!(whole.iter().any(|t| t == word), "{word} at {width}");
+        }
+        let rect = |name| {
+            page.harness
+                .get_by_role_and_label(Role::Button, name)
+                .rect()
+        };
+        let add = rect("Add a player or website");
+        assert!(!add.intersects(rect("Only hidden players")), "at {width}");
+        assert!(add.right() <= width, "at {width}");
+    }
+}

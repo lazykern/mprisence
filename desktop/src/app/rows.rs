@@ -52,7 +52,7 @@ pub fn label_width(ui: &Ui) -> f32 {
 
 impl Rows<'_> {
     pub fn readonly(&self) -> bool {
-        !self.snapshot.config.writable || self.snapshot.config.unreadable()
+        self.snapshot.config.readonly()
     }
 
     fn needs_met(&self, settings: &Settings, needs: Needs, path: &[String]) -> bool {
@@ -396,11 +396,17 @@ impl Rows<'_> {
         );
         if edited.changed {
             self.forms.drafts.insert(path.to_vec(), text.clone());
+            if let Some(settings) = self.snapshot.settings.as_ref() {
+                self.forms.typed(settings, path);
+            }
         }
         if edited.escaped {
             self.forms.drafts.remove(path);
             self.forms.errors.remove(path);
-        } else if edited.response.lost_focus() && self.forms.drafts.contains_key(path) {
+        } else if edited.response.lost_focus()
+            && self.forms.drafts.contains_key(path)
+            && (self.forms.may_save(path) || edited.entered)
+        {
             self.commit_number(path, &text, scale, min, max);
         }
     }
@@ -410,6 +416,9 @@ impl Rows<'_> {
     pub fn commit_numbers(&mut self) {
         let typed: Vec<_> = self.forms.drafts.clone().into_iter().collect();
         for (path, text) in typed {
+            if !self.forms.may_save(&path) {
+                continue;
+            }
             let Some((scale, min, max)) = crate::catalog::lookup(&path).and_then(number_limits)
             else {
                 continue;
@@ -429,7 +438,7 @@ impl Rows<'_> {
         let Some(settings) = self.snapshot.settings.as_ref() else {
             return;
         };
-        if self.forms.is_sending(path) {
+        if self.readonly() || self.forms.is_sending(path) {
             return;
         }
         let now = self.forms.value(settings, path).as_u64();

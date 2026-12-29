@@ -1187,3 +1187,18 @@ fn a_part_clicked_on_the_players_page_preview_opens_on_status() {
     assert!(harness.state().tab == Tab::Status);
     harness.get_by_role_and_label(Role::CheckBox, "Show the time");
 }
+
+#[test]
+fn text_typed_in_a_piece_does_not_overwrite_a_change_on_disk() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Pieces");
+    page.button("Add text");
+    page.type_into("Text", " live");
+    let changed = page.file().replace("{{{title}}}text", "{{{title}}}disk");
+    std::fs::write(&page.config, &changed).unwrap();
+    page.harness.state_mut().snapshot.settings = Some(read_file(&page.config).unwrap());
+    page.settle();
+    page.harness.key_press(Key::Tab);
+    page.settle();
+    assert_eq!(page.file(), changed);
+}
