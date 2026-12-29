@@ -25,8 +25,6 @@ pub struct AddForm {
     address: String,
     pattern: patterns::Editor,
     error: Option<(At, String)>,
-    /// The entry that already covers what was typed.
-    known: Option<(String, String)>,
     sending: bool,
     /// The name that went with the last request.
     pub(super) sent: String,
@@ -40,7 +38,6 @@ impl Default for AddForm {
             address: String::new(),
             pattern: patterns::blank(),
             error: None,
-            known: None,
             sending: false,
             sent: String::new(),
         }
@@ -87,7 +84,6 @@ fn submit(page: &mut PlayersPage, rows: &mut Rows, all: &[Source]) {
         return;
     };
     form.error = None;
-    form.known = None;
     let target = match form.target() {
         Ok(target) => target,
         Err(reason) => {
@@ -104,8 +100,7 @@ fn submit(page: &mut PlayersPage, rows: &mut Rows, all: &[Source]) {
             .find(|s| s.key().is_some())
     });
     if let Some(found) = covered {
-        form.known = Some((found.id.clone(), found.label.clone()));
-        form.error = Some((At::Target, format!("{} already covers this.", found.label)));
+        page.already(&found.id, &found.label, rows.forms);
         return;
     }
     let name = form.chosen_name();
@@ -189,7 +184,6 @@ pub fn show(ui: &mut Ui, page: &mut PlayersPage, rows: &mut Rows) {
     ui.add_space(SPACE_8);
     let can = !rows.readonly();
     let mut entered = false;
-    let mut open = None;
     let placeholder = if form.name.trim().is_empty() {
         form.chosen_name()
     } else {
@@ -236,7 +230,6 @@ pub fn show(ui: &mut Ui, page: &mut PlayersPage, rows: &mut Rows) {
             entered |= edited.entered;
             if edited.changed {
                 form.error = None;
-                form.known = None;
             }
         } else {
             entered |= patterns::inputs(ui, rows, &mut page.tests, &mut form.pattern, false, can);
@@ -244,20 +237,12 @@ pub fn show(ui: &mut Ui, page: &mut PlayersPage, rows: &mut Rows) {
         if let Some((At::Target, error)) = &form.error {
             widgets::warning(ui, error, &p);
         }
-        if let Some((id, label)) = &form.known {
-            let name = format!("Open {label}");
-            if controls::button(ui, &name, &name, true, &p) {
-                open = Some(id.clone());
-            }
-        }
     });
     ui.add_space(SPACE_4);
     let ready = can && !form.sending;
     let pressed = controls::primary(ui, "Add", "Add", ready, &p);
     ui.add_space(SPACE_12);
-    if let Some(id) = open {
-        page.open_settings(&id);
-    } else if (pressed || entered) && ready {
+    if (pressed || entered) && ready {
         submit(page, rows, &all);
     }
 }

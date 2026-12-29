@@ -15,6 +15,7 @@ use egui::Ui;
 use crate::app::forms::{Forms, Saved, Undo};
 use crate::app::rows::Rows;
 use crate::cover::CoverCache;
+use crate::model::AppSnapshot;
 use crate::model::UiAction;
 use crate::store::{key, Change};
 
@@ -181,7 +182,7 @@ impl PlayersPage {
         );
     }
 
-    pub fn answered(&mut self, reply: Reply, forms: &mut Forms) {
+    pub fn answered(&mut self, reply: Reply, forms: &mut Forms, snapshot: &AppSnapshot) {
         match reply {
             Reply::Picture { url, result } => {
                 if let Some(field) = self.field.as_mut() {
@@ -214,7 +215,11 @@ impl PlayersPage {
             },
             Reply::Added(result) => match result {
                 Ok(_) if !matches!(self.sub, Sub::Add(_)) => {}
-                Ok(added) if added.already_exists => self.open_settings(&added.id),
+                Ok(added) if added.already_exists => {
+                    let label = sources::find(snapshot, &added.id)
+                        .map_or_else(|| added.id.clone(), |s| s.label);
+                    self.already(&added.id, &label, forms);
+                }
                 Ok(added) => {
                     let label = match &self.sub {
                         Sub::Add(form) => Some(form.sent.clone()),
@@ -278,6 +283,15 @@ impl PlayersPage {
                 Err(err) => self.error = Some(err),
             },
         }
+    }
+
+    /// Opens what was asked to be added and says it is there.
+    fn already(&mut self, id: &str, label: &str, forms: &mut Forms) {
+        self.open_settings(id);
+        forms.saved = Some(Saved {
+            text: format!("{label} is already added"),
+            undo: Undo::None,
+        });
     }
 
     /// Something was just added or turned on, so its short setup form opens.

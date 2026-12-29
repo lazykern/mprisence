@@ -446,6 +446,15 @@ pub fn draw_player_icon(ui: &Ui, rect: Rect, player_id: &str, name: &str) {
     }
 }
 
+/// The letter that stands for a name. Thai writes some vowels before the consonant
+/// they follow, so those are passed over.
+fn initial(name: &str, key: &str) -> char {
+    name.chars()
+        .chain(key.chars())
+        .find(|c| c.is_alphanumeric() && !('\u{e40}'..='\u{e44}').contains(c))
+        .unwrap_or('?')
+}
+
 pub fn draw_letter_tile(ui: &Ui, rect: Rect, player_id: &str, name: &str) {
     let p = Palette::for_scheme(if ui.visuals().dark_mode {
         ColorScheme::Dark
@@ -457,11 +466,7 @@ pub fn draw_letter_tile(ui: &Ui, rect: Rect, player_id: &str, name: &str) {
     painter.rect_filled(rect, rounding, p.fill);
     painter.rect_stroke(rect, rounding, Stroke::new(1.0, p.line), StrokeKind::Inside);
     let key = player_id.rsplit(':').next().unwrap_or(player_id);
-    let initial = name
-        .chars()
-        .chain(key.chars())
-        .find(|c| c.is_alphanumeric())
-        .unwrap_or('?');
+    let initial = initial(name, key);
     painter.text(
         rect.center(),
         Align2::CENTER_CENTER,
@@ -469,4 +474,24 @@ pub fn draw_letter_tile(ui: &Ui, rect: Rect, player_id: &str, name: &str) {
         font_semibold(ui.ctx(), rect.width() * 0.50),
         p.ink,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::initial;
+
+    #[test]
+    fn a_thai_name_is_stood_for_by_its_consonant() {
+        for (name, letter) in [
+            ("เพลง", 'พ'),
+            ("แมว", 'ม'),
+            ("โน้ต", 'น'),
+            ("ใจ", 'จ'),
+            ("ไทย", 'ท'),
+        ] {
+            assert_eq!(initial(name, "x"), letter, "{name}");
+        }
+        assert_eq!(initial("Amberol", "x"), 'A');
+        assert_eq!(initial("เ", "key"), 'k');
+    }
 }
