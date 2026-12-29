@@ -377,6 +377,15 @@ fn a_bundled_website_link_needs_no_request_in_a_row() {
 }
 
 #[test]
+fn a_context_that_installs_nothing_has_no_theme_and_no_link() {
+    let icons = Icons::of(&Context::default());
+    for id in ["player:vlc", "player:spotify"] {
+        let link = player(id, "VLC", "https://example.com/a.png");
+        assert_eq!(colour(&icons, link), None);
+    }
+}
+
+#[test]
 fn the_settings_say_which_link_the_user_changed() {
     let path = std::env::temp_dir().join(format!("mprisence-own-{}.toml", std::process::id()));
     std::fs::write(

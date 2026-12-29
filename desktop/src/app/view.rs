@@ -69,7 +69,7 @@ impl View {
         Self {
             snapshot,
             selected_player: None,
-            cover_cache: CoverCache::default(),
+            cover_cache: CoverCache::with_loader(std::sync::Arc::new(|_| None)),
             tab: Tab::default(),
             search: Search::default(),
             forms: Forms::default(),

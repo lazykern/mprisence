@@ -321,13 +321,17 @@ fn through_service() -> Fetch {
     Arc::new(|link| fetch_through_service(&Connection::new_session().ok()?, link))
 }
 
-impl Default for Icons {
-    fn default() -> Self {
+impl Icons {
+    /// The icons of this computer's theme, and links loaded by the service.
+    pub fn desktop() -> Self {
         Self::new(Sources::from_env, through_service())
     }
-}
 
-impl Icons {
+    /// Built-in icons only.
+    fn quiet() -> Self {
+        Self::new(Sources::default, Arc::new(|_| None))
+    }
+
     /// `sources` is read on the worker thread.
     pub fn new(sources: impl FnOnce() -> Sources + Send + 'static, fetch: Fetch) -> Self {
         let (jobs, job_queue) = mpsc::channel();
@@ -366,7 +370,7 @@ impl Icons {
         if let Some(icons) = ctx.data(|d| d.get_temp::<Self>(store_id())) {
             return icons;
         }
-        let icons = Self::default();
+        let icons = Self::quiet();
         icons.clone().install(ctx);
         icons
     }

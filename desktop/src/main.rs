@@ -144,6 +144,7 @@ fn main() -> eframe::Result<()> {
                     unsafe { activation::Raiser::new(display.as_raw(), window.as_raw()) };
             }
             let mut desktop = app::DesktopApp::new(&cc.egui_ctx, instance_guard, message);
+            desktop.use_desktop_pictures(&cc.egui_ctx);
             let raiser = raiser.clone();
             desktop.on_close(move || *raiser.lock().unwrap() = None);
             Ok(Box::new(desktop))

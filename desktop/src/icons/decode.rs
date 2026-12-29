@@ -37,25 +37,34 @@ pub fn picture(bytes: &[u8], px: u32, square: bool) -> Option<ColorImage> {
 }
 
 /// A website icon as a row shows it. The pictures are a logo on a black square
-/// made for Discord's round badge, so the margin is cut and the corners rounded.
+/// made for Discord's round badge, so the margin is cut. A disc is cut to a
+/// circle and any other logo keeps a square with rounded corners.
 pub fn filled_tile(bytes: &[u8], px: u32) -> Option<ColorImage> {
     let img = image::load_from_memory(bytes).ok()?.to_rgba8();
     let (width, height) = img.dimensions();
-    let margin = img
-        .enumerate_pixels()
-        .filter(|(_, _, p)| p[3] > 0 && p.0[..3].iter().any(|c| *c > 32))
-        .map(|(x, y, _)| x.min(y).min(width - 1 - x).min(height - 1 - y))
-        .min()?;
-    let cut = image::imageops::crop_imm(
-        &img,
-        margin,
-        margin,
-        width - 2 * margin,
-        height - 2 * margin,
-    );
-    let mut tile = image::imageops::resize(&*cut, px, px, FilterType::Lanczos3);
-    // The same rounding as the letter tile.
-    let radius = px as f32 * 0.23;
+    let [mut left, mut top, mut right, mut bottom] = [width, height, 0, 0];
+    for (x, y, _) in img.enumerate_pixels().filter(|(_, _, p)| is_logo(p)) {
+        [left, top] = [left.min(x), top.min(y)];
+        [right, bottom] = [right.max(x + 1), bottom.max(y + 1)];
+    }
+    if right == 0 {
+        return None;
+    }
+    let disc = is_disc(&img, [left, top, right, bottom]);
+    let cut = if disc {
+        // A disc may sit a pixel off the middle, so it is cut by its own edges.
+        let side = (right - left).min(bottom - top);
+        let mut cut = image::imageops::crop_imm(&img, left, top, side, side).to_image();
+        bleed_disc(&mut cut);
+        cut
+    } else {
+        let margin = left.min(top).min(width - right).min(height - bottom);
+        let [width, height] = [width, height].map(|side| side - 2 * margin);
+        image::imageops::crop_imm(&img, margin, margin, width, height).to_image()
+    };
+    let mut tile = image::imageops::resize(&cut, px, px, FilterType::Lanczos3);
+    // A disc gets a circle, any other logo the rounding of the letter tile.
+    let radius = px as f32 * if disc { 0.5 } else { 0.23 };
     for (x, y, pixel) in tile.enumerate_pixels_mut() {
         let past = |at: u32| {
             let at = at as f32 + 0.5;
@@ -68,6 +77,45 @@ pub fn filled_tile(bytes: &[u8], px: u32) -> Option<ColorImage> {
         [px as usize; 2],
         tile.as_raw(),
     ))
+}
+
+fn is_logo(pixel: &image::Rgba<u8>) -> bool {
+    pixel[3] > 0 && pixel.0[..3].iter().any(|c| *c > 32)
+}
+
+/// Whether the logo, within its own edges, is a full disc: as wide as it is
+/// high, nothing outside the circle and an unbroken edge all the way round.
+fn is_disc(img: &image::RgbaImage, [left, top, right, bottom]: [u32; 4]) -> bool {
+    let [width, height] = [right - left, bottom - top].map(|side| side as f32);
+    let (centre_x, centre_y) = (left as f32 + width / 2.0, top as f32 + height / 2.0);
+    let radius = width.min(height) / 2.0;
+    let inside = img.enumerate_pixels().all(|(x, y, pixel)| {
+        !is_logo(pixel)
+            || (x as f32 + 0.5 - centre_x).hypot(y as f32 + 0.5 - centre_y) <= radius + 1.0
+    });
+    (width - height).abs() <= 2.0
+        && inside
+        && (0..360).all(|degrees| {
+            let (sin, cos) = (degrees as f32).to_radians().sin_cos();
+            let at = |centre: f32, part: f32| (centre + part * (radius - 2.0)) as u32;
+            is_logo(img.get_pixel(at(centre_x, cos), at(centre_y, sin)))
+        })
+}
+
+/// Carries the disc's own colour outwards over its edge, which is blended with
+/// black and would leave a dark rim around the circle.
+fn bleed_disc(img: &mut image::RgbaImage) {
+    let centre = img.width() as f32 / 2.0;
+    let solid = centre - 1.5;
+    let source = img.clone();
+    for (x, y, pixel) in img.enumerate_pixels_mut() {
+        let (dx, dy) = (x as f32 + 0.5 - centre, y as f32 + 0.5 - centre);
+        let distance = dx.hypot(dy);
+        if distance > solid {
+            let at = |part: f32| (centre + part * solid / distance) as u32;
+            *pixel = *source.get_pixel(at(dx), at(dy));
+        }
+    }
 }
 
 fn raster(bytes: &[u8], px: u32, square: bool) -> Option<ColorImage> {
@@ -173,6 +221,55 @@ mod tests {
         assert_eq!(tile[(2, 30)], egui::Color32::RED);
         assert_eq!(tile[(30, 3)], egui::Color32::BLACK);
         assert_eq!(tile[(0, 0)], egui::Color32::TRANSPARENT);
+    }
+
+    #[test]
+    fn a_disc_is_cut_to_a_circle_and_a_square_logo_is_not() {
+        let tile = |lit: fn(f32, f32) -> bool| {
+            let badge = image::RgbaImage::from_fn(100, 100, |x, y| {
+                let red = lit(x as f32 - 49.5, y as f32 - 49.5);
+                image::Rgba([if red { 255 } else { 0 }, 0, 0, 255])
+            });
+            let mut bytes = Vec::new();
+            badge
+                .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+                .unwrap();
+            filled_tile(&bytes, 60).unwrap()
+        };
+        // A dark mark inside the disc leaves it a disc.
+        let disc = tile(|x, y| x.hypot(y) <= 30.0 && !(x.abs() < 15.0 && y.abs() < 3.0));
+        assert_eq!(disc[(5, 5)], egui::Color32::TRANSPARENT);
+        assert_eq!(disc[(30, 3)], egui::Color32::RED);
+        let square = tile(|x, y| x.abs() <= 30.0 && y.abs() <= 30.0);
+        assert_eq!(square[(5, 5)], egui::Color32::RED);
+    }
+
+    #[test]
+    fn the_shipped_discs_are_told_from_the_other_logos() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/icons/web-player");
+        let mut discs: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| {
+                let path = entry.unwrap().path();
+                let tile = filled_tile(&std::fs::read(&path).unwrap(), 64)?;
+                (tile[(6, 6)] == egui::Color32::TRANSPARENT)
+                    .then(|| path.file_stem().unwrap().to_string_lossy().into_owned())
+            })
+            .collect();
+        discs.sort();
+        assert_eq!(
+            discs,
+            [
+                "amazon-music",
+                "apple-music",
+                "apple-podcasts",
+                "pocket-casts",
+                "podurama",
+                "soundcloud",
+                "spotify",
+                "youtube-music",
+            ]
+        );
     }
 
     #[test]

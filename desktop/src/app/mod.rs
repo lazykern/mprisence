@@ -17,6 +17,8 @@ use self::forms::{Saved, Undo};
 use dbus::blocking::Connection;
 use egui::{Context, Ui};
 
+use crate::cover::CoverCache;
+use crate::icons::Icons;
 use crate::ipc::{BackendClient, BackendCommand, BackendEvent};
 use crate::model::{
     AppSnapshot, ColorScheme, PowerTransition, ServiceConnection, UiAction, EXTENSION_URL,
@@ -85,6 +87,13 @@ impl DesktopApp {
             instance,
             last_tick: Instant::now(),
         }
+    }
+
+    /// Reads this computer's icon theme and asks the service for web pictures.
+    /// Without it only the built-in icons show, which is what UI tests want.
+    pub fn use_desktop_pictures(&mut self, ctx: &Context) {
+        Icons::desktop().install(ctx);
+        self.view.cover_cache = CoverCache::default();
     }
 
     pub fn on_close(&mut self, close: impl FnMut() + 'static) {
