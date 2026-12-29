@@ -1493,7 +1493,7 @@ impl Presence {
             return Ok(());
         };
 
-        if !player_config.allow_streaming && track_url_ref.is_some_and(utils::is_streaming_url) {
+        if player_config.blocks_streaming(track_url_ref) {
             self.artwork.job = None;
             discord_client.lock().clear_pending();
             info!(

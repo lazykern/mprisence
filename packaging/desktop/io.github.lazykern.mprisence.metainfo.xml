@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.lazykern.mprisence</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>mprisence</name>
+  <summary>Show the media you are playing on Discord</summary>
+  <developer id="io.github.lazykern">
+    <name>Phusit Somboonyingsuk</name>
+  </developer>
+  <description>
+    <p>mprisence shows what your media players are playing as Discord Rich Presence. This window shows what is being sent and lets you choose which players appear.</p>
+  </description>
+  <launchable type="desktop-id">io.github.lazykern.mprisence.desktop</launchable>
+  <url type="homepage">https://github.com/lazykern/mprisence</url>
+  <url type="bugtracker">https://github.com/lazykern/mprisence/issues</url>
+  <provides>
+    <binary>mprisence-desktop</binary>
+  </provides>
+  <content_rating type="oars-1.1"/>
+</component>

@@ -849,6 +849,44 @@ def main():
                 assert shown_res["key"] == "custom_app" and shown_res["id"] == "player:custom_app"
                 assert {it["id"]: it for it in call_json(p, "GetPlayers")["players"]}["player:custom_app"]["shown"] is False
 
+                # A web address is reported as blocked until streaming is allowed
+                stream = FakePlayer("streamapp", "Stream App", mainloop=glib_ml)
+                glib_conns.append(stream.conn)
+                md = dict(stream.props["Metadata"])
+                md["xesam:url"] = dbus.String("https://open.spotify.com/track/1")
+                stream.props["Metadata"] = dbus.Dictionary(md, signature="sv")
+                call_json(p, "AddPlayer", "Stream App", "player", "streamapp")
+                flag = dbus.Array(["player", "stream_app", "allow_streaming"], signature="s")
+                call_json(p, "SetSetting", flag, "false")
+
+                def stream_row():
+                    return {it["id"]: it for it in call_json(p, "GetPlayers")["players"]}["player:stream_app"]
+
+                row = stream_row()
+                assert row["running"] is True and row["blocked_option"] == "allow_streaming", row
+                assert row["blocked_reason"], row
+                call_json(p, "SetSetting", flag, "true")
+                row = stream_row()
+                assert row["blocked_option"] is None and row["blocked_reason"] is None, row
+                call_json(p, "SetSetting", flag, "false")
+                time.sleep(6.0)
+                while not changed.empty():
+                    changed.get_nowait()
+                md["xesam:url"] = dbus.String("file:///music/streamapp.flac")
+                stream.props["Metadata"] = dbus.Dictionary(md, signature="sv")
+                told = []
+                deadline = time.monotonic() + 8.0
+                while time.monotonic() < deadline and "players" not in told:
+                    try:
+                        told.append(changed.get(timeout=0.05))
+                    except queue.Empty:
+                        pass
+                assert "players" in told, f"no players signal when the block ended: {told}"
+                assert stream_row()["blocked_option"] is None, stream_row()
+                stream.close()
+                call_json(p, "RemoveEntry", "player", "stream_app")
+                print("PASS: streaming block reported while the track is a web address")
+
                 # Adding existing player changes nothing and reports which entry it is
                 before_dup = cfg_path.read_text()
                 dup = call_json(p, "AddPlayer", "Custom App Again", "player", "customapp")

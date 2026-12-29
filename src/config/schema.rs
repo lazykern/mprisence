@@ -2126,6 +2126,13 @@ fn default_player_status_display_type() -> StatusDisplayType {
     DEFAULT_PLAYER_STATUS_DISPLAY_TYPE
 }
 
+impl PlayerConfig {
+    /// Whether this player keeps the track at `url` off Discord.
+    pub fn blocks_streaming(&self, url: Option<&str>) -> bool {
+        !self.allow_streaming && url.is_some_and(crate::utils::is_streaming_url)
+    }
+}
+
 impl Default for PlayerConfig {
     fn default() -> PlayerConfig {
         PlayerConfig {

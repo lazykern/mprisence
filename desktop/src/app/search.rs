@@ -417,10 +417,7 @@ fn source_row(
             Some(row) => row.shown,
             None => settings.is_some_and(|s| rows.forms.value(s, &ignore) != true),
         };
-        let blocked = source
-            .row
-            .as_ref()
-            .is_some_and(|r| r.blocked_option.is_some());
+        let blocked = source.row.as_ref().is_some_and(PlayerRow::is_locked);
         let enabled = !rows.readonly() && !blocked;
         let name = format!("Show {} on Discord", source.label);
         if controls::check(ui, shown, enabled, &name, None, &p) {

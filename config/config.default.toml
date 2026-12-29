@@ -295,6 +295,7 @@ match_patterns = ["spotify"]
 name = "Spotify"
 ignore = true
 icon = "https://upload.wikimedia.org/wikipedia/commons/1/19/Spotify_logo_without_text.svg"
+allow_streaming = true
 
 [player.youtube_music]
 match_patterns = ["*youtube_music*"]

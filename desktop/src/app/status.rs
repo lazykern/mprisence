@@ -8,10 +8,12 @@ use egui::{
 use super::card::Part;
 use super::view::{View, HEADING_ROW};
 use crate::bidi::reorder_for_display;
+use crate::controls;
 use crate::cover::is_web_url;
 use crate::model::{
     activity_verb, format_duration, ActivityInfo, DiscordAnswer, PlayerRow, RowStatus, UiAction,
 };
+use crate::store::Change;
 use crate::theme::{self, Palette, SPACE_12, SPACE_4, SPACE_8};
 
 const CARD_MAX: f32 = 440.0;
@@ -108,7 +110,10 @@ impl View {
             }
             None => match self.example_activity() {
                 Some(act) => self.draw_discord_card(ui, card_width, &act, None, false, p),
-                None => draw_empty_card(ui, card_width, p),
+                None => {
+                    let (title, reason) = empty_card_words(&self.snapshot.open_players());
+                    draw_empty_card(ui, card_width, &title, reason, p);
+                }
             },
         }
     }
@@ -376,6 +381,47 @@ impl View {
         }
     }
 
+    /// The button at the end of a row with online music off. Returns its left edge.
+    fn draw_turn_on(
+        &mut self,
+        ui: &mut Ui,
+        row: Rect,
+        player: &PlayerRow,
+        p: &Palette,
+        actions: &mut Vec<UiAction>,
+    ) -> f32 {
+        let path = streaming_path(&player.id);
+        let ready = match &path {
+            Some(path) => self.snapshot.settings.is_some() && !self.forms.is_sending(path),
+            None => !self.snapshot.busy_players.contains(&player.id),
+        };
+        let enabled =
+            ready && self.snapshot.config.writable && self.snapshot.config.broken.is_none();
+        let mut slot = ui.new_child(
+            UiBuilder::new()
+                .max_rect(row)
+                .layout(Layout::right_to_left(Align::Center)),
+        );
+        let button = theme::action_button(&mut slot, "Turn on", false, false, enabled, p);
+        let name = format!("Turn on online music for {}", player.name);
+        controls::named(&slot, &button, &name);
+        self.mark(format!("row_turn_on:{}", player.id), button.rect);
+        if button.clicked() {
+            match (path, self.snapshot.settings.as_ref()) {
+                (Some(path), Some(settings)) => {
+                    let change = vec![Change::set(&path, true)];
+                    let text = "Online music turned on";
+                    actions.push(self.forms.submit(settings, change, text, true));
+                }
+                _ => actions.push(UiAction::TogglePlayer {
+                    id: player.id.clone(),
+                    shown: true,
+                }),
+            }
+        }
+        button.rect.left()
+    }
+
     fn draw_player_row(
         &mut self,
         ui: &mut Ui,
@@ -432,8 +478,12 @@ impl View {
             RowStatus::Refused(_) => "Discord refused it",
             RowStatus::NotAllowed => "Not on your allowed list",
             RowStatus::WebDisabled => "Website detection is off",
+            RowStatus::StreamingOff => "",
         };
         let mut text_right = row.right();
+        if status == RowStatus::StreamingOff {
+            text_right = self.draw_turn_on(ui, row, player, p, actions) - SPACE_12;
+        }
         if !status_text.is_empty() {
             let (color, font) = match &status {
                 RowStatus::New => (p.ink, theme::font_semibold(ui.ctx(), 13.0)),
@@ -462,7 +512,18 @@ impl View {
 
         let name_font = theme::font_regular(14.0);
         let title_font = theme::font_regular(13.0);
-        let title = player.title.as_deref().filter(|t| !t.trim().is_empty());
+        let failed = streaming_path(&player.id)
+            .and_then(|path| self.forms.errors.get(&path))
+            .cloned();
+        let title = match status {
+            RowStatus::StreamingOff => Some(failed.as_deref().unwrap_or(STREAMING_OFF)),
+            _ => player.title.as_deref().filter(|t| !t.trim().is_empty()),
+        };
+        let subtitle_color = match status {
+            RowStatus::StreamingOff if failed.is_some() => p.bad,
+            RowStatus::StreamingOff => p.ink,
+            _ => p.dim,
+        };
         let mut height = ui.fonts_mut(|f| f.row_height(&name_font));
         if title.is_some() {
             height += ui.fonts_mut(|f| f.row_height(&title_font));
@@ -490,8 +551,12 @@ impl View {
             let shown = reorder_for_display(title);
             column
                 .add(
-                    egui::Label::new(RichText::new(shown.as_ref()).font(title_font).color(p.dim))
-                        .truncate(),
+                    egui::Label::new(
+                        RichText::new(shown.as_ref())
+                            .font(title_font)
+                            .color(subtitle_color),
+                    )
+                    .truncate(),
                 )
                 .on_hover_text(shown.as_ref());
         }
@@ -513,6 +578,41 @@ impl View {
                 self.selected_player = Some(player.id.clone());
             }
         }
+    }
+}
+
+const STREAMING_OFF: &str = "Online music is off for this player";
+
+/// The setting that lets a configured player stream. A player without an entry
+/// of its own has none yet.
+fn streaming_path(id: &str) -> Option<Vec<String>> {
+    let name = id.strip_prefix("player:")?;
+    Some(
+        ["player", name, "allow_streaming"]
+            .map(String::from)
+            .to_vec(),
+    )
+}
+
+/// What the card says with nothing on Discord.
+fn empty_card_words(open: &[&PlayerRow]) -> (String, &'static str) {
+    let playing =
+        |p: &&&PlayerRow| p.shown && !p.is_locked() && p.state.as_deref() == Some("playing");
+    if let Some(player) = open.iter().filter(playing).find(|p| p.is_streaming_off()) {
+        return (
+            format!("{} is playing", player.name),
+            "Online music is off for this player.",
+        );
+    }
+    match open.iter().find(playing) {
+        Some(player) => (
+            format!("{} is playing", player.name),
+            "It is not on Discord yet.",
+        ),
+        None => (
+            "Nothing playing".into(),
+            "Play something in a ticked player to see it here.",
+        ),
     }
 }
 
@@ -538,17 +638,17 @@ fn paint_picture(ui: &Ui, texture: &TextureHandle, rect: Rect, tint: egui::Color
     );
 }
 
-fn draw_empty_card(ui: &mut Ui, card_width: f32, p: &Palette) {
+fn draw_empty_card(ui: &mut Ui, card_width: f32, title: &str, reason: &str, p: &Palette) {
     card_frame(p).show(ui, |ui| {
         ui.set_width(card_width - 2.0 * (SPACE_12 + 1.0));
         ui.spacing_mut().item_spacing = Vec2::new(0.0, SPACE_4);
         ui.label(
-            RichText::new("Nothing playing")
+            RichText::new(reorder_for_display(title).as_ref())
                 .font(theme::font_semibold(ui.ctx(), 15.0))
                 .color(p.dc_dimmed_ink),
         );
         ui.label(
-            RichText::new("Play something in a ticked player to see it here.")
+            RichText::new(reason)
                 .font(theme::font_regular(14.0))
                 .color(p.dc_dim),
         );
