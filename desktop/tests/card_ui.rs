@@ -1,7 +1,7 @@
 //! Editing from the card, driven the way a person would.
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -113,12 +113,30 @@ fn answer(harness: &mut Harness<'static, View>, actions: &Actions) {
     panic!("previews are asked for again and again");
 }
 
-fn settings_from(text: &str) -> (PathBuf, Settings) {
+/// A config file in its own folder, which goes with it and its lock.
+struct Scratch(PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.0.parent().unwrap());
+    }
+}
+
+fn settings_from(text: &str) -> (Scratch, Settings) {
     static FILES: AtomicUsize = AtomicUsize::new(0);
     let n = FILES.fetch_add(1, Ordering::Relaxed);
-    let path =
-        std::env::temp_dir().join(format!("mprisence-card-ui-{}-{n}.toml", std::process::id()));
-    std::fs::write(&path, text).unwrap();
+    let dir = std::env::temp_dir().join(format!("mprisence-card-ui-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = Scratch(dir.join("config.toml"));
+    std::fs::write(&*path, text).unwrap();
     let settings = read_file(&path).unwrap();
     (path, settings)
 }
@@ -127,13 +145,7 @@ fn settings_from(text: &str) -> (PathBuf, Settings) {
 struct Page {
     harness: Harness<'static, View>,
     actions: Actions,
-    config: PathBuf,
-}
-
-impl Drop for Page {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.config);
-    }
+    config: Scratch,
 }
 
 const FILE: &str = "# mine\n[template] # words\ndetails = \"{{{title}}}\" # first\nstate = \"{{{artist_display}}}\" # second\n";
@@ -190,7 +202,7 @@ impl Page {
     }
 
     fn file(&self) -> String {
-        std::fs::read_to_string(&self.config).unwrap()
+        std::fs::read_to_string(&*self.config).unwrap()
     }
 
     fn template(&self, key: &str) -> String {
@@ -231,7 +243,7 @@ impl Page {
 #[test]
 fn another_track_shows_on_the_card_until_the_line_is_left() {
     for width in [1000.0, 480.0] {
-        let (config, settings) = settings_from(FILE);
+        let (_, settings) = settings_from(FILE);
         let mut snap = playing();
         snap.settings = Some(settings);
         let (mut harness, actions) = harness(snap, width);
@@ -256,7 +268,6 @@ fn another_track_shows_on_the_card_until_the_line_is_left() {
         answer(&mut harness, &actions);
         assert!(harness.query_by_label("Example: Few details").is_none());
         assert!(harness.query_by_label("With other tracks").is_none());
-        let _ = std::fs::remove_file(&config);
     }
 }
 
@@ -278,7 +289,6 @@ fn a_mistake_in_a_file_that_still_reads_can_be_saved_over() {
         snap.config.broken = Some(BrokenConfig {
             message: "config.toml has a mistake in details".into(),
             line: Some(3),
-            snippet: None,
             editable,
         });
         let mut page = Page::with(snap, &file, Part::First);
@@ -319,6 +329,74 @@ fn a_separate_line_is_written_for_one_player_and_removed_again() {
     page.button("Use the line for every player");
     assert_eq!(page.template("state"), "{{{artist_display}}}");
     page.comments_kept();
+}
+
+#[test]
+fn a_line_that_cannot_be_split_is_never_written() {
+    for (text, said) in [
+        ("{{#if title}}", "Fix it before saving"),
+        ("{{nohelper title}}", "Fix it before saving"),
+        ("{{uper title}}", "Fix it before saving"),
+        (
+            "{{#if nope}}{{#if (regex_is_match pattern='(' on=title)}}{{/if}}{{/if}}",
+            "regular expression is not valid",
+        ),
+        ("{{{title}}} \\", "split by hand"),
+    ] {
+        let file = FILE.replace("{{{title}}}", &text.replace('\\', "\\\\"));
+        let mut page = Page::new(&file, Part::First);
+        page.button("Only VLC");
+        assert!(
+            page.harness
+                .query_by_label("Write a separate line")
+                .is_none(),
+            "{text}"
+        );
+        page.harness.get_by_label_contains(said);
+        assert_eq!(page.file(), file, "{text}");
+    }
+}
+
+#[test]
+fn the_video_switch_leaves_a_line_with_a_mistake_alone() {
+    for text in ["{{#if title}}", "{{uper title}}", "x \\"] {
+        let file = FILE.replace("{{{artist_display}}}", &text.replace('\\', "\\\\"));
+        let mut page = Page::new(&file, Part::First);
+        for _ in 0..3 {
+            page.click(Role::CheckBox, "Use show and episode for video files");
+        }
+        assert_eq!(page.file(), file, "{text}");
+    }
+}
+
+#[test]
+fn a_players_own_line_cannot_end_with_a_backslash() {
+    let mut page = Page::new(FILE, Part::Second);
+    page.button("Only VLC");
+    page.button("Write a separate line");
+    let before = page.file();
+    page.button("Code");
+    page.type_into("Second line code", "x \\");
+    page.harness
+        .get_by_label_contains("cannot end with a backslash");
+    page.button("Save");
+    assert_eq!(page.file(), before);
+}
+
+#[test]
+fn clicking_twice_for_a_separate_line_writes_it_once() {
+    let mut page = Page::new(FILE, Part::Second);
+    page.button("Only VLC");
+    let button = page
+        .harness
+        .get_by_role_and_label(Role::Button, "Write a separate line");
+    button.click();
+    button.click();
+    page.settle();
+    assert_eq!(
+        page.template("state"),
+        "{{#if (eq player_id \"player:vlc\")}}{{{artist_display}}}{{else}}{{{artist_display}}}{{/if}}"
+    );
 }
 
 #[test]
@@ -749,7 +827,7 @@ fn a_line_with_a_mistake_is_named_on_the_card_and_opens_on_its_code() {
         "{{#if (eq player_id \\\"player:strawberry\\\")}}{{#if (foo title)}}a{{/if}}{{/if}}",
     ] {
         let file = format!("[template]\nstate = \"{bad}\"\n");
-        let (config, settings) = settings_from(&file);
+        let (_, settings) = settings_from(&file);
         let mut snap = playing();
         snap.settings = Some(settings);
         let (mut harness, actions) = harness(snap, 700.0);
@@ -762,13 +840,12 @@ fn a_line_with_a_mistake_is_named_on_the_card_and_opens_on_its_code() {
         assert_eq!(part(&harness), Some(Part::Second));
         let code = harness.get_by_role_and_label(Role::MultilineTextInput, "Second line code");
         assert_eq!(code.accesskit_node().value(), Some(bad.replace('\\', "")));
-        std::fs::remove_file(config).unwrap();
     }
 }
 
 #[test]
 fn a_mistake_is_said_without_a_card_too() {
-    let (config, settings) = settings_from("[template]\nstate = \"{{#if\"\n");
+    let (_, settings) = settings_from("[template]\nstate = \"{{#if\"\n");
     let mut snap = playing();
     snap.settings = Some(settings);
     snap.connection = ServiceConnection::Stopped;
@@ -782,7 +859,6 @@ fn a_mistake_is_said_without_a_card_too() {
     answer(&mut harness, &actions);
     assert_eq!(part(&harness), Some(Part::Second));
     harness.get_by_role_and_label(Role::MultilineTextInput, "Second line code");
-    std::fs::remove_file(config).unwrap();
 }
 
 const LONG_NAME: &str =
@@ -833,7 +909,7 @@ fn assert_inside(harness: &Harness<'static, View>, width: f32, what: &str) {
 #[test]
 fn every_panel_fits_each_width_with_long_names() {
     let file = "[template]\ndetails = \"{{#if (eq player_id \\\"player:vlc\\\")}}{{{title}}}{{else}}{{{album}}}{{/if}}\"\n";
-    let (config, settings) = settings_from(file);
+    let (_, settings) = settings_from(file);
     for width in [480.0, 700.0, 1000.0] {
         for wanted in Part::ALL {
             let mut snap = long_names();
@@ -854,7 +930,6 @@ fn every_panel_fits_each_width_with_long_names() {
             }
         }
     }
-    std::fs::remove_file(config).unwrap();
 }
 
 #[test]
@@ -942,7 +1017,7 @@ fn a_separate_line_for_a_website_is_what_the_engine_shows_for_it() {
 
 #[test]
 fn the_panel_starts_at_one_left_edge() {
-    let (config, settings) = settings_from(PANELS);
+    let (_, settings) = settings_from(PANELS);
     for width in [480.0, 700.0, 1000.0] {
         for (part, names) in [
             (Part::First, &["Only VLC", "Ready-made"][..]),
@@ -973,7 +1048,6 @@ fn the_panel_starts_at_one_left_edge() {
             }
         }
     }
-    std::fs::remove_file(config).unwrap();
 }
 
 #[test]

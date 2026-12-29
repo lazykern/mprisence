@@ -672,11 +672,11 @@ impl View {
                             .font(theme::font_regular(14.0))
                             .color(p.ink),
                     );
-                    let detail = broken.snippet.as_ref().unwrap_or(&broken.message);
+                    let detail = broken.detail();
                     if !detail.is_empty() {
                         ui.label(
-                            RichText::new(detail)
-                                .font(egui::FontId::new(13.0, egui::FontFamily::Monospace))
+                            RichText::new(&detail)
+                                .font(theme::font_regular(13.0))
                                 .color(p.ink),
                         );
                     }

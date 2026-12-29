@@ -29,7 +29,7 @@ struct Page {
 
 impl Drop for Page {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.file);
+        let _ = std::fs::remove_dir_all(self.file.parent().unwrap());
     }
 }
 
@@ -40,8 +40,10 @@ fn settings_at(file: &std::path::Path) -> Settings {
 fn page_sized(text: &str, players: Vec<PlayerRow>, width: f32) -> Page {
     static FILES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = FILES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let name = format!("mprisence-players-ui-{}-{n}.toml", std::process::id());
-    let file = std::env::temp_dir().join(name);
+    let name = format!("mprisence-players-ui-{}-{n}", std::process::id());
+    let dir = std::env::temp_dir().join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("config.toml");
     std::fs::write(&file, text).unwrap();
     let running = !players.is_empty();
     let mut snap = AppSnapshot {

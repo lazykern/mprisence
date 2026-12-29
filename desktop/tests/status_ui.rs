@@ -230,7 +230,6 @@ fn broken() -> Option<BrokenConfig> {
         editable: false,
         message: "config.toml has a syntax error on line 14: x".into(),
         line: Some(14),
-        snippet: Some("14   show_icon = ture".into()),
     })
 }
 
@@ -250,7 +249,7 @@ fn broken_config_is_said_once_with_actions() {
         );
         assert!(harness.query_by_label_contains("needs a fix").is_none());
         assert!(harness.query_by_label_contains("Off.").is_none());
-        assert!(harness.query_by_label("14   show_icon = ture").is_some());
+        assert!(harness.query_by_label("Line 14: x").is_some());
         assert!(harness.query_by_label("Open file").is_some());
         assert!(harness.query_by_label("Check again").is_some());
         assert!(harness.query_by_label("Back up and use defaults").is_some());
