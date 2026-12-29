@@ -1,26 +1,15 @@
 use crate::{
     config::{
         get_config,
-        schema::{
-            ActivityType, PlayerConfig, PlayerConfigMatch, SourceRoute, StatusDisplayType,
-            WebPlayerConfig,
-        },
+        schema::{ActivityType, PlayerConfig, SourceRoute, StatusDisplayType, WebPlayerConfig},
     },
     error::Error,
-    player::{
-        canonical_player_bus_name, is_playerctld_no_active_error, select_winner_idx, PlayerFinder,
-        PlayerIdentifier,
-    },
+    player::listing::{discover_players, ListedPlayer},
     utils::{format_playback_status_icon, normalize_player_identity},
 };
 use clap::{Parser, Subcommand};
 use mpris::PlaybackStatus;
-use std::{
-    cmp::Ordering,
-    collections::{HashMap, HashSet},
-    env,
-    time::Duration,
-};
+use std::{cmp::Ordering, collections::HashSet, time::Duration};
 
 #[derive(Parser)]
 #[command(name = "mprisence")]
@@ -121,127 +110,20 @@ impl Command {
             Command::Players { command } => match command {
                 PlayersCommand::List { detailed } => {
                     let config = get_config();
-
-                    let mut finder = PlayerFinder::new()?;
-                    finder.set_player_timeout_ms(5000);
-
-                    let iter_players = finder.iter_players()?;
-                    let mut players = Vec::new();
-                    for player in iter_players {
-                        match player {
-                            Ok(player) => players.push(player),
-                            Err(err) if is_playerctld_no_active_error(err.client_error()) => {
-                                log::debug!("Skipping playerctld proxy without an active player");
-                            }
-                            Err(err) => eprintln!("Warning: {}", err),
-                        }
+                    let cfg = config.snapshot();
+                    let (entries, warnings) = discover_players(&cfg).map_err(Error::Autostart)?;
+                    for warning in warnings {
+                        eprintln!("Warning: {}", warning);
                     }
 
-                    if players.is_empty() {
+                    if entries.is_empty() {
                         println!("No MPRIS players found");
                         return Ok(());
                     }
 
-                    let mut entries = Vec::with_capacity(players.len());
-                    for mut player in players {
-                        player.set_dbus_timeout_ms(5000);
-                        let identity = player.identity().to_string();
-                        let player_bus_name = canonical_player_bus_name(player.bus_name());
-                        let id = normalize_player_identity(&identity);
-                        let status = player.get_playback_status().ok();
-
-                        let (title, artists, album, length, url) = match player.get_metadata() {
-                            Ok(metadata) => {
-                                let title = metadata.title().map(|value| value.to_string());
-                                let artists = metadata.artists().map(|values| {
-                                    values
-                                        .into_iter()
-                                        .map(|value| value.to_string())
-                                        .collect::<Vec<_>>()
-                                });
-                                let album = metadata.album_name().map(|value| value.to_string());
-                                let length = metadata
-                                    .length()
-                                    .map(|value| Duration::from_micros(value.as_micros() as u64));
-                                let url = metadata.url().map(|value| value.to_string());
-
-                                (title, artists, album, length, url)
-                            }
-                            Err(_) => (None, None, None, None, None),
-                        };
-
-                        // Resolve URL-aware config so the CLI reflects what
-                        // the runtime would actually push (web_player overrides
-                        // can fully replace the browser's player config).
-                        let resolution = config.resolve_source(
-                            &identity,
-                            &player_bus_name,
-                            url.as_deref(),
-                            title.as_deref(),
-                        );
-                        let allowed =
-                            config.is_source_allowed(&identity, &player_bus_name, &resolution);
-                        let web_player_match = resolution
-                            .web_player_key
-                            .as_ref()
-                            .and_then(|_| config.matched_web_player_for_url(url.as_deref()));
-
-                        entries.push(PlayerDisplay {
-                            id,
-                            player_bus_name,
-                            identity,
-                            status,
-                            title,
-                            artists,
-                            album,
-                            length,
-                            url,
-                            web_player_match,
-                            player_matches: resolution.player_matches,
-                            route: resolution.route,
-                            config: resolution.config,
-                            allowed,
-                            is_duplicate: false,
-                        });
-                    }
-
-                    // Mark entries that would be skipped by the daemon's
-                    // deduplication logic (multiple bus names, same identity).
-                    {
-                        let mut by_identity: HashMap<String, Vec<usize>> = HashMap::new();
-                        for (idx, entry) in entries.iter().enumerate() {
-                            by_identity.entry(entry.id.clone()).or_default().push(idx);
-                        }
-
-                        let mut to_mark: Vec<usize> = Vec::new();
-                        for indices in by_identity.values() {
-                            if indices.len() <= 1 {
-                                continue;
-                            }
-                            let ids: Vec<PlayerIdentifier> = indices
-                                .iter()
-                                .map(|&i| PlayerIdentifier {
-                                    player_bus_name: entries[i].player_bus_name.as_str().into(),
-                                    identity: entries[i].identity.as_str().into(),
-                                    unique_name: "".into(),
-                                })
-                                .collect();
-                            let winner_local_idx = select_winner_idx(&ids, None);
-                            let winner_global_idx = indices[winner_local_idx];
-                            for &global_idx in indices {
-                                if global_idx != winner_global_idx {
-                                    to_mark.push(global_idx);
-                                }
-                            }
-                        }
-                        for idx in to_mark {
-                            entries[idx].is_duplicate = true;
-                        }
-                    }
-
                     let duplicate_identity_ids: HashSet<&str> = entries
                         .iter()
-                        .filter(|entry| entry.is_duplicate)
+                        .filter(|entry| entry.is_duplicate || entry.is_suppressed)
                         .map(|entry| entry.id.as_str())
                         .collect();
 
@@ -589,32 +471,6 @@ const TITLE_COLUMN_WIDTH: usize = 36;
 const DIVIDER_WIDTH: usize = 56;
 const CONFIG_KEY_WIDTH: usize = 18;
 
-struct PlayerDisplay {
-    id: String,
-    player_bus_name: String,
-    identity: String,
-    status: Option<PlaybackStatus>,
-    title: Option<String>,
-    artists: Option<Vec<String>>,
-    album: Option<String>,
-    length: Option<Duration>,
-    /// xesam:url from the player's MPRIS metadata. Surfaced in the
-    /// detailed view so the user can see what the runtime sees when
-    /// resolving web_player overrides.
-    url: Option<String>,
-    /// (key, resolved config) of the `[web_player.*]` entry that the runtime
-    /// would project onto this player. None when no web_player matches.
-    web_player_match: Option<(String, WebPlayerConfig)>,
-    player_matches: Vec<PlayerConfigMatch>,
-    route: SourceRoute,
-    config: PlayerConfig,
-    allowed: bool,
-    /// True when another bus name for the same identity was chosen as the
-    /// winner by the deduplication logic; this entry will be skipped by the
-    /// daemon.
-    is_duplicate: bool,
-}
-
 fn format_source_route(route: SourceRoute) -> &'static str {
     match route {
         SourceRoute::Native => "native player",
@@ -689,7 +545,7 @@ fn format_cell(value: &str, width: usize) -> String {
     format!("{:<width$}", truncated, width = width)
 }
 
-fn format_summary_title(entry: &PlayerDisplay) -> String {
+fn format_summary_title(entry: &ListedPlayer) -> String {
     match (&entry.title, &entry.album) {
         (Some(title), Some(album)) if !title.is_empty() && !album.is_empty() => {
             format!("{} - {}", title, album)

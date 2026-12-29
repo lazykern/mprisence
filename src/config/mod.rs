@@ -200,8 +200,8 @@ impl ConfigManager {
     }
 
     /// Returns the matched web_player key and its resolved config for a URL,
-    /// if any `[web_player.*]` entry applies. Used by the CLI to surface which
-    /// override the runtime would project onto a player.
+    /// if any `[web_player.*]` entry applies.
+    #[allow(dead_code)]
     pub fn matched_web_player_for_url(
         &self,
         url: Option<&str>,
@@ -252,6 +252,13 @@ impl ConfigManager {
 
     pub fn config_path(&self) -> PathBuf {
         self.path.clone()
+    }
+
+    pub fn snapshot(&self) -> Config {
+        self.config
+            .read()
+            .expect("Failed to read config: RwLock poisoned")
+            .clone()
     }
 
     pub fn write(&self) -> Result<impl std::ops::DerefMut<Target = Config> + '_, ConfigError> {
