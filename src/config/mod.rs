@@ -875,7 +875,23 @@ mod tests {
     use std::fs;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    fn temp_config_dir() -> PathBuf {
+    struct TempDir(PathBuf);
+
+    impl std::ops::Deref for TempDir {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_config_dir() -> TempDir {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("time went backwards")
@@ -887,7 +903,7 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("failed to create temp config dir");
-        dir
+        TempDir(dir)
     }
 
     #[test]
@@ -919,8 +935,6 @@ mod tests {
             manager.get_player_config("default", "default").show_icon,
             "reload should pick up the updated config content"
         );
-
-        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
@@ -935,8 +949,6 @@ mod tests {
         );
         assert!(!config.cover.provider.catbox.use_litter);
         assert_eq!(config.cover.provider.catbox.litter_hours, 24);
-
-        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
@@ -1001,8 +1013,6 @@ ttl_hours = 72
         let resolution = config.resolve_player_config("VLC Media Player", "vlc");
         assert_eq!(resolution.matches.last().unwrap().config_key, "vlc");
         assert!(!resolution.matches.last().unwrap().legacy);
-
-        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
@@ -1020,8 +1030,6 @@ ttl_hours = 72
         assert_eq!(resolved.app_id, "1124968989538402334");
         assert_eq!(resolved.name.as_deref(), Some("VLC Media Player"));
         assert!(resolved.show_icon);
-
-        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
@@ -1192,8 +1200,6 @@ ignore = true
 
         let config = load_config_from_file(&config_path).expect("config should load");
         assert_eq!(config.template.details.as_ref(), "legacy override");
-
-        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
@@ -1209,8 +1215,6 @@ ignore = true
 
         let config = load_config_from_file(&config_path).expect("config should load");
         assert_eq!(config.template.details.as_ref(), "new override");
-
-        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
@@ -1238,8 +1242,6 @@ icon = "user-icon"
         assert_eq!(resolved.app_id, "USER_APP");
         assert_eq!(resolved.icon, "user-icon");
         assert!(resolved.allow_streaming);
-
-        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
@@ -1281,11 +1283,12 @@ icon = "user-icon"
         }
     }
 
-    fn load_user(user: &str) -> (PathBuf, Config) {
-        let path = temp_config_dir().join("config.toml");
+    fn load_user(user: &str) -> (TempDir, PathBuf, Config) {
+        let dir = temp_config_dir();
+        let path = dir.join("config.toml");
         fs::write(&path, user).unwrap();
         let config = load_config_from_file(&path).unwrap();
-        (path, config)
+        (dir, path, config)
     }
 
     fn site(config: &Config, url: &str) -> Option<String> {
@@ -1305,7 +1308,7 @@ icon = "user-icon"
                 "match_patterns = [\"own.example\"]",
                 "match_pattern = \"own.example\"",
             ] {
-                let (_, config) = load_user(&format!("[web_player.{key}]\n{field}\n"));
+                let (_, _, config) = load_user(&format!("[web_player.{key}]\n{field}\n"));
                 assert_eq!(site(&config, "https://own.example/x").as_deref(), Some(key));
                 assert_ne!(site(&config, url).as_deref(), Some(key), "{key} {field}");
                 assert_eq!(
@@ -1313,7 +1316,8 @@ icon = "user-icon"
                     ["own.example"]
                 );
             }
-            let (path, config) = load_user(&format!("[web_player.{key}]\nmatch_patterns = []\n"));
+            let (_dir, path, config) =
+                load_user(&format!("[web_player.{key}]\nmatch_patterns = []\n"));
             assert_ne!(site(&config, url).as_deref(), Some(key), "{key} []");
             assert!(config.effective_web_player_configs()[key]
                 .match_patterns
@@ -1332,7 +1336,7 @@ icon = "user-icon"
 
     #[test]
     fn an_empty_player_list_matches_nothing() {
-        let (_, config) =
+        let (_, _, config) =
             load_user("[player.vlc]\nmatch_patterns = []\n[player.mine]\nname = \"M\"\n");
         assert!(config.effective_player_patterns()["vlc"].is_empty());
         for (identity, bus) in [("vlc", "vlc"), ("VLC media player", "vlc")] {
@@ -1351,7 +1355,7 @@ icon = "user-icon"
 
     #[test]
     fn a_singular_address_is_the_effective_list() {
-        let (path, _) = load_user("[web_player.deezer]\nmatch_pattern = \"own.example\"\n");
+        let (_dir, path, _) = load_user("[web_player.deezer]\nmatch_pattern = \"own.example\"\n");
         let settings = crate::config::settings::get_settings(&path)
             .unwrap()
             .settings;
@@ -1371,14 +1375,14 @@ icon = "user-icon"
 
     #[test]
     fn player_patterns_replace_too_and_add_up_within_one_layer() {
-        let (_, config) = load_user("[player.vlc]\nmatch_pattern = \"own_vlc\"\n");
+        let (_, _, config) = load_user("[player.vlc]\nmatch_pattern = \"own_vlc\"\n");
         assert_eq!(config.effective_player_patterns()["vlc"], ["own_vlc"]);
 
         for user in [
             "[web_player.deezer]\nmatch_pattern = \"a.example\"\nmatch_patterns = [\"b.example\"]\n",
             "[web_player.Deezer]\nmatch_pattern = \"a.example\"\n[web_player.deezer]\nmatch_patterns = [\"b.example\"]\n",
         ] {
-            let (_, config) = load_user(user);
+            let (_, _, config) = load_user(user);
             for url in ["https://a.example/", "https://b.example/"] {
                 assert_eq!(site(&config, url).as_deref(), Some("deezer"), "{user}");
             }
