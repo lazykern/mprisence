@@ -304,6 +304,23 @@ fn what_cannot_be_drawn_ends_in_the_letter_tile() {
 }
 
 #[test]
+fn a_failed_link_is_not_asked_again_at_once() {
+    let desktop = Desktop::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let sources = desktop.sources("hicolor");
+    let fetch: Fetch = Arc::new(move |_| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        None
+    });
+    let icons = Icons::new(move || sources, fetch);
+    let gone = player("player:gone", "Gone", "https://example.com/gone.png");
+    assert_eq!(colour(&icons, gone.clone()), None);
+    assert_eq!(colour(&icons, gone), None);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn the_settings_say_which_link_the_user_changed() {
     let path = std::env::temp_dir().join(format!("mprisence-own-{}.toml", std::process::id()));
     std::fs::write(

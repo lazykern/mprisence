@@ -21,6 +21,8 @@ use crate::cover::{fetch_through_service, is_web_url, local_path};
 use crate::model::PlayerIcons;
 
 const RETRY_AFTER: Duration = Duration::from_secs(30);
+/// The waits after a link's first and second failure. A third one ends the tries.
+const LINK_RETRY: [Duration; 2] = [RETRY_AFTER, Duration::from_secs(10 * 60)];
 const COPY_KEPT: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const MAX_PICTURES: usize = 256;
 /// The card crops one picture for every size.
@@ -250,6 +252,7 @@ fn work_remote(
     fetch: Fetch,
     cache_dir: Option<PathBuf>,
 ) {
+    let mut failed: HashMap<String, (usize, Instant)> = HashMap::new();
     for job in jobs {
         let Job {
             key,
@@ -266,8 +269,22 @@ fn work_remote(
             .as_deref()
             .and_then(|dir| kept_copy(dir, &link))
             .or_else(|| {
-                let bytes = fetch(&link)?;
-                decode::picture(&bytes, 16, false)?;
+                let waits = failed.get(&link).is_some_and(|(times, at)| {
+                    LINK_RETRY
+                        .get(times - 1)
+                        .is_none_or(|wait| at.elapsed() < *wait)
+                });
+                if waits {
+                    return None;
+                }
+                let Some(bytes) =
+                    fetch(&link).filter(|bytes| decode::picture(bytes, 16, false).is_some())
+                else {
+                    let entry = failed.entry(link.clone()).or_insert((0, Instant::now()));
+                    *entry = (entry.0 + 1, Instant::now());
+                    return None;
+                };
+                failed.remove(&link);
                 if let Some(dir) = &cache_dir {
                     keep_copy(dir, &link, &bytes);
                 }
