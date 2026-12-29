@@ -509,7 +509,9 @@ impl View {
             });
         }
 
-        if self.snapshot.show_tray_note() {
+        // The Settings page says it under the setting itself.
+        let said_below = self.tab == Tab::Settings && !self.search.open;
+        if self.snapshot.show_tray_note() && !said_below {
             let gnome = self.snapshot.tray == TrayStatus::UnavailableGnome;
             band(root_ui, "notice_notray", p.fill, &mut |ui| {
                 let close = ("Close", UiAction::CloseTrayNote);

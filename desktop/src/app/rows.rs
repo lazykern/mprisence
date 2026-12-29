@@ -83,18 +83,12 @@ impl Rows<'_> {
         let p = self.p;
         match setting.kind {
             Kind::Bool | Kind::Shown | Kind::Login | Kind::Tray => {
-                ui.horizontal(|ui| {
-                    ui.set_min_height(28.0);
-                    let room = ui.available_width() - 70.0;
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(room, 20.0),
-                        Layout::left_to_right(Align::Center).with_main_wrap(true),
-                        |ui| {
-                            ui.set_width(room);
-                            self.check(ui, setting, path, name, Some(setting.label));
-                        },
-                    );
+                let size = Vec2::new(ui.available_width(), 28.0);
+                ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
                     self.reset_button(ui, setting, path, name);
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        self.check(ui, setting, path, name, Some(setting.label));
+                    });
                 });
                 self.under(ui, setting, path, 16.0 + SPACE_8);
             }
@@ -582,7 +576,7 @@ impl Rows<'_> {
         let allowed = setting.key == "allowed_players";
         let p = self.p;
         let mut next = None;
-        ui.horizontal_wrapped(|ui| {
+        let chips = |ui: &mut Ui| {
             for (i, item) in items.iter().enumerate() {
                 egui::Frame::new()
                     .fill(p.fill)
@@ -601,7 +595,10 @@ impl Rows<'_> {
                         });
                     });
             }
-        });
+        };
+        if !items.is_empty() {
+            ui.horizontal_wrapped(chips);
+        }
         let mut text = self.forms.drafts.get(path).cloned().unwrap_or_default();
         let mut add = false;
         ui.horizontal_wrapped(|ui| {
@@ -706,7 +703,11 @@ impl Rows<'_> {
                     }
                 }
             });
-            controls::hint(ui, about, &p);
+            ui.horizontal(|ui| {
+                // In line with the name, past the two arrows.
+                ui.add_space(2.0 * 24.0 + 3.0 * SPACE_4 + 16.0 + SPACE_8);
+                ui.vertical(|ui| controls::hint(ui, about, &p));
+            });
         }
         ui.horizontal(|ui| self.reset_button(ui, setting, path, name));
         let filtered: Vec<String> = next_order
