@@ -158,7 +158,7 @@ fn a_checkbox_writes_and_holds_the_new_value_until_the_next_read() {
             .toggled()
     };
     assert_eq!(shown(&harness), Some(egui::accesskit::Toggled::False));
-    harness.state_mut().forms.written(sent[0].0, Ok(()));
+    harness.state_mut().forms.written(sent[0].0, Ok(None));
     harness.run();
     assert_eq!(shown(&harness), Some(egui::accesskit::Toggled::False));
     harness.get_by_label("Setting changed");
@@ -393,7 +393,7 @@ fn an_empty_allow_list_is_said_in_words_and_asks_before_it_empties_again() {
         vec![Change::set(&key("allowed_players"), json!(["vlc"]))]
     );
 
-    harness.state_mut().forms.written(sent[0].0, Ok(()));
+    harness.state_mut().forms.written(sent[0].0, Ok(None));
     harness.state_mut().snapshot.settings = Some(settings_from("allowed_players = [\"vlc\"]\n"));
     harness.state_mut().forms.refreshed();
     harness.run();
@@ -493,7 +493,7 @@ fn a_saved_key_closes_its_input() {
         sent[0].1,
         vec![Change::set(&key("cover.provider.imgbb.api_key"), "abc123")]
     );
-    harness.state_mut().forms.written(sent[0].0, Ok(()));
+    harness.state_mut().forms.written(sent[0].0, Ok(None));
     harness.state_mut().snapshot.settings = Some(settings_from(
         "[cover.provider.imgbb]\napi_key = \"abc123\"\n",
     ));

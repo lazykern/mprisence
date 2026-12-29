@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use mpris::PlaybackStatus;
 use serde::Serialize;
 
+use crate::config::undo;
 use crate::{
     autostart,
     config::{
@@ -69,6 +70,9 @@ pub struct AllowAndShowResult {
     pub id: String,
     pub added_rule: Option<String>,
     pub message: String,
+    /// What `config::undo::undo` takes.
+    #[serde(skip)]
+    pub undo: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -491,7 +495,7 @@ pub fn set_not_shown_reasons(items: &mut [PlayerItem], reasons: &HashMap<String,
     }
 }
 
-pub fn remove_entry(kind: &str, key: &str) -> Result<(), String> {
+pub fn remove_entry(kind: &str, key: &str) -> Result<Option<String>, String> {
     let source_kind = match kind {
         "player" => SourceKind::Player,
         "website" => SourceKind::Website,
@@ -745,7 +749,7 @@ pub fn allow_and_show_player(input: &str) -> Result<AllowAndShowResult, String> 
                 format!("web_player:{norm}")
             }
         });
-        edit_config_atomic(&path, |doc| {
+        let (before, after) = edit_config_atomic(&path, |doc| {
             allow_and_show_entry(doc, kind, &norm, rule.as_deref())
         })?;
         let prefix = if kind == SourceKind::Player {
@@ -762,6 +766,7 @@ pub fn allow_and_show_player(input: &str) -> Result<AllowAndShowResult, String> 
             key: norm,
             added_rule: rule,
             message,
+            undo: undo::record(&before, &after, &[]),
         });
     }
 
@@ -782,7 +787,7 @@ pub fn allow_and_show_player(input: &str) -> Result<AllowAndShowResult, String> 
         let needs_rule = !cfg.is_source_allowed(real_id, real_bus, &[], None);
         let mut slug = String::new();
         let mut added_rule = None;
-        edit_config_atomic(&path, |doc| {
+        let (before, after) = edit_config_atomic(&path, |doc| {
             let s = insert_source_entry(
                 doc,
                 SourceKind::Player,
@@ -809,6 +814,7 @@ pub fn allow_and_show_player(input: &str) -> Result<AllowAndShowResult, String> 
             key: slug,
             added_rule,
             message,
+            undo: undo::record(&before, &after, &[]),
         });
     }
 
@@ -822,7 +828,7 @@ pub fn allow_and_show_player(input: &str) -> Result<AllowAndShowResult, String> 
             !cfg.allowed_players.is_empty() && !cfg.is_source_allowed("", "", &[], None);
         let mut slug = String::new();
         let mut added_rule = None;
-        edit_config_atomic(&path, |doc| {
+        let (before, after) = edit_config_atomic(&path, |doc| {
             let s = insert_source_entry(
                 doc,
                 SourceKind::Website,
@@ -849,6 +855,7 @@ pub fn allow_and_show_player(input: &str) -> Result<AllowAndShowResult, String> 
             key: slug,
             added_rule,
             message,
+            undo: undo::record(&before, &after, &[]),
         });
     }
 

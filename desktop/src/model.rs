@@ -522,6 +522,11 @@ pub enum UiAction {
         ticket: u64,
         changes: Vec<Change>,
     },
+    Undo {
+        ticket: u64,
+        token: String,
+        changes: Vec<Change>,
+    },
     RestoreDefaults,
     UndoRestore,
     SetLogin(bool),

@@ -225,23 +225,25 @@ impl PlayersPage {
             Reply::Removed {
                 id,
                 label,
-                undo,
+                undoable,
                 result,
             } => match result {
-                Ok(()) => {
+                Ok(token) => {
                     if self.setup.as_deref() == Some(&id) {
                         self.setup = None;
                     }
                     if matches!(&self.sub, Sub::Source { id: Some(open), .. } if *open == id) {
                         self.leave();
                     }
+                    let undo = token
+                        .filter(|_| undoable)
+                        .map_or(Undo::None, |token| Undo::Write {
+                            token,
+                            changes: Vec::new(),
+                        });
                     forms.saved = Some(Saved {
                         text: format!("{label} removed"),
-                        undo: if undo.is_empty() {
-                            Undo::None
-                        } else {
-                            Undo::Changes(undo)
-                        },
+                        undo,
                     });
                 }
                 Err(err) => self.error = Some(err),
@@ -251,15 +253,21 @@ impl PlayersPage {
                 undo,
                 result,
             } => match result {
-                Ok(id) => {
+                Ok(allowed) => {
                     if let Sub::Source { id: Some(open), .. } = &mut self.sub {
                         if open.starts_with("new-") {
-                            *open = id;
+                            *open = allowed.id;
                         }
                     }
                     forms.saved = Some(Saved {
                         text: format!("{label} added to allowed players"),
-                        undo: Undo::Changes(undo),
+                        undo: match allowed.undo {
+                            Some(token) => Undo::Write {
+                                token,
+                                changes: undo,
+                            },
+                            None => Undo::Changes(undo),
+                        },
                     });
                 }
                 Err(err) => self.error = Some(err),

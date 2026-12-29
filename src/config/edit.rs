@@ -1,3 +1,4 @@
+use crate::config::undo;
 use crate::utils::normalize_player_identity;
 use std::{
     collections::HashSet,
@@ -72,6 +73,7 @@ pub fn set_source_ignore(
         }
         Ok(())
     })
+    .map(|_| ())
 }
 
 pub fn add_source_entry(
@@ -122,7 +124,8 @@ pub fn add_source_entry_with_details(
             bundled_keys,
         )?;
         Ok(())
-    })?;
+    })
+    .map(|_| ())?;
     Ok(chosen)
 }
 
@@ -299,21 +302,29 @@ fn ensure_table_like_mut<'a>(
         .ok_or_else(|| format!("Entry '{key}' in config.toml is not a table."))
 }
 
-pub fn remove_source_entry(path: &Path, kind: SourceKind, key: &str) -> Result<(), String> {
+/// Returns what `undo::undo` needs to put the entry back.
+pub fn remove_source_entry(
+    path: &Path,
+    kind: SourceKind,
+    key: &str,
+) -> Result<Option<String>, String> {
     let target_norm = normalize_player_identity(key);
-    edit_config_atomic(path, |doc| {
+    let mut removed = vec![kind.table_name().to_string(), target_norm.clone()];
+    let (before, after) = edit_config_atomic(path, |doc| {
         if let Some(section) = doc.get(kind.table_name()).and_then(Item::as_table_like) {
             let existing_key = section
                 .iter()
                 .find(|(k, _)| normalize_player_identity(k) == target_norm)
                 .map(|(k, _)| k.to_string());
             if let Some(existing_key) = existing_key {
-                let target = [kind.table_name().to_string(), existing_key];
+                removed[1] = existing_key;
+                let target = removed.clone();
                 remove_keeping_comments(doc, &target, Removal::Entry)?;
             }
         }
         Ok(())
-    })
+    })?;
+    Ok(undo::record(&before, &after, &[removed]))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -332,9 +343,10 @@ pub(crate) fn remove_keeping_comments(
     doc: &mut DocumentMut,
     path: &[String],
     removal: Removal,
-) -> Result<(), String> {
-    if !cut(doc, path, removal)? {
-        return Ok(());
+) -> Result<String, String> {
+    let taken = cut(doc, path, removal)?;
+    if taken.is_empty() {
+        return Ok(taken);
     }
     for depth in (1..path.len()).rev() {
         let parent = &path[..depth];
@@ -358,7 +370,7 @@ pub(crate) fn remove_keeping_comments(
         }
         cut(doc, parent, Removal::Header)?;
     }
-    Ok(())
+    Ok(taken)
 }
 
 fn has_comment(table: &Table) -> bool {
@@ -404,7 +416,7 @@ pub(crate) fn fold_single_pattern(doc: &mut DocumentMut, path: &[String]) -> Res
     } else {
         let after = &text[value.end..line_end(&text, value.end)];
         if inline || !after.trim_start().starts_with('#') {
-            return remove_keeping_comments(doc, path, Removal::Setting);
+            return remove_keeping_comments(doc, path, Removal::Setting).map(|_| ());
         }
         let line = line_start(&text, key.start);
         let indent = text[line..].len() - text[line..].trim_start().len();
@@ -417,9 +429,9 @@ pub(crate) fn fold_single_pattern(doc: &mut DocumentMut, path: &[String]) -> Res
     Ok(())
 }
 
-/// Cuts one item, without looking at its parents. A table that still has subtables keeps
-/// them when only its own header is meant.
-fn cut(doc: &mut DocumentMut, path: &[String], removal: Removal) -> Result<bool, String> {
+/// Cuts one item, without looking at its parents, and returns the cut text. A table that still
+/// has subtables keeps them when only its own header is meant.
+fn cut(doc: &mut DocumentMut, path: &[String], removal: Removal) -> Result<String, String> {
     let text = doc.to_string();
     let parsed = toml_edit::Document::parse(text.as_str()).map_err(|e| e.to_string())?;
     let (name, parents) = path.split_last().ok_or("Empty setting path.")?;
@@ -427,16 +439,16 @@ fn cut(doc: &mut DocumentMut, path: &[String], removal: Removal) -> Result<bool,
     let mut inline = false;
     for key in parents {
         let Some(item) = table.get(key) else {
-            return Ok(false);
+            return Ok(String::new());
         };
         inline |= item.is_inline_table();
         let Some(child) = item.as_table_like() else {
-            return Ok(false);
+            return Ok(String::new());
         };
         table = child;
     }
     let Some((key, item)) = table.get_key_value(name) else {
-        return Ok(false);
+        return Ok(String::new());
     };
     let mut lines = Vec::new();
     if inline {
@@ -447,9 +459,10 @@ fn cut(doc: &mut DocumentMut, path: &[String], removal: Removal) -> Result<bool,
         item_lines(&text, key, item, removal, &mut lines);
     }
     if lines.is_empty() {
-        return Ok(false);
+        return Ok(String::new());
     }
     lines.sort_by_key(|range| range.start);
+    let taken = lines.iter().map(|range| &text[range.clone()]).collect();
     let mut rest = text.clone();
     for range in lines.into_iter().rev() {
         rest.replace_range(range, "");
@@ -457,7 +470,7 @@ fn cut(doc: &mut DocumentMut, path: &[String], removal: Removal) -> Result<bool,
     *doc = rest
         .parse()
         .map_err(|e: toml_edit::TomlError| e.to_string())?;
-    Ok(true)
+    Ok(taken)
 }
 
 fn line_start(text: &str, at: usize) -> usize {
@@ -550,11 +563,56 @@ fn inline_span(table: &dyn TableLike, name: &str) -> Option<Range<usize>> {
     })
 }
 
+/// Returns the file as it was and as it is now.
 pub fn edit_config_atomic(
     path: &Path,
     mutate: impl FnOnce(&mut DocumentMut) -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<(String, String), String> {
+    edit_config_atomic_inner(path, |content| edit_document(content, mutate), |_| {})
+}
+
+/// Like `edit_config_atomic`, for an edit that writes the text itself.
+pub(crate) fn edit_text_atomic(
+    path: &Path,
+    mutate: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<(String, String), String> {
     edit_config_atomic_inner(path, mutate, |_| {})
+}
+
+/// `toml_edit` writes plain `\n` and no byte order mark, so both are put back.
+pub(crate) fn edit_document(
+    content: &str,
+    mutate: impl FnOnce(&mut DocumentMut) -> Result<(), String>,
+) -> Result<String, String> {
+    let mut doc = content
+        .parse::<DocumentMut>()
+        .map_err(|e| syntax_error(content, e))?;
+    mutate(&mut doc)?;
+    let mut text = doc.to_string();
+    if content.contains("\r\n") {
+        text = text.replace("\r\n", "\n").replace('\n', "\r\n");
+    }
+    if content.starts_with('\u{feff}') {
+        text.insert(0, '\u{feff}');
+    }
+    Ok(text)
+}
+
+fn syntax_error(content: &str, e: toml_edit::TomlError) -> String {
+    let line = e.span().map(|s| {
+        content[..s.start.min(content.len())]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count()
+            + 1
+    });
+    match line {
+        Some(l) => format!(
+            "config.toml has a syntax error on line {l}: {}",
+            e.message()
+        ),
+        None => format!("config.toml has a syntax error: {e}"),
+    }
 }
 
 pub(crate) fn acquire_config_lock(target: &Path) -> Result<Option<File>, String> {
@@ -594,9 +652,9 @@ pub(crate) fn acquire_config_lock(target: &Path) -> Result<Option<File>, String>
 
 fn edit_config_atomic_inner(
     path: &Path,
-    mutate: impl FnOnce(&mut DocumentMut) -> Result<(), String>,
+    mutate: impl FnOnce(&str) -> Result<String, String>,
     on_open: impl FnOnce(&Path),
-) -> Result<(), String> {
+) -> Result<(String, String), String> {
     let target = if fs::symlink_metadata(path).is_ok() {
         fs::canonicalize(path).map_err(|e| format!("Could not resolve config.toml link: {e}"))?
     } else {
@@ -605,37 +663,24 @@ fn edit_config_atomic_inner(
 
     let _lock = acquire_config_lock(&target)?;
 
-    let (mut doc, perms) = if target.exists() {
+    let (content, perms) = if target.exists() {
         let meta = fs::metadata(&target).map_err(|e| format!("Could not read config.toml: {e}"))?;
         if meta.permissions().readonly() {
             return Err("config.toml is read-only and cannot be changed.".to_string());
         }
         let content =
             fs::read_to_string(&target).map_err(|e| format!("Could not read config.toml: {e}"))?;
-        let doc = content.parse::<DocumentMut>().map_err(|e| {
-            let line = e.span().map(|s| {
-                content[..s.start.min(content.len())]
-                    .bytes()
-                    .filter(|&b| b == b'\n')
-                    .count()
-                    + 1
-            });
-            match line {
-                Some(l) => format!(
-                    "config.toml has a syntax error on line {l}: {}",
-                    e.message()
-                ),
-                None => format!("config.toml has a syntax error: {e}"),
-            }
-        })?;
+        content
+            .parse::<DocumentMut>()
+            .map_err(|e| syntax_error(&content, e))?;
         super::load_config_from_file(&target)
             .map_err(|e| format!("config.toml is broken and cannot be changed: {e}"))?;
-        (doc, Some(meta.permissions()))
+        (content, Some(meta.permissions()))
     } else {
-        (DocumentMut::new(), None)
+        (String::new(), None)
     };
 
-    mutate(&mut doc)?;
+    let written = mutate(&content)?;
 
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     if !parent.exists() {
@@ -670,7 +715,7 @@ fn edit_config_atomic_inner(
             .open(&tmp)
             .map_err(|e| format!("Could not write config.toml (is the folder read-only?): {e}"))?;
         on_open(&tmp);
-        file.write_all(doc.to_string().as_bytes())
+        file.write_all(written.as_bytes())
             .map_err(|e| format!("Could not write config.toml: {e}"))?;
         file.sync_all()
             .map_err(|e| format!("Could not flush config.toml: {e}"))?;
@@ -688,7 +733,7 @@ fn edit_config_atomic_inner(
     if write_res.is_err() {
         let _ = fs::remove_file(&tmp);
     }
-    write_res
+    write_res.map(|()| (content, written))
 }
 
 #[cfg(test)]
@@ -814,9 +859,11 @@ mod tests {
         let mut seen_new = None;
         edit_config_atomic_inner(
             &new_cfg,
-            |doc| {
-                doc["interval"] = toml_edit::value(2000);
-                Ok(())
+            |text| {
+                edit_document(text, |doc| {
+                    doc["interval"] = toml_edit::value(2000);
+                    Ok(())
+                })
             },
             |tmp| seen_new = Some(fs::metadata(tmp).unwrap().permissions().mode() & 0o777),
         )
@@ -831,9 +878,11 @@ mod tests {
         let mut seen_existing = None;
         edit_config_atomic_inner(
             &new_cfg,
-            |doc| {
-                doc["interval"] = toml_edit::value(3000);
-                Ok(())
+            |text| {
+                edit_document(text, |doc| {
+                    doc["interval"] = toml_edit::value(3000);
+                    Ok(())
+                })
             },
             |tmp| seen_existing = Some(fs::metadata(tmp).unwrap().permissions().mode() & 0o777),
         )

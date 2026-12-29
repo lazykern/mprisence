@@ -22,7 +22,7 @@ use crate::{
         backup::{self, RestoreUndo},
         config_error_with_line,
         edit::config_path,
-        load_config_from_file, settings, ConfigManager,
+        load_config_from_file, settings, undo, ConfigManager,
     },
     discord::DiscordActivityStatus,
     image_check, pattern_test,
@@ -97,6 +97,7 @@ enum WriteOp {
     SetSettings(Vec<(Vec<String>, String)>),
     ResetSetting(Vec<String>),
     RemoveEntry(String, String),
+    UndoWrite(String, Vec<(Vec<String>, String)>),
     BackupConfig,
     RestoreDefaults,
     UndoRestoreDefaults,
@@ -201,6 +202,23 @@ fn ok_json() -> String {
     r#"{"format":1,"ok":true}"#.to_string()
 }
 
+#[derive(Serialize)]
+struct WrittenReply {
+    format: u8,
+    ok: bool,
+    /// What `UndoWrite` takes. The service keeps no copy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    undo: Option<String>,
+}
+
+fn written_json(undo: Option<String>) -> Result<String, String> {
+    to_json(&WrittenReply {
+        format: 1,
+        ok: true,
+        undo,
+    })
+}
+
 fn to_json<T: Serialize>(value: &T) -> Result<String, String> {
     serde_json::to_string(value).map_err(|e| e.to_string())
 }
@@ -260,6 +278,8 @@ struct AllowAndShowReply {
     id: String,
     added_rule: Option<String>,
     message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    undo: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -516,16 +536,19 @@ pub fn start_server(conn: Arc<SyncConnection>, cfg_manager: Arc<ConfigManager>) 
             while let Ok((op, reply)) = writes_rx.recv() {
                 let res = match op {
                     WriteOp::SetSetting(path, value) => {
-                        settings::set_setting(&config_path(), &path, &value).map(|_| ok_json())
+                        settings::set_setting(&config_path(), &path, &value).and_then(written_json)
                     }
                     WriteOp::SetSettings(changes) => {
-                        settings::set_settings(&config_path(), &changes).map(|_| ok_json())
+                        settings::set_settings(&config_path(), &changes).and_then(written_json)
                     }
                     WriteOp::ResetSetting(path) => {
-                        settings::reset_setting(&config_path(), &path).map(|_| ok_json())
+                        settings::reset_setting(&config_path(), &path).and_then(written_json)
                     }
                     WriteOp::RemoveEntry(kind, key) => {
-                        players::remove_entry(&kind, &key).map(|_| ok_json())
+                        players::remove_entry(&kind, &key).and_then(written_json)
+                    }
+                    WriteOp::UndoWrite(token, changes) => {
+                        undo::undo(&config_path(), &token, &changes).map(|_| ok_json())
                     }
                     WriteOp::BackupConfig => backup::backup_config(&config_path()).and_then(|p| {
                         let backup_path = p.map(|x| x.display().to_string());
@@ -590,6 +613,7 @@ pub fn start_server(conn: Arc<SyncConnection>, cfg_manager: Arc<ConfigManager>) 
                                 id: r.id,
                                 added_rule: r.added_rule,
                                 message: r.message,
+                                undo: r.undo,
                             })
                         }),
                     WriteOp::AddPlayer(name, kind, target, icon, app_id) => match kind.as_str() {
@@ -714,6 +738,14 @@ pub fn start_server(conn: Arc<SyncConnection>, cfg_manager: Arc<ConfigManager>) 
             ("path",),
             (Vec<String>,),
             |(path,)| WriteOp::ResetSetting(path)
+        );
+        async_write_method!(
+            b,
+            writes_tx,
+            "UndoWrite",
+            ("token", "changes"),
+            (String, Vec<(Vec<String>, String)>),
+            |(token, changes)| WriteOp::UndoWrite(token, changes)
         );
         async_write_method!(b, writes_tx, "BackupConfig", (), (), |()| {
             WriteOp::BackupConfig

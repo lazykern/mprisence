@@ -14,6 +14,11 @@ pub type Path = Vec<String>;
 pub enum Undo {
     None,
     Changes(Vec<Change>),
+    /// Takes back one write with the token it answered with. `changes` are the old values.
+    Write {
+        token: String,
+        changes: Vec<Change>,
+    },
     /// Takes out what was just added.
     Remove {
         id: String,
@@ -42,6 +47,7 @@ struct Pending {
     /// Drafts as they were when the write was sent.
     drafts: Vec<(Path, String)>,
     saved: Saved,
+    undoing: bool,
     done: bool,
 }
 
@@ -87,13 +93,35 @@ impl Forms {
         text: impl Into<String>,
         undoable: bool,
     ) -> UiAction {
-        self.next_ticket += 1;
         let undo = changes
             .iter()
             .map(|c| settings.inverse(&c.path))
             .collect::<Option<Vec<_>>>()
             .filter(|_| undoable)
             .map_or(Undo::None, Undo::Changes);
+        let saved = Saved {
+            text: text.into(),
+            undo,
+        };
+        let ticket = self.pend(changes.clone(), saved, false);
+        UiAction::Write { ticket, changes }
+    }
+
+    pub fn submit_undo(&mut self, token: String, changes: Vec<Change>) -> UiAction {
+        let saved = Saved {
+            text: "Undone".into(),
+            undo: Undo::None,
+        };
+        let ticket = self.pend(changes.clone(), saved, true);
+        UiAction::Undo {
+            ticket,
+            token,
+            changes,
+        }
+    }
+
+    fn pend(&mut self, changes: Vec<Change>, saved: Saved, undoing: bool) -> u64 {
+        self.next_ticket += 1;
         let drafts = changes
             .iter()
             .filter_map(|c| {
@@ -103,26 +131,22 @@ impl Forms {
             .collect();
         self.pending.push(Pending {
             ticket: self.next_ticket,
-            changes: changes.clone(),
+            changes,
             drafts,
-            saved: Saved {
-                text: text.into(),
-                undo,
-            },
+            saved,
+            undoing,
             done: false,
         });
-        UiAction::Write {
-            ticket: self.next_ticket,
-            changes,
-        }
+        self.next_ticket
     }
 
-    pub fn written(&mut self, ticket: u64, result: Result<(), String>) {
+    /// `result` holds the token that undoes the write.
+    pub fn written(&mut self, ticket: u64, result: Result<Option<String>, String>) {
         let Some(at) = self.pending.iter().position(|p| p.ticket == ticket) else {
             return;
         };
         match result {
-            Ok(()) => {
+            Ok(token) => {
                 let pending = &mut self.pending[at];
                 pending.done = true;
                 // Text typed since the write stays unsaved.
@@ -131,7 +155,14 @@ impl Forms {
                         self.drafts.remove(path);
                     }
                 }
-                self.saved = Some(pending.saved.clone());
+                let mut saved = pending.saved.clone();
+                if let (Undo::Changes(changes), Some(token)) = (&saved.undo, token) {
+                    saved.undo = Undo::Write {
+                        token,
+                        changes: changes.clone(),
+                    };
+                }
+                self.saved = Some(saved);
                 let finished = self.open_editor.as_ref().is_some_and(|open| {
                     pending.changes.iter().any(|c| c.path == *open)
                         && !self.drafts.contains_key(open)
@@ -141,7 +172,15 @@ impl Forms {
                 }
             }
             Err(reason) => {
-                for change in self.pending.remove(at).changes {
+                let pending = self.pending.remove(at);
+                if pending.undoing {
+                    self.saved = Some(Saved {
+                        text: reason,
+                        undo: Undo::None,
+                    });
+                    return;
+                }
+                for change in pending.changes {
                     self.errors.insert(change.path, reason.clone());
                 }
             }

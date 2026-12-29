@@ -31,6 +31,9 @@
 ### Fixed
 
 - Resetting a setting or removing an entry keeps your comments in `config.toml`.
+- Undo in the app after removing or allowing a player or website, or changing or
+  resetting a setting, gives back your own lines and comments.
+- Writing `config.toml` keeps its `\r\n` line endings and byte order mark.
 
 ## [1.11.1] - 2026-12-29
 

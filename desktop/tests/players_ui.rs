@@ -9,6 +9,7 @@ use egui::accesskit::{Role, Toggled};
 use egui::{Key, Modifiers};
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::Harness;
+use mprisence::config::edit::{remove_source_entry, SourceKind};
 use mprisence_desktop::app::players::backend::{PatternTest, PictureCheck};
 use mprisence_desktop::app::players::{Action, Reply};
 use mprisence_desktop::app::{Tab, View};
@@ -154,10 +155,21 @@ impl Page {
         self.applied += asked.len();
         let mut done = Vec::new();
         for action in asked {
-            let UiAction::Write { ticket, changes } = action else {
-                continue;
+            let (ticket, changes, result) = match action {
+                UiAction::Write { ticket, changes } => {
+                    let result = store::write(None, &self.file, &changes);
+                    (ticket, changes, result)
+                }
+                UiAction::Undo {
+                    ticket,
+                    token,
+                    changes,
+                } => {
+                    let done = store::undo(None, &self.file, &token, &changes);
+                    (ticket, changes, done.map(|()| None))
+                }
+                _ => continue,
             };
-            let result = store::write(None, &self.file, &changes);
             assert!(result.is_ok(), "{result:?} for {changes:?}");
             let view = self.harness.state_mut();
             view.forms.written(ticket, result);
@@ -167,6 +179,22 @@ impl Page {
         }
         self.harness.run();
         done
+    }
+
+    /// Runs the undo asked for, which has to fail.
+    fn apply_refused(&mut self) {
+        let Some(UiAction::Undo {
+            ticket,
+            token,
+            changes,
+        }) = self.actions.borrow().last().cloned()
+        else {
+            panic!("no undo asked for");
+        };
+        let refused = store::undo(None, &self.file, &token, &changes).unwrap_err();
+        let view = self.harness.state_mut();
+        view.forms.written(ticket, Err(refused));
+        self.harness.run();
     }
 
     fn text(&self) -> String {
@@ -674,11 +702,76 @@ fn removing_an_added_entry_asks_first_and_can_be_undone() {
     page.button("Remove Old name");
     assert!(page.asked().is_empty());
     page.button("Yes, remove Old name");
-    let Some(Action::Remove { id, undo, .. }) = page.asked().pop() else {
+    let Some(Action::Remove { id, undoable, .. }) = page.asked().pop() else {
         panic!("{:?}", page.asked());
     };
     assert_eq!(id, "web:nts");
-    assert!(undo.len() >= 8, "{undo:?}");
+    assert!(undoable);
+}
+
+#[test]
+fn undoing_a_removal_gives_back_the_file() {
+    let seed = format!(
+        "{SEED}\n# mine\n[web_player.nts] # header\nname = \"Old name\" # beside the key\n\
+         # inside\nmatch_patterns = [\"nts.live\"]\n\n[web_player.after]\n\
+         match_patterns = [\"after.example\"]\n"
+    );
+    let mut page = page(&seed);
+    page.button("Old name settings");
+    page.button("Remove Old name");
+    page.button("Yes, remove Old name");
+    let Some(Action::Remove {
+        id,
+        label,
+        undoable,
+    }) = page.asked().pop()
+    else {
+        panic!("{:?}", page.asked());
+    };
+    let result = remove_source_entry(&page.file, SourceKind::Website, "nts");
+    page.answer(Reply::Removed {
+        id,
+        label,
+        undoable,
+        result,
+    });
+    assert_ne!(page.text(), seed);
+    page.harness.get_by_label("Old name removed");
+    page.button("Undo");
+    page.apply();
+    assert_eq!(page.text(), seed);
+    page.harness.get_by_label("Undone");
+}
+
+#[test]
+fn an_undo_that_cannot_be_done_says_so_and_changes_nothing() {
+    let seed =
+        format!("{SEED}[web_player.nts]\nname = \"Old name\"\nmatch_patterns = [\"nts.live\"]\n");
+    let mut page = page(&seed);
+    page.button("Old name settings");
+    page.button("Remove Old name");
+    page.button("Yes, remove Old name");
+    let Some(Action::Remove {
+        id,
+        label,
+        undoable,
+    }) = page.asked().pop()
+    else {
+        panic!("{:?}", page.asked());
+    };
+    let result = remove_source_entry(&page.file, SourceKind::Website, "nts");
+    page.answer(Reply::Removed {
+        id,
+        label,
+        undoable,
+        result,
+    });
+    std::fs::write(&page.file, &seed).unwrap();
+    page.button("Undo");
+    page.apply_refused();
+    assert_eq!(page.text(), seed);
+    page.harness.get_by_label_contains("could not be undone");
+    assert!(page.harness.query_by_label("Undo").is_none());
 }
 
 #[test]
@@ -769,7 +862,7 @@ fn what_was_just_added_can_be_undone() {
         Some(Action::Remove {
             id: "player:quodlibet".into(),
             label: "Quod Libet".into(),
-            undo: Vec::new(),
+            undoable: false,
         })
     );
 }

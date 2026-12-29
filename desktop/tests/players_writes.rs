@@ -91,11 +91,17 @@ fn scenario(conn: &Connection, config: &Path, mode: &str) {
         Action::Remove {
             id: "player:tauon".into(),
             label: "Tauon".into(),
-            undo: Vec::new(),
+            undoable: true,
         },
     );
     assert!(
-        matches!(removed, Reply::Removed { result: Ok(()), .. }),
+        matches!(
+            removed,
+            Reply::Removed {
+                result: Ok(Some(_)),
+                ..
+            }
+        ),
         "{mode}: {removed:?}"
     );
     assert!(toml_of(config)["player"].get("tauon").is_none(), "{mode}");

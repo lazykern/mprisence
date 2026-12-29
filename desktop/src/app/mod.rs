@@ -274,6 +274,17 @@ impl DesktopApp {
                 UiAction::Write { ticket, changes } => {
                     self.backend.send(BackendCommand::Write { ticket, changes });
                 }
+                UiAction::Undo {
+                    ticket,
+                    token,
+                    changes,
+                } => {
+                    self.backend.send(BackendCommand::Undo {
+                        ticket,
+                        token,
+                        changes,
+                    });
+                }
                 UiAction::RestoreDefaults => {
                     self.backend.send(BackendCommand::RestoreDefaults);
                 }
