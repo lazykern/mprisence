@@ -122,11 +122,17 @@ impl View {
             return;
         };
         let forms = &self.forms;
-        self.card.drafts.retain(|target, draft| {
+        let card = &mut self.card;
+        card.drafts.retain(|target, draft| {
             let path = target.0.path();
             let held = settings.current(&path);
-            forms.is_sending(&path) || *draft != stored(held.as_str().unwrap_or_default(), target)
+            let held = stored(held.as_str().unwrap_or_default(), target);
+            let sending = forms.is_sending(&path);
+            let moved_on = !sending && card.typed.get(target).is_some_and(|over| *over != held);
+            sending || (*draft != held && !moved_on)
         });
+        card.typed
+            .retain(|target, _| card.drafts.contains_key(target));
     }
 
     fn publishes(&self, player: &str) -> bool {

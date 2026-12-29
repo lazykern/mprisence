@@ -149,6 +149,11 @@ impl View {
 
         crate::icons::set_players(ui.ctx(), &self.snapshot.icons);
         self.forms.observe_mode(&self.snapshot);
+        if self.forms.observe_file(&self.snapshot) {
+            self.card.restored();
+            self.card.picture = None;
+            self.players.close_editors();
+        }
         self.request_preview(&mut actions);
         self.draw_notices(ui, edge, &palette, &mut actions);
 

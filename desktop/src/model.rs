@@ -328,6 +328,10 @@ pub struct ConfigFile {
 }
 
 impl ConfigFile {
+    pub fn readonly(&self) -> bool {
+        !self.writable || self.unreadable()
+    }
+
     /// The file cannot be read, so nothing may be written over it.
     pub fn unreadable(&self) -> bool {
         self.broken.as_ref().is_some_and(|b| !b.editable)

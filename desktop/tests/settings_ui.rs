@@ -9,7 +9,9 @@ use egui::{Key, Modifiers};
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::Harness;
 use mprisence_desktop::app::{Tab, View};
-use mprisence_desktop::model::{AppSnapshot, ServiceConnection, ServiceState, UiAction};
+use mprisence_desktop::model::{
+    AppSnapshot, BrokenConfig, ServiceConnection, ServiceState, UiAction,
+};
 use mprisence_desktop::store::{key, read_file, Change, Settings};
 use serde_json::json;
 
@@ -562,4 +564,183 @@ fn a_player_result_is_its_name_over_what_it_is() {
     let word = harness.get_by_label("Player").rect();
     assert!(word.top() >= name.bottom() - 1.0);
     assert!((word.left() - name.left()).abs() < 1.0);
+}
+
+const EVERY: &str = "Also check every";
+
+fn retype(harness: &mut Harness<'static, View>, label: &str, text: &str) {
+    harness
+        .get_by_role_and_label(Role::TextInput, label)
+        .focus();
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    harness
+        .get_by_role_and_label(Role::TextInput, label)
+        .type_text(text);
+    harness.run();
+}
+
+fn shows(harness: &Harness<'static, View>, label: &str) -> String {
+    let field = harness.get_by_role_and_label(Role::TextInput, label);
+    field.accesskit_node().value().unwrap_or_default()
+}
+
+fn file_breaks(harness: &mut Harness<'static, View>) {
+    harness.state_mut().snapshot.config.broken = Some(BrokenConfig {
+        message: "config.toml has a syntax error on line 3".into(),
+        line: Some(3),
+        snippet: None,
+        editable: false,
+    });
+    harness.run();
+}
+
+fn file_is_mended(harness: &mut Harness<'static, View>) {
+    harness.state_mut().snapshot.config.broken = None;
+    harness.state_mut().snapshot.config.writable = true;
+    harness.run();
+}
+
+/// Goes to another page and back, which is when a typed number is saved.
+fn leave_and_return(harness: &mut Harness<'static, View>) {
+    for tab in ["Status", "Settings"] {
+        harness.get_by_role_and_label(Role::Tab, tab).click();
+        harness.run();
+    }
+}
+
+fn refuse(harness: &mut Harness<'static, View>, actions: &Actions, reason: &str) {
+    let ticket = writes(actions).last().unwrap().0;
+    let forms = &mut harness.state_mut().forms;
+    forms.written(ticket, Err(reason.into()));
+    harness.run();
+}
+
+#[test]
+fn a_value_refused_by_a_broken_file_is_never_written_later() {
+    let (mut harness, actions) = page(snapshot(""), Tab::Settings);
+    let before = shows(&harness, EVERY);
+    retype(&mut harness, EVERY, "13");
+    harness.key_press(Key::Enter);
+    harness.run();
+    refuse(&mut harness, &actions, "config.toml has a syntax error");
+    harness.get_by_label("config.toml has a syntax error");
+    file_breaks(&mut harness);
+    file_is_mended(&mut harness);
+    assert_eq!(shows(&harness, EVERY), before);
+    assert!(harness
+        .query_by_label("config.toml has a syntax error")
+        .is_none());
+    leave_and_return(&mut harness);
+    assert_eq!(writes(&actions).len(), 1);
+}
+
+#[test]
+fn a_refusal_stays_only_while_the_file_on_disk_is_untouched() {
+    let file = std::env::temp_dir().join(format!("mprisence-mended-{}.toml", std::process::id()));
+    std::fs::write(&file, "interval = 2000\n").unwrap();
+    let mut snap = snapshot("");
+    snap.config.path = file.display().to_string();
+    let (mut harness, actions) = page(snap, Tab::Settings);
+    let before = shows(&harness, EVERY);
+    retype(&mut harness, EVERY, "13");
+    harness.key_press(Key::Enter);
+    harness.run();
+    refuse(&mut harness, &actions, "That value is not allowed");
+    leave_and_return(&mut harness);
+    assert_eq!(shows(&harness, EVERY), "13");
+    harness.get_by_label("That value is not allowed");
+
+    std::fs::write(&file, "interval = 2000\n# mended\n").unwrap();
+    harness.run();
+    assert_eq!(shows(&harness, EVERY), before);
+    assert!(harness
+        .query_by_label("That value is not allowed")
+        .is_none());
+    leave_and_return(&mut harness);
+    assert_eq!(writes(&actions).len(), 1);
+    std::fs::remove_file(file).unwrap();
+}
+
+#[test]
+fn a_value_typed_before_the_file_broke_is_dropped_when_it_is_mended() {
+    let (mut harness, actions) = page(snapshot(""), Tab::Settings);
+    let before = shows(&harness, EVERY);
+    retype(&mut harness, EVERY, "13");
+    file_breaks(&mut harness);
+    leave_and_return(&mut harness);
+    file_is_mended(&mut harness);
+    assert_eq!(shows(&harness, EVERY), before);
+    leave_and_return(&mut harness);
+    assert!(writes(&actions).is_empty());
+}
+
+#[test]
+fn a_refused_value_is_tried_again_only_when_asked() {
+    let (mut harness, actions) = page(snapshot(""), Tab::Settings);
+    retype(&mut harness, EVERY, "13");
+    leave_and_return(&mut harness);
+    refuse(&mut harness, &actions, "Permission denied");
+    assert_eq!(shows(&harness, EVERY), "13");
+    harness
+        .get_by_role_and_label(Role::TextInput, EVERY)
+        .focus();
+    harness.run();
+    leave_and_return(&mut harness);
+    assert_eq!(writes(&actions).len(), 1);
+    harness
+        .get_by_role_and_label(Role::TextInput, EVERY)
+        .focus();
+    harness.run();
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert_eq!(writes(&actions).len(), 2);
+}
+
+#[test]
+fn a_read_only_spell_and_a_stopped_service_clear_what_was_refused() {
+    let (mut harness, actions) = page(snapshot(""), Tab::Settings);
+    let before = shows(&harness, EVERY);
+    retype(&mut harness, EVERY, "13");
+    leave_and_return(&mut harness);
+    refuse(&mut harness, &actions, "Permission denied");
+    harness.state_mut().snapshot.config.writable = false;
+    harness.run();
+    file_is_mended(&mut harness);
+    assert_eq!(shows(&harness, EVERY), before);
+
+    retype(&mut harness, EVERY, "14");
+    leave_and_return(&mut harness);
+    refuse(&mut harness, &actions, "mprisence did not answer");
+    harness.state_mut().snapshot.connection = ServiceConnection::Stopped;
+    harness.run();
+    assert_eq!(shows(&harness, EVERY), before);
+    assert!(harness.query_by_label("mprisence did not answer").is_none());
+    assert_eq!(writes(&actions).len(), 2);
+}
+
+#[test]
+fn a_typed_value_outlives_the_service_and_is_saved_on_leaving() {
+    let (mut harness, actions) = page(snapshot(""), Tab::Settings);
+    retype(&mut harness, EVERY, "13");
+    harness.state_mut().snapshot.connection = ServiceConnection::Stopped;
+    harness.run();
+    harness.state_mut().snapshot.connection = ServiceConnection::Running;
+    harness.run();
+    harness.state_mut().snapshot.settings = Some(settings_from("interval = 1500\n"));
+    harness.run();
+    assert_eq!(shows(&harness, EVERY), "13");
+    leave_and_return(&mut harness);
+    assert_eq!(writes(&actions).len(), 1);
+}
+
+#[test]
+fn a_change_on_disk_wins_over_a_value_still_being_typed() {
+    let (mut harness, actions) = page(snapshot(""), Tab::Settings);
+    retype(&mut harness, EVERY, "13");
+    harness.state_mut().snapshot.settings = Some(settings_from("fallback_poll_interval = 7000\n"));
+    harness.run();
+    assert_eq!(shows(&harness, EVERY), "7");
+    leave_and_return(&mut harness);
+    assert!(writes(&actions).is_empty());
 }

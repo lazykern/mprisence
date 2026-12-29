@@ -187,6 +187,9 @@ pub struct CardEditor {
     steps: BTreeMap<Target, Step>,
     /// Text typed and not saved, kept until the file holds it.
     drafts: BTreeMap<Target, String>,
+    /// Drafts typed into a piece, with the text they were typed over. Only these
+    /// may be saved by leaving the field.
+    typed: BTreeMap<Target, String>,
     /// The pieces of one text, kept so an emptied piece does not vanish.
     pieces: Option<(Target, String, Vec<Piece>)>,
     chosen: Option<At>,
@@ -256,6 +259,7 @@ impl CardEditor {
     /// The defaults replaced the file, so nothing typed belongs to it.
     pub fn restored(&mut self) {
         self.drafts.clear();
+        self.typed.clear();
         self.leave_line();
     }
 
