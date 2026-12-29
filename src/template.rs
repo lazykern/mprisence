@@ -72,6 +72,62 @@ impl RenderContext {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct PreviewLine {
+    pub text: Option<String>,
+    pub error: Option<String>,
+}
+
+pub fn sample_context() -> RenderContext {
+    RenderContext::from_parts(
+        "Example Player".to_string(),
+        "example_player".to_string(),
+        PlaybackStatus::Playing,
+        Some(0.75),
+        MediaMetadata {
+            title: Some("Sample Track".to_string()),
+            artists: vec!["Sample Artist".to_string()],
+            artist_display: Some("Sample Artist".to_string()),
+            album: Some("Sample Album".to_string()),
+            ..MediaMetadata::default()
+        },
+    )
+}
+
+pub fn validate_template(source: &str) -> Result<(), String> {
+    let mut hb = Handlebars::new();
+    hb.register_escape_fn(no_escape);
+    register_template_helpers(&mut hb);
+    hb.register_template_string("preview", source).map_err(|e| {
+        let pos = match e.pos() {
+            Some((l, c)) => format!("line {l}, column {c}"),
+            None => "syntax error".to_string(),
+        };
+        let reason = e.reason().to_string();
+        let first = reason.lines().next().unwrap_or("invalid syntax").trim();
+        format!("{pos}: {first}")
+    })
+}
+
+pub fn render_preview_lines(lines: &[String], context: &RenderContext) -> Vec<PreviewLine> {
+    let mut hb = Handlebars::new();
+    hb.register_escape_fn(no_escape);
+    register_template_helpers(&mut hb);
+    lines
+        .iter()
+        .map(|tpl| match hb.render_template(tpl, context) {
+            Ok(text) => PreviewLine {
+                text: Some(text),
+                error: None,
+            },
+            Err(err) => PreviewLine {
+                text: None,
+                error: Some(err.to_string()),
+            },
+        })
+        .collect()
+}
+
 pub struct TemplateManager {
     handlebars: Handlebars<'static>,
     warned_lines: [AtomicBool; 4],

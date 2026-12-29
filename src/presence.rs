@@ -400,6 +400,21 @@ fn decide_no_cover_push(
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct PublishedActivity {
+    pub player_name: String,
+    pub activity_type: String,
+    pub details: String,
+    pub state: String,
+    pub large_text: String,
+    pub small_text: String,
+    pub cover_url: Option<String>,
+    pub position_base_ms: Option<u64>,
+    pub position_at: Option<Instant>,
+    pub duration_ms: Option<u64>,
+    pub playback_state: String,
+}
+
 pub struct Presence {
     player: Player,
     /// Cached identifier for the currently active player connection.
@@ -456,6 +471,8 @@ pub struct Presence {
     /// Set `true` after a successful push, `false` after a clear.
     /// Prevents redundant Clear→Clear log spam from duplicate players.
     discord_activity_is_set: Arc<AtomicBool>,
+    last_published: Option<PublishedActivity>,
+    last_render_context: Option<crate::template::RenderContext>,
     /// False until the first Discord push completes. When false, the health
     /// tracker is bypassed so initial discovery always pushes at least once.
     /// Prevents `track_ended` from swallowing a freshly-discovered player.
@@ -517,6 +534,8 @@ impl Presence {
             last_activity_texts: None,
             last_observed_track: None,
             discord_activity_is_set: Arc::new(AtomicBool::new(false)),
+            last_published: None,
+            last_render_context: None,
             first_update_done: AtomicBool::new(false),
             config,
             listener_cancel: None,
@@ -537,6 +556,14 @@ impl Presence {
     /// Returns the identifier of the currently tracked player connection.
     pub fn player_id(&self) -> &PlayerIdentifier {
         &self.player_id
+    }
+
+    pub fn published_activity(&self) -> Option<PublishedActivity> {
+        self.last_published.clone()
+    }
+
+    pub fn current_render_context(&self) -> Option<crate::template::RenderContext> {
+        self.last_render_context.clone()
     }
 
     /// Returns the current track's URL (xesam:url) if available.
@@ -607,6 +634,7 @@ impl Presence {
     fn close_discord_connection(&mut self) -> Result<(), DiscordError> {
         if let Some(client) = self.discord_client.take() {
             self.discord_activity_is_set.store(false, Ordering::Relaxed);
+            self.last_published = None;
             self.needs_reconnection.store(false, Ordering::Relaxed);
             *self.last_effective_app_id.lock() = None;
             if self.needs_initial_connection.load(Ordering::Relaxed) {
@@ -1000,6 +1028,7 @@ impl Presence {
                 DiscordError::ActivityError(err.to_string())
             })?;
             self.discord_activity_is_set.store(false, Ordering::Relaxed);
+            self.last_published = None;
         }
         Ok(())
     }
@@ -1270,12 +1299,16 @@ impl Presence {
                 }
                 DiscordError::ActivityError(err.to_string())
             })?;
+            self.discord_activity_is_set.store(false, Ordering::Relaxed);
+            self.last_published = None;
             return Ok(());
         }
         let time_config = self.config.time_config();
         let show_time = time_config.show;
         let as_elapsed = time_config.as_elapsed;
 
+        let mut published_pos_ms = None;
+        let mut published_dur_ms = None;
         let (start_s, end_s) = if playback_status == PlaybackStatus::Playing {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -1290,6 +1323,8 @@ impl Presence {
 
             let length = metadata.length().unwrap_or_default();
             trace!("Length: {:?}", length);
+            published_pos_ms = Some(position.as_millis() as u64);
+            published_dur_ms = (!length.is_zero()).then_some(length.as_millis() as u64);
             let end_s = if !as_elapsed && !length.is_zero() {
                 start_dur.checked_add(length).map(|end| {
                     trace!("End duration: {:?}", end); // Fix: Log the end duration
@@ -1424,6 +1459,21 @@ impl Presence {
             );
         }
         let details = activity_texts.details.clone();
+        let published = PublishedActivity {
+            player_name: configured_activity_name(&player_config)
+                .unwrap_or(self.player.identity())
+                .to_string(),
+            activity_type: format!("{activity_type:?}").to_lowercase(),
+            details: activity_texts.details.clone(),
+            state: activity_texts.state.clone(),
+            large_text: activity_texts.large_text.clone(),
+            small_text: activity_texts.small_text.clone(),
+            cover_url: cover_for_push.clone(),
+            position_base_ms: published_pos_ms,
+            position_at: published_pos_ms.map(|_| Instant::now()),
+            duration_ms: published_dur_ms,
+            playback_state: format!("{playback_status:?}").to_lowercase(),
+        };
         tokio::task::spawn_blocking(move || {
             let activity = Self::build_activity(&ActivityFraming {
                 texts: &activity_texts,
@@ -1448,6 +1498,7 @@ impl Presence {
             err
         })?;
         self.discord_activity_is_set.store(true, Ordering::Relaxed);
+        self.last_published = Some(published);
         if !self.error_logged.load(Ordering::Relaxed) {
             info!(
                 "Updated Discord activity for {} - {} ({:?})",
@@ -1535,6 +1586,12 @@ impl Presence {
             metadata.clone(),
             player_config.name.as_deref(),
         )?;
+        self.last_render_context = Some(crate::template::RenderContext::new(
+            &self.player,
+            playback_status,
+            metadata.clone(),
+            player_config.name.as_deref(),
+        ));
         self.last_rendered_snapshot = Some(snapshot.clone());
         self.last_rendered_volume = volume;
         self.last_activity_texts = Some(texts.clone());

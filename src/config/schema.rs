@@ -668,23 +668,18 @@ impl Config {
         }
     }
 
-    fn compile_single_pattern(pattern: &str) -> CompiledPattern {
+    fn try_compile_pattern(pattern: &str) -> Result<CompiledPattern, String> {
         if is_regex_pattern(pattern) {
             let raw = if let Some(stripped) = pattern.strip_prefix("re:") {
-                stripped.to_string()
+                stripped
             } else {
-                pattern
-                    .trim_start_matches('/')
-                    .trim_end_matches('/')
-                    .to_string()
+                pattern.trim_start_matches('/').trim_end_matches('/')
             };
-            match RegexBuilder::new(&raw).case_insensitive(true).build() {
-                Ok(re) => CompiledPattern::Regex(re),
-                Err(err) => {
-                    log::warn!("Invalid regex pattern '{}': {}", pattern, err);
-                    CompiledPattern::Exact(pattern.to_string())
-                }
-            }
+            RegexBuilder::new(raw)
+                .case_insensitive(true)
+                .build()
+                .map(CompiledPattern::Regex)
+                .map_err(|err| short_regex_error(err.to_string()))
         } else if is_wildcard_pattern(pattern) {
             let mut regex_str = String::from("^");
             for ch in pattern.chars() {
@@ -695,17 +690,19 @@ impl Config {
                 }
             }
             regex_str.push('$');
-
-            match Regex::new(&regex_str) {
-                Ok(re) => CompiledPattern::Wildcard(re),
-                Err(err) => {
-                    log::warn!("Invalid wildcard pattern '{}': {}", pattern, err);
-                    CompiledPattern::Exact(pattern.to_string())
-                }
-            }
+            Regex::new(&regex_str)
+                .map(CompiledPattern::Wildcard)
+                .map_err(|err| short_regex_error(err.to_string()))
         } else {
-            CompiledPattern::Exact(pattern.to_string())
+            Ok(CompiledPattern::Exact(pattern.to_string()))
         }
+    }
+
+    fn compile_single_pattern(pattern: &str) -> CompiledPattern {
+        Self::try_compile_pattern(pattern).unwrap_or_else(|err| {
+            log::warn!("Invalid pattern '{}': {}", pattern, err);
+            CompiledPattern::Exact(pattern.to_string())
+        })
     }
 
     fn compile_player_pattern(pattern: &str, legacy: bool) -> CompiledPlayerPattern {
@@ -842,7 +839,7 @@ impl Config {
         resolved
     }
 
-    fn resolve_default_player_base(&self) -> (PlayerConfig, bool) {
+    pub(crate) fn resolve_default_player_base(&self) -> (PlayerConfig, bool) {
         let mut resolved = PlayerConfig::default();
         let mut ignore_unmatched = resolved.ignore;
 
@@ -987,6 +984,40 @@ fn is_wildcard_pattern(s: &str) -> bool {
 
 fn is_regex_pattern(s: &str) -> bool {
     (s.starts_with("re:") && s.len() > 3) || (s.starts_with('/') && s.ends_with('/') && s.len() > 2)
+}
+
+fn short_regex_error(raw: String) -> String {
+    raw.lines()
+        .rev()
+        .find(|line| line.trim_start().starts_with("error:"))
+        .map(|line| line.trim().trim_start_matches("error:").trim().to_string())
+        .or_else(|| raw.lines().next().map(|l| l.trim().to_string()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "invalid syntax".to_string())
+}
+
+pub fn validate_pattern(pattern: &str) -> Result<(), String> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return Err("Pattern cannot be empty.".to_string());
+    }
+    let body = trimmed
+        .strip_prefix("identity:")
+        .or_else(|| trimmed.strip_prefix("bus:"))
+        .or_else(|| trimmed.strip_prefix("player:"))
+        .or_else(|| trimmed.strip_prefix("web_player:"))
+        .unwrap_or(trimmed);
+    if body.is_empty() {
+        return Err(format!("Pattern '{pattern}' is empty after its prefix."));
+    }
+    if body == "re:" || body == "//" {
+        return Err(format!(
+            "Pattern '{pattern}' has an empty regular expression."
+        ));
+    }
+    Config::try_compile_pattern(body)
+        .map(|_| ())
+        .map_err(|err| format!("Invalid pattern '{pattern}': {err}."))
 }
 
 fn pattern_specificity(s: &str) -> usize {

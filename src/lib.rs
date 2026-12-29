@@ -3,6 +3,8 @@ pub mod autostart;
 pub mod config;
 pub mod cover;
 pub mod daemon;
+pub mod dbus_api;
+mod dbus_io;
 pub mod discord;
 pub mod error;
 pub mod metadata;

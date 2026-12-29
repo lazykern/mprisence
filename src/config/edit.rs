@@ -186,7 +186,26 @@ fn ensure_table_like_mut<'a>(
         .ok_or_else(|| format!("Entry '{key}' in config.toml is not a table."))
 }
 
-fn edit_config_atomic(
+pub fn remove_source_entry(path: &Path, kind: SourceKind, key: &str) -> Result<(), String> {
+    let target_norm = normalize_player_identity(key);
+    edit_config_atomic(path, |doc| {
+        if let Some(section) = doc.get_mut(kind.table_name()).and_then(Item::as_table_mut) {
+            let existing_key = section
+                .iter()
+                .find(|(k, _)| normalize_player_identity(k) == target_norm)
+                .map(|(k, _)| k.to_string());
+            if let Some(existing_key) = existing_key {
+                section.remove(&existing_key);
+            }
+            if section.is_empty() {
+                doc.as_table_mut().remove(kind.table_name());
+            }
+        }
+        Ok(())
+    })
+}
+
+pub fn edit_config_atomic(
     path: &Path,
     mutate: impl FnOnce(&mut DocumentMut) -> Result<(), String>,
 ) -> Result<(), String> {
