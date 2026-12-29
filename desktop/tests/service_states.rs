@@ -1,13 +1,15 @@
 //! Service states over a bus of its own.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use dbus::arg::{PropMap, Variant};
 use dbus::blocking::Connection;
 use dbus::channel::{MatchingReceiver, Sender};
 use dbus::message::MatchRule;
+use dbus::Message;
 use mprisence::service;
 mod common;
 
@@ -177,4 +179,63 @@ fn defaults_are_restored_by_the_library_only_when_no_service_owns_the_name() {
     let message = store::restore_defaults(&conn, &path).unwrap().message;
     assert!(message.contains("saved as config.toml.bak-"), "{message}");
     assert!(!std::fs::read_to_string(&path).unwrap().contains("1234"));
+}
+
+#[test]
+fn settings_are_read_again_only_when_something_they_depend_on_changes() {
+    static READS: AtomicUsize = AtomicUsize::new(0);
+    let bus = Bus::start();
+    let _stub = Stub::start(&bus, |member| match member {
+        "GetState" => Some(STATE.to_string()),
+        "GetPlayers" => Some(r#"{"format":1,"players":[]}"#.to_string()),
+        "GetSettings" => {
+            READS.fetch_add(1, Ordering::SeqCst);
+            Some(r#"{"format":1,"settings":[]}"#.to_string())
+        }
+        _ => None,
+    });
+    let conn = bus.connect();
+    let mut watch = UnitWatch::default();
+    for _ in 0..3 {
+        let fetched = ipc::fetch(&conn, &|| false, &mut watch, Instant::now());
+        assert!(fetched.settings.is_some());
+    }
+    assert_eq!(READS.load(Ordering::SeqCst), 1);
+    fetch(&conn, false);
+    assert_eq!(READS.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_player_changing_its_status_or_track_is_noticed() {
+    let bus = Bus::start();
+    let conn = bus.connect();
+    let seen = Arc::new(AtomicUsize::new(0));
+    let count = seen.clone();
+    ipc::watch_player_changes(&conn, move || {
+        count.fetch_add(1, Ordering::SeqCst);
+    });
+
+    let player = bus.connect();
+    for property in ["Volume", "PlaybackStatus"] {
+        let mut changed = PropMap::new();
+        changed.insert(property.to_string(), Variant(Box::new(1u32)));
+        let signal = Message::new_signal(
+            "/org/mpris/MediaPlayer2",
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+        )
+        .unwrap()
+        .append3(
+            "org.mpris.MediaPlayer2.Player",
+            changed,
+            Vec::<String>::new(),
+        );
+        player.send(signal).unwrap();
+    }
+    player.channel().flush();
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        conn.process(Duration::from_millis(20)).unwrap();
+    }
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
 }

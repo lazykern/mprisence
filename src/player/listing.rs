@@ -8,7 +8,9 @@ use crate::{
     player::{
         bridge_browser, canonical_player_bus_name, is_mprisence_web_bridge_bus,
         is_playerctld_no_active_error, merge_url_duplicates, select_richest_player,
-        should_suppress_native, BridgedSource, Player, PlayerFinder,
+        should_suppress_native,
+        stall::{self, StalledPlayer},
+        BridgedSource, Player, PlayerFinder,
     },
     utils::normalize_player_identity,
 };
@@ -17,6 +19,7 @@ pub struct SelectionResult {
     pub shown: HashMap<SmolStr, Vec<Player>>,
     pub suppressed: Vec<Player>,
     pub hidden: Vec<Player>,
+    pub stalled: Vec<StalledPlayer>,
     pub warnings: Vec<String>,
 }
 
@@ -121,6 +124,10 @@ pub fn select_active_players(config: &Config) -> Result<SelectionResult, String>
             }
         };
 
+        player.take_snapshot();
+        if stall::is_stalled(player.unique_name()) {
+            continue;
+        }
         let bus = canonical_player_bus_name(player.bus_name());
         let identity = player.identity();
         let metadata = player.get_metadata().ok();
@@ -210,6 +217,7 @@ pub fn select_active_players(config: &Config) -> Result<SelectionResult, String>
         shown,
         suppressed,
         hidden,
+        stalled: stall::stalled_players(),
         warnings,
     })
 }
@@ -235,11 +243,10 @@ fn resolve_listed_player(
 
 fn to_listed(
     config: &Config,
-    mut player: Player,
+    player: Player,
     is_duplicate: bool,
     is_suppressed: bool,
 ) -> ListedPlayer {
-    player.set_dbus_timeout_ms(5000);
     let identity = player.identity().to_string();
     let player_bus_name = canonical_player_bus_name(player.bus_name());
     let id = normalize_player_identity(&identity);
@@ -288,6 +295,36 @@ fn to_listed(
     }
 }
 
+/// A row for a player that is open but cannot be read right now.
+fn to_stalled(
+    config: &Config,
+    bus_name: &str,
+    identity: String,
+    status: Option<PlaybackStatus>,
+) -> ListedPlayer {
+    let player_bus_name = canonical_player_bus_name(bus_name);
+    let (resolution, web_player_match, allowed) =
+        resolve_listed_player(config, &identity, &player_bus_name, None, None);
+    ListedPlayer {
+        id: normalize_player_identity(&identity),
+        player_bus_name,
+        identity,
+        status,
+        title: None,
+        artists: None,
+        album: None,
+        length: None,
+        url: None,
+        web_player_match,
+        player_matches: resolution.player_matches,
+        route: resolution.route,
+        config: resolution.config,
+        allowed,
+        is_duplicate: false,
+        is_suppressed: false,
+    }
+}
+
 pub fn discover_players(config: &Config) -> Result<(Vec<ListedPlayer>, Vec<String>), String> {
     let selected = select_active_players(config)?;
     let mut entries = Vec::new();
@@ -321,6 +358,13 @@ pub fn discover_players(config: &Config) -> Result<(Vec<ListedPlayer>, Vec<Strin
         };
         for (idx, player) in group.into_iter().enumerate() {
             entries.push(to_listed(config, player, idx != winner_idx, false));
+        }
+    }
+
+    for stalled in selected.stalled {
+        if let Some(identity) = stalled.identity {
+            let status = stalled.status.and_then(|s| s.parse().ok());
+            entries.push(to_stalled(config, &stalled.bus_name, identity, status));
         }
     }
 

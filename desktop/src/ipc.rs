@@ -8,7 +8,7 @@ use std::sync::{mpsc, Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use dbus::arg::{AppendAll, ReadAll, RefArg, Variant};
+use dbus::arg::{AppendAll, PropMap, ReadAll, RefArg, Variant};
 use dbus::blocking::Connection;
 use dbus::message::{MatchRule, MessageType};
 use dbus::Path as DbusPath;
@@ -117,6 +117,30 @@ pub(crate) fn name_has_owner(conn: &Connection) -> Result<bool, CallError> {
 #[derive(Debug, Default)]
 pub struct UnitWatch {
     unowned_since: Option<Instant>,
+    /// Settings only move with the config file, and reading them costs the
+    /// service far more than the rest of a refresh.
+    settings: Option<(SettingsKey, Settings)>,
+}
+
+#[derive(Debug, PartialEq)]
+struct SettingsKey {
+    path: String,
+    stamp: Option<(SystemTime, u64)>,
+    error: Option<String>,
+    writable: bool,
+    version: String,
+}
+
+impl SettingsKey {
+    fn of(state: &ServiceState) -> Self {
+        Self {
+            path: state.config_path.clone(),
+            stamp: file_stamp(std::path::Path::new(&state.config_path)),
+            error: state.config_error.clone(),
+            writable: state.config_writable,
+            version: state.version.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -141,7 +165,7 @@ pub fn fetch(
         Ok(true) => match call_get_state(conn) {
             Ok(state) => {
                 watch.unowned_since = None;
-                return fetch_running(conn, state);
+                return fetch_running(conn, state, watch);
             }
             Err(CallError::Gone) => CallError::Gone,
             Err(_) if name_has_owner(conn) == Ok(false) => CallError::Gone,
@@ -161,6 +185,7 @@ pub fn fetch(
         return out;
     }
 
+    watch.settings = None;
     out.players = Some(Vec::new());
     if !unit_active() {
         watch.unowned_since = None;
@@ -178,7 +203,7 @@ pub fn fetch(
     out
 }
 
-fn fetch_running(conn: &Connection, state: ServiceState) -> Fetched {
+fn fetch_running(conn: &Connection, state: ServiceState, watch: &mut UnitWatch) -> Fetched {
     let (players, problem) = match call_get_players(conn) {
         Ok(list) => (Some(list), None),
         Err(err) => (
@@ -189,7 +214,15 @@ fn fetch_running(conn: &Connection, state: ServiceState) -> Fetched {
             )),
         ),
     };
-    let settings = store::read_service(conn).ok();
+    let key = SettingsKey::of(&state);
+    let settings = match &watch.settings {
+        Some((read, settings)) if *read == key => Some(settings.clone()),
+        _ => {
+            let settings = store::read_service(conn).ok();
+            watch.settings = settings.clone().map(|s| (key, s));
+            settings
+        }
+    };
     Fetched {
         retry_in: problem.is_some().then_some(RECHECK),
         connection: ServiceConnection::Running,
@@ -470,6 +503,32 @@ pub fn merge_refreshes(queued: Vec<BackendCommand>) -> (Vec<BackendCommand>, boo
     (rest, refresh)
 }
 
+const PLAYER_PREFIX: &str = "org.mpris.MediaPlayer2.";
+
+/// While Discord is closed the service does not scan for players, so it sends
+/// no `Changed("players")` and the app watches the bus for them itself.
+pub fn is_player_name(name: &str) -> bool {
+    name.starts_with(PLAYER_PREFIX)
+}
+
+/// The other half of that watch: a player changing what a list row shows.
+pub fn watch_player_changes(conn: &Connection, changed: impl Fn() + Send + 'static) {
+    let rule = MatchRule::new()
+        .with_type(MessageType::Signal)
+        .with_interface("org.freedesktop.DBus.Properties")
+        .with_member("PropertiesChanged")
+        .with_path("/org/mpris/MediaPlayer2");
+    let _ = conn.add_match(rule, move |_: (), _c, msg| {
+        let (_interface, properties): (Option<&str>, Option<PropMap>) = msg.get2();
+        if properties
+            .is_some_and(|p| p.contains_key("PlaybackStatus") || p.contains_key("Metadata"))
+        {
+            changed();
+        }
+        true
+    });
+}
+
 pub struct BackendClient {
     cmd_tx: mpsc::Sender<BackendCommand>,
     stop: Arc<AtomicBool>,
@@ -485,6 +544,7 @@ struct Worker {
     undo: Option<UndoRestore>,
     /// What the file looked like at the last read without a service.
     stamp: Option<(SystemTime, u64)>,
+    discord_closed: Arc<AtomicBool>,
 }
 
 impl Worker {
@@ -509,6 +569,10 @@ impl Worker {
         };
         let mut fetched = fetched;
         let retry_in = fetched.retry_in;
+        self.discord_closed.store(
+            fetched.state.as_ref().is_some_and(|s| !s.discord_connected),
+            Ordering::Relaxed,
+        );
         let config = read_config_file(fetched.state.as_ref());
         self.config_path = PathBuf::from(&config.path);
         self.stamp = file_stamp(&self.config_path);
@@ -646,6 +710,8 @@ impl BackendClient {
     pub fn spawn(events: mpsc::Sender<BackendEvent>, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<BackendCommand>();
         let stop = Arc::new(AtomicBool::new(false));
+        let discord_closed = Arc::new(AtomicBool::new(false));
+        let closed_seen = discord_closed.clone();
 
         let cmd_tx_sig = cmd_tx.clone();
         let _ = thread::Builder::new()
@@ -659,6 +725,7 @@ impl BackendClient {
                     config_path: config_path(),
                     undo: None,
                     stamp: None,
+                    discord_closed,
                 };
                 let mut retry_in = worker.refresh();
                 loop {
@@ -710,10 +777,19 @@ impl BackendClient {
                     .with_interface("org.freedesktop.DBus")
                     .with_member("NameOwnerChanged")
                     .with_path("/org/freedesktop/DBus");
+                let tx_player = cmd_tx_sig.clone();
+                let closed = closed_seen.clone();
+                watch_player_changes(&conn, move || {
+                    if closed.load(Ordering::Relaxed) {
+                        let _ = tx_player.send(BackendCommand::Refresh);
+                    }
+                });
                 let tx_owner = cmd_tx_sig;
                 let _ = conn.add_match(owner_rule, move |_: (), _c, msg| {
                     let (name, _old, _new): (Option<&str>, Option<&str>, Option<&str>) = msg.get3();
-                    if name == Some(BUS_NAME) {
+                    let player_moved =
+                        name.is_some_and(is_player_name) && closed_seen.load(Ordering::Relaxed);
+                    if name == Some(BUS_NAME) || player_moved {
                         let _ = tx_owner.send(BackendCommand::Refresh);
                     }
                     true

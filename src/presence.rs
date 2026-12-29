@@ -36,7 +36,7 @@ use crate::{
         canonical_player_bus_name, cmus,
         events::{self, EventOutcome, PlayerEvent, PlayerEventKind},
         health, is_browser_source as classify_browser_source, ClientError, PlaybackState, Player,
-        PlayerFinder, PlayerIdentifier,
+        PlayerIdentifier,
     },
     template::{ActivityTexts, TemplateManager},
     utils,
@@ -234,6 +234,8 @@ fn pick_not_shown_reason(
     .find_map(|(applies, reason)| applies.then_some(reason))
 }
 
+const MIN_RECONNECT_INTERVAL: Duration = Duration::from_secs(10);
+
 /// Bundled inputs to `Presence::build_activity`. Borrows everywhere
 /// except the small `Copy` enums to avoid clones on the hot path.
 struct ActivityFraming<'a> {
@@ -319,6 +321,27 @@ fn inherit_blank_identity(
         current.artists = previous.artists.clone();
     }
     current
+}
+
+/// Whether two activities look alike on the card. The start and end move by a
+/// second or so between two reads of the same position.
+fn looks_the_same(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match (a, b) {
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter().all(|(key, left)| {
+                    let Some(right) = b.get(key) else {
+                        return false;
+                    };
+                    match (key.as_str(), left.as_i64(), right.as_i64()) {
+                        ("start" | "end", Some(left), Some(right)) => left.abs_diff(right) <= 2,
+                        _ => looks_the_same(left, right),
+                    }
+                })
+        }
+        _ => a == b,
+    }
 }
 
 fn resolve_status_display_type(player_config: &PlayerConfig) -> StatusDisplayType {
@@ -674,6 +697,10 @@ pub struct Presence {
     /// Prevents redundant Clear→Clear log spam from duplicate players.
     discord_activity_is_set: Arc<AtomicBool>,
     last_published: Option<PublishedActivity>,
+    /// The activity last written to the current Discord connection.
+    last_sent: Option<serde_json::Value>,
+    /// A reload may have changed what is shown, and the card has not caught up.
+    refresh_pending: bool,
     last_render_context: Option<crate::template::RenderContext>,
     /// False until the first Discord push completes. When false, the health
     /// tracker is bypassed so initial discovery always pushes at least once.
@@ -740,6 +767,8 @@ impl Presence {
             last_observed_track: None,
             discord_activity_is_set: Arc::new(AtomicBool::new(false)),
             last_published: None,
+            last_sent: None,
+            refresh_pending: false,
             last_render_context: None,
             first_update_done: AtomicBool::new(false),
             config,
@@ -794,6 +823,14 @@ impl Presence {
     }
 
     /// Returns the current track's URL (xesam:url) if available.
+    pub fn is_stalled(&self) -> bool {
+        crate::player::stall::is_stalled(self.player.unique_name())
+    }
+
+    pub fn clear_snapshot(&self) {
+        self.player.clear_snapshot();
+    }
+
     pub fn current_url(&self) -> Option<String> {
         self.player
             .get_metadata()
@@ -871,6 +908,7 @@ impl Presence {
         if let Some(client) = self.discord_client.take() {
             self.discord_activity_is_set.store(false, Ordering::Relaxed);
             self.last_published = None;
+            self.last_sent = None;
             self.needs_reconnection.store(false, Ordering::Relaxed);
             *self.last_effective_app_id.lock() = None;
             if self.needs_initial_connection.load(Ordering::Relaxed) {
@@ -946,6 +984,8 @@ impl Presence {
             // Skip Discord update this cycle; full update happens next poll.
             return Ok(());
         }
+        // Same connection, but this object carries what this pass already read.
+        self.player = player;
 
         let Some(_discord_client) = &self.discord_client else {
             return Ok(());
@@ -953,23 +993,10 @@ impl Presence {
 
         self.ensure_connection()?;
 
-        // Stale-connection guard: bridge players get their MPRIS object
-        // recreated when the bridge prunes/re-creates sources. The stored
-        // `self.player` D-Bus connection can return stale status (Paused)
-        // even when the player is actually Playing. Verify by creating a
-        // fresh player object when status is unexpectedly non-Playing.
-        let raw_status = self.player.get_playback_status().map_err(|err| {
+        let playback_status = self.player.get_playback_status().map_err(|err| {
             error!("Failed to get playback status: {}", err);
             DiscordError::ActivityError(format!("Failed to get playback status: {}", err))
         })?;
-        let playback_status = if raw_status == PlaybackStatus::Playing {
-            PlaybackStatus::Playing
-        } else {
-            // Re-check with a fresh connection to rule out stale state.
-            recheck_playback_status(self.player.bus_name())
-                .await
-                .unwrap_or(raw_status)
-        };
         let metadata = match self.read_metadata() {
             Ok(m) => m,
             Err(e) => {
@@ -982,7 +1009,8 @@ impl Presence {
             "Raw MPRIS metadata: {}",
             summarize_metadata_for_log(&metadata)
         );
-        let position = self.player.get_position().unwrap_or_default();
+        let read_position = self.player.get_position().ok();
+        let position = read_position.unwrap_or_default();
         let now = Instant::now();
         let generation = self.update_generation;
         let is_browser = Self::is_browser_source(self.player.bus_name(), self.player.identity());
@@ -998,11 +1026,21 @@ impl Presence {
             last_event: now, // latest event is right now
         };
 
+        if self.retry_delivery(&track).await? || self.refresh_shown(&track).await? {
+            self.health.lock().observe_progress(&input);
+            return Ok(());
+        }
+
         // --- Early-exit: skip Discord pushes if nothing changed since last
         //     tick, but still let health observe normal position progress so
         //     browser sources don't look "silent" after long playback.
         let start_time = Instant::now();
-        let new_state = PlaybackState::from_with_status(&self.player, playback_status, &metadata);
+        let new_state = PlaybackState::from_read(
+            &self.player,
+            Some(playback_status),
+            Some(&metadata),
+            read_position,
+        );
         let dbus_delay = start_time.elapsed();
         let effective_interval = if self.config.event_driven() {
             self.config.fallback_poll_interval()
@@ -1083,6 +1121,93 @@ impl Presence {
         Ok(())
     }
 
+    /// The first moment after `after` when a held back or unanswered activity
+    /// can be sent.
+    pub fn next_wake(&self, after: Instant) -> Option<Instant> {
+        let client = self.discord_client.as_ref()?.lock();
+        let refresh = self
+            .refresh_pending
+            .then(|| client.send_room_at())
+            .flatten();
+        let retry = client.retry_at().map(|at| {
+            if client.connection_lost() {
+                at.max(*self.last_reconnect_attempt.lock() + MIN_RECONNECT_INTERVAL)
+            } else {
+                at
+            }
+        });
+        [refresh, retry]
+            .into_iter()
+            .flatten()
+            .filter(|at| *at > after)
+            .min()
+    }
+
+    /// Sends the current activity again when Discord did not take it, and
+    /// reconnects when Discord closed the connection. Returns whether it did.
+    async fn retry_delivery(&mut self, track: &TrackFingerprint) -> Result<bool, DiscordError> {
+        let Some(client) = self.discord_client.clone() else {
+            return Ok(false);
+        };
+        let shown = self.discord_activity_is_set.load(Ordering::Relaxed);
+        let (due, lost) = {
+            let client = client.lock();
+            (client.retry_due(), client.connection_lost())
+        };
+        if !due || (lost && self.last_reconnect_attempt.lock().elapsed() < MIN_RECONNECT_INTERVAL) {
+            return Ok(false);
+        }
+        client.lock().start_retry();
+        if lost {
+            *self.last_reconnect_attempt.lock() = Instant::now();
+            debug!(
+                "Discord closed the connection for {}, reconnecting",
+                self.player.identity()
+            );
+            if let Err(err) = client.lock().reconnect() {
+                self.last_published = None;
+                self.needs_reconnection.store(true, Ordering::Relaxed);
+                return Err(DiscordError::ReconnectionError(err.to_string()));
+            }
+        }
+        if !shown {
+            return Ok(lost);
+        }
+        debug!(
+            "Sending the activity for {} to Discord again",
+            self.player.identity()
+        );
+        self.last_sent = None;
+        let art_decision = self.health.lock().art_decision(track);
+        let result = self.update_activity(art_decision, None, None).await;
+        if matches!(result, Err(DiscordError::ActivityError(_))) {
+            self.last_player_state = None;
+            self.needs_reconnection.store(true, Ordering::Relaxed);
+        }
+        result.map(|_| true)
+    }
+
+    /// Rebuilds the shown activity after a reload, once the rate limit allows,
+    /// so the settings saved last are the ones that arrive. Returns whether it
+    /// did.
+    async fn refresh_shown(&mut self, track: &TrackFingerprint) -> Result<bool, DiscordError> {
+        if !self.refresh_pending
+            || !self
+                .discord_client
+                .as_ref()
+                .is_some_and(|client| client.lock().may_send())
+        {
+            return Ok(false);
+        }
+        let art_decision = self.health.lock().art_decision(track);
+        let result = self.update_activity(art_decision, None, None).await;
+        if matches!(result, Err(DiscordError::ActivityError(_))) {
+            self.last_player_state = None;
+            self.needs_reconnection.store(true, Ordering::Relaxed);
+        }
+        result.map(|_| true)
+    }
+
     /// Push current player state to Discord without consuming the player.
     /// Used on initial discovery in event-driven mode - signals only fire on changes,
     /// so the current state must be pushed once when a new player is first seen.
@@ -1104,8 +1229,6 @@ impl Presence {
     }
 
     fn ensure_connection(&mut self) -> Result<(), DiscordError> {
-        const MIN_RECONNECT_INTERVAL: Duration = Duration::from_secs(10);
-
         let Some(discord_client) = &self.discord_client else {
             return Ok(());
         };
@@ -1205,6 +1328,7 @@ impl Presence {
         expected: &UpdateSnapshot,
         checkpoint: &str,
     ) -> bool {
+        player.take_snapshot();
         let current_status = match player.get_playback_status() {
             Ok(status) => status,
             Err(err) => {
@@ -1314,6 +1438,8 @@ impl Presence {
         };
 
         if playback_status == PlaybackStatus::Stopped || playback_status == PlaybackStatus::Paused {
+            self.refresh_pending = false;
+            self.last_sent = None;
             if resolution.is_some() {
                 self.last_player_state = None;
             }
@@ -1547,6 +1673,8 @@ impl Presence {
         };
 
         if player_config.blocks_streaming(track_url_ref) {
+            self.refresh_pending = false;
+            self.last_sent = None;
             self.artwork.job = None;
             discord_client.lock().clear_pending();
             info!(
@@ -1738,7 +1866,11 @@ impl Presence {
             playback_state: format!("{playback_status:?}").to_lowercase(),
             discord_status: None,
         };
-        tokio::task::spawn_blocking(move || {
+        let unless_same_as = self
+            .refresh_pending
+            .then(|| self.last_sent.clone())
+            .flatten();
+        let sent = tokio::task::spawn_blocking(move || {
             if cover_for_push.is_none() || player_config.show_icon {
                 warn_if_invalid_icon(&player_config.icon, &player_identity);
             }
@@ -1751,9 +1883,14 @@ impl Presence {
                 activity_type,
                 status_display_type,
             });
+            let value = serde_json::to_value(&activity).unwrap_or_default();
+            if unless_same_as.is_some_and(|sent| looks_the_same(&sent, &value)) {
+                return Ok(None);
+            }
             discord_client
                 .lock()
                 .set_activity_tracked(activity)
+                .map(|()| Some(value))
                 .map_err(|err| DiscordError::ActivityError(err.to_string()))
         })
         .await
@@ -1765,8 +1902,14 @@ impl Presence {
             }
             err
         })?;
+        self.refresh_pending = false;
         self.discord_activity_is_set.store(true, Ordering::Relaxed);
         self.last_published = Some(published);
+        let Some(sent) = sent else {
+            debug!("Nothing visible changed for {}", self.player.identity());
+            return Ok(());
+        };
+        self.last_sent = Some(sent);
         if !self.error_logged.load(Ordering::Relaxed) {
             info!(
                 "Updated Discord activity for {} - {} ({:?})",
@@ -1781,6 +1924,9 @@ impl Presence {
     }
 
     pub async fn publish_ready_artwork(&mut self) -> Result<(), DiscordError> {
+        if self.is_stalled() {
+            return Ok(());
+        }
         let Some(job) = self.artwork.job.as_mut() else {
             return Ok(());
         };
@@ -1924,24 +2070,32 @@ impl Presence {
         template_manager: Arc<TemplateManager>,
         cover_manager: Arc<CoverManager>,
         config: Arc<ConfigManager>,
+        cover_changed: bool,
     ) {
         trace!(
             "Updating presence managers for player: {}",
             self.player.identity()
         );
-        self.artwork.clear();
-        self.artwork_art_source = None;
         self.template_manager = template_manager;
         self.cover_manager = cover_manager;
         self.config = config;
         trace!("Presence managers updated successfully");
 
-        self.last_player_state = None;
+        self.last_rendered_snapshot = None;
+        self.last_activity_texts = None;
         self.cmus.reset();
-        *self.last_pushed_track_id.lock() = None;
-        *self.last_pushed_track_url.lock() = None;
-        self.last_resolved_cover_art = None;
-        self.last_observed_track = None;
+        if cover_changed {
+            self.artwork.clear();
+            self.artwork_art_source = None;
+            self.last_resolved_cover_art = None;
+        }
+        // A shown activity is rebuilt in place. Anything else is looked at
+        // afresh, because the reload may have made it showable.
+        if self.discord_activity_is_set.load(Ordering::Relaxed) {
+            self.refresh_pending = true;
+        } else {
+            self.last_player_state = None;
+        }
     }
 
     /// Event-driven mode entry point. Returns `ShouldRemove` when the listener has terminated
@@ -1972,6 +2126,7 @@ impl Presence {
         };
 
         self.ensure_connection()?;
+        self.player.take_snapshot();
 
         let metadata = match self.read_metadata() {
             Ok(metadata) => metadata,
@@ -2166,20 +2321,22 @@ impl Drop for Presence {
 /// status. Used to detect stale-connection state where the stored
 /// `Presence::player` holds a connection to an old MPRIS object that was
 /// replaced (e.g. bridge pruning + re-creating its sources).
-async fn recheck_playback_status(bus_name: &str) -> Option<PlaybackStatus> {
-    let mut finder = PlayerFinder::new().ok()?;
-    finder.set_player_timeout_ms(3000);
-    let player = finder
-        .iter_players()
-        .ok()?
-        .filter_map(|p| p.ok())
-        .find(|p| p.bus_name() == bus_name)?;
-    player.get_playback_status().ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reload_sends_only_what_looks_different() {
+        let activity = |details: &str, start: u64| serde_json::json!({"details": details, "timestamps": {"start": start, "end": start + 100}});
+        let shown = activity("Song", 1000);
+        assert!(looks_the_same(&shown, &activity("Song", 1002)));
+        assert!(!looks_the_same(&shown, &activity("Song", 1030)));
+        assert!(!looks_the_same(&shown, &activity("Song by A", 1000)));
+        assert!(!looks_the_same(
+            &shown,
+            &serde_json::json!({"details": "Song"})
+        ));
+    }
 
     #[test]
     fn names_the_cause_that_blocks_the_others_first() {

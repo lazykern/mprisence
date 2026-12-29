@@ -58,6 +58,10 @@ impl TrayModel {
         self.players.iter().filter(|p| p.running).collect()
     }
 
+    fn discord_closed(&self) -> bool {
+        self.state.as_ref().is_some_and(|s| !s.discord_connected)
+    }
+
     fn is_on(&self) -> bool {
         self.connection.is_on()
     }
@@ -507,11 +511,22 @@ pub fn run_tray() -> Result<(), String> {
         .with_interface("org.freedesktop.DBus")
         .with_member("NameOwnerChanged")
         .with_path("/org/freedesktop/DBus");
+    let tx_player = tx.clone();
+    let model_player = model.clone();
+    ipc::watch_player_changes(&conn, move || {
+        if model_player.lock().unwrap().discord_closed() {
+            let _ = tx_player.send(TrayAction::Refresh);
+        }
+    });
+
     let tx_owner = tx.clone();
+    let model_owner = model.clone();
     let bus_name_owner = bus_name.clone();
     let _ = conn.add_match(owner_rule, move |_: (), c, msg| {
         let (name, _old, new_owner): (Option<&str>, Option<&str>, Option<&str>) = msg.get3();
-        if name == Some(service::BUS_NAME) {
+        let player_moved =
+            name.is_some_and(ipc::is_player_name) && model_owner.lock().unwrap().discord_closed();
+        if name == Some(service::BUS_NAME) || player_moved {
             let _ = tx_owner.send(TrayAction::Refresh);
         } else if name == Some(SNW_DEST) && new_owner.is_some_and(|s| !s.is_empty()) {
             register_with_watcher(c, &bus_name_owner);
