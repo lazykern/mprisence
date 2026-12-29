@@ -1195,7 +1195,7 @@ fn text_typed_in_a_piece_does_not_overwrite_a_change_on_disk() {
     page.button("Add text");
     page.type_into("Text", " live");
     let changed = page.file().replace("{{{title}}}text", "{{{title}}}disk");
-    std::fs::write(&page.config, &changed).unwrap();
+    std::fs::write(&*page.config, &changed).unwrap();
     page.harness.state_mut().snapshot.settings = Some(read_file(&page.config).unwrap());
     page.settle();
     page.harness.key_press(Key::Tab);

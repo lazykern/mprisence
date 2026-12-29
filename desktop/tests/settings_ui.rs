@@ -589,7 +589,6 @@ fn file_breaks(harness: &mut Harness<'static, View>) {
     harness.state_mut().snapshot.config.broken = Some(BrokenConfig {
         message: "config.toml has a syntax error on line 3".into(),
         line: Some(3),
-        snippet: None,
         editable: false,
     });
     harness.run();
