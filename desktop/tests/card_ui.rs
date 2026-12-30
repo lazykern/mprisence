@@ -539,6 +539,14 @@ fn a_helper_without_its_value_is_said_plainly() {
 }
 
 #[test]
+fn a_trailing_line_break_is_not_shown_in_your_own_line() {
+    let file = FILE.replace("\"{{{title}}}\"", "\"\"\"{{{album}}} x\\n\"\"\"");
+    let page = Page::new(&file, Part::First);
+    page.harness
+        .get_by_role_and_label(Role::RadioButton, "Your own line: Sample Album x");
+}
+
+#[test]
 fn pieces_add_move_and_remove() {
     let mut page = Page::new(FILE, Part::First);
     page.button("Pieces");

@@ -562,7 +562,7 @@ impl Editor<'_> {
             Some(r) => match &r.text {
                 None => "Not finished".into(),
                 Some(t) if t.trim().is_empty() => "Empty".into(),
-                Some(t) => normalized(t),
+                Some(t) => normalized(t).trim_end().replace(['\r', '\n'], " "),
             },
         }
     }
