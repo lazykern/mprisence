@@ -401,3 +401,116 @@ fn the_settings_say_which_link_the_user_changed() {
     assert_eq!(own("player:mpv"), Some(false));
     assert_eq!(own("player:strawberry"), Some(false));
 }
+
+#[test]
+fn remote_links_are_fetched_in_parallel() {
+    let desktop = Desktop::new();
+    let sources = desktop.sources("hicolor");
+    let delay = Duration::from_millis(120);
+    let count = REMOTE_WORKERS * 2;
+    let body = png(32, BLUE);
+    let fetch: Fetch = Arc::new(move |_| {
+        thread::sleep(delay);
+        Some(body.clone())
+    });
+    let icons = Icons::new(move || sources, fetch);
+    let started = Instant::now();
+    {
+        let inner = icons.0.lock().unwrap();
+        for i in 0..count {
+            let key = Key {
+                want: Want::Link(format!("https://example.com/p{i}.png")),
+                px: 48,
+            };
+            inner.jobs.send((key, Context::default())).unwrap();
+        }
+        for _ in 0..count {
+            assert!(inner
+                .done
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .1
+                .is_some());
+        }
+    }
+    let elapsed = started.elapsed();
+    let serial = delay * count as u32;
+    assert!(
+        elapsed < serial / 2,
+        "expected parallel fetch (serial {serial:?}, got {elapsed:?})"
+    );
+}
+
+#[test]
+fn the_same_link_is_never_fetched_twice_at_once() {
+    let desktop = Desktop::new();
+    let sources = desktop.sources("hicolor");
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (active_f, peak_f, calls_f) = (active.clone(), peak.clone(), calls.clone());
+    let body = png(32, GREEN);
+    let fetch: Fetch = Arc::new(move |_| {
+        let now = active_f.fetch_add(1, Ordering::SeqCst) + 1;
+        peak_f.fetch_max(now, Ordering::SeqCst);
+        calls_f.fetch_add(1, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(120));
+        active_f.fetch_sub(1, Ordering::SeqCst);
+        Some(body.clone())
+    });
+    let icons = Icons::new(move || sources, fetch);
+    let url = "https://example.com/shared.png".to_string();
+    let inner = icons.0.lock().unwrap();
+    for px in [32, 48, 96, 172] {
+        let key = Key {
+            want: Want::Link(url.clone()),
+            px,
+        };
+        inner.jobs.send((key, Context::default())).unwrap();
+    }
+    for _ in 0..4 {
+        assert!(inner
+            .done
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .1
+            .is_some());
+    }
+    assert_eq!(peak.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn visible_newer_frame_links_are_fetched_before_older_ones() {
+    let queue = RemoteQueue::new();
+    let make = |name: &str| Job {
+        key: Key {
+            want: Want::Link(format!("https://example.com/{name}.png")),
+            px: 48,
+        },
+        link: format!("https://example.com/{name}.png"),
+        fallback: None,
+        ctx: Context::default(),
+    };
+    let old = make("old");
+    let promoted = make("promoted");
+    let promoted_key = promoted.key.clone();
+    let fresh = make("fresh");
+    queue.push(old, 1);
+    queue.push(promoted, 1);
+    queue.push(fresh, 5);
+    queue.prioritize(&promoted_key, 10);
+
+    assert_eq!(
+        queue.take_next().as_deref(),
+        Some("https://example.com/promoted.png")
+    );
+    assert_eq!(
+        queue.take_next().as_deref(),
+        Some("https://example.com/fresh.png")
+    );
+    assert_eq!(
+        queue.take_next().as_deref(),
+        Some("https://example.com/old.png")
+    );
+}

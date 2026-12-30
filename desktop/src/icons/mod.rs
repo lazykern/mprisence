@@ -5,9 +5,9 @@
 mod decode;
 mod locate;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -29,6 +29,7 @@ const COPY_KEPT: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const MAX_PICTURES: usize = 256;
 /// The card crops one picture for every size.
 const LINK_PX: u32 = 172;
+const REMOTE_WORKERS: usize = 4;
 
 /// Gets the bytes behind a web link.
 pub type Fetch = Arc<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>;
@@ -109,6 +110,7 @@ struct Inner {
     slots: HashMap<Key, Slot>,
     jobs: mpsc::Sender<(Key, Context)>,
     done: mpsc::Receiver<Done>,
+    remote: Arc<RemoteQueue>,
 }
 
 /// Shared by every place that draws an icon.
@@ -127,11 +129,124 @@ struct Job {
     ctx: Context,
 }
 
+struct QueuedJob {
+    job: Job,
+    frame: u64,
+    seq: u64,
+}
+
+#[derive(Default)]
+struct RemoteState {
+    pending: VecDeque<QueuedJob>,
+    in_flight: HashMap<String, Vec<Job>>,
+    failed: HashMap<String, (usize, Instant)>,
+    next_seq: u64,
+    closed: bool,
+}
+
+struct RemoteQueue {
+    state: Mutex<RemoteState>,
+    ready: Condvar,
+}
+
+impl RemoteQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(RemoteState::default()),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn push(&self, job: Job, frame: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(waiters) = state.in_flight.get_mut(&job.link) {
+            waiters.push(job);
+            return;
+        }
+        let seq = state.next_seq;
+        state.next_seq = seq.wrapping_add(1);
+        state.pending.push_back(QueuedJob { job, frame, seq });
+        self.ready.notify_one();
+    }
+
+    fn prioritize(&self, key: &Key, frame: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in &mut state.pending {
+            if entry.job.key == *key && frame > entry.frame {
+                entry.frame = frame;
+            }
+        }
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        self.ready.notify_all();
+    }
+
+    fn take_next(&self) -> Option<String> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some((best, _)) = state
+                .pending
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, entry)| (entry.frame, std::cmp::Reverse(entry.seq)))
+            {
+                let first = state.pending.remove(best).unwrap().job;
+                let link = first.link.clone();
+                let mut waiters = vec![first];
+                let mut i = 0;
+                while i < state.pending.len() {
+                    if state.pending[i].job.link == link {
+                        waiters.push(state.pending.remove(i).unwrap().job);
+                    } else {
+                        i += 1;
+                    }
+                }
+                state.in_flight.insert(link.clone(), waiters);
+                return Some(link);
+            }
+            if state.closed {
+                return None;
+            }
+            state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn is_waiting(&self, link: &str) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.failed.get(link).is_some_and(|(times, at)| {
+            LINK_RETRY
+                .get(times - 1)
+                .is_none_or(|wait| at.elapsed() < *wait)
+        })
+    }
+
+    fn finish(&self, link: &str, outcome: Option<Result<(), ()>>) -> Vec<Job> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match outcome {
+            Some(Ok(())) => {
+                state.failed.remove(link);
+            }
+            Some(Err(())) => {
+                let entry = state
+                    .failed
+                    .entry(link.to_string())
+                    .or_insert((0, Instant::now()));
+                *entry = (entry.0 + 1, Instant::now());
+            }
+            None => {}
+        }
+        state.in_flight.remove(link).unwrap_or_default()
+    }
+}
+
 /// Works through the sources that need no network.
 struct Local {
     locator: Locator,
     cache_dir: Option<PathBuf>,
-    remote: mpsc::Sender<Job>,
+    remote: Arc<RemoteQueue>,
 }
 
 enum Found {
@@ -217,19 +332,21 @@ impl Local {
                 Found::Picture(image) => Some(image),
                 Found::Nothing => None,
                 Found::Fetch(link, fallback) => {
+                    let frame = ctx.cumulative_frame_nr();
                     let job = Job {
                         key,
                         link,
                         fallback,
                         ctx,
                     };
-                    let _ = self.remote.send(job);
+                    self.remote.push(job, frame);
                     continue;
                 }
             };
             let _ = done.send((key, image));
             ctx.request_repaint_after(REPAINT_IN);
         }
+        self.remote.close();
     }
 }
 
@@ -264,56 +381,45 @@ fn keep_copy(dir: &Path, link: &str, bytes: &[u8]) {
     }
 }
 
-/// One link at a time, so the service is never asked for many at once.
 fn work_remote(
-    jobs: mpsc::Receiver<Job>,
+    queue: Arc<RemoteQueue>,
     done: mpsc::Sender<Done>,
     fetch: Fetch,
     cache_dir: Option<PathBuf>,
 ) {
-    let mut failed: HashMap<String, (usize, Instant)> = HashMap::new();
-    for job in jobs {
-        let Job {
-            key,
-            link,
-            fallback,
-            ctx,
-        } = job;
-        let square = match &key.want {
-            Want::Link(_) => true,
-            Want::Player(player) => player.discord_first,
-        };
+    while let Some(link) = queue.take_next() {
         // Another size of the same link may have fetched it meanwhile.
-        let bytes = cache_dir
-            .as_deref()
-            .and_then(|dir| kept_copy(dir, &link))
-            .or_else(|| {
-                let waits = failed.get(&link).is_some_and(|(times, at)| {
-                    LINK_RETRY
-                        .get(times - 1)
-                        .is_none_or(|wait| at.elapsed() < *wait)
-                });
-                if waits {
-                    return None;
-                }
-                let Some(bytes) =
-                    fetch(&link).filter(|bytes| decode::picture(bytes, 16, false).is_some())
-                else {
-                    let entry = failed.entry(link.clone()).or_insert((0, Instant::now()));
-                    *entry = (entry.0 + 1, Instant::now());
-                    return None;
-                };
-                failed.remove(&link);
+        let (bytes, outcome) =
+            if let Some(bytes) = cache_dir.as_deref().and_then(|dir| kept_copy(dir, &link)) {
+                (Some(bytes), Some(Ok(())))
+            } else if queue.is_waiting(&link) {
+                (None, None)
+            } else if let Some(bytes) =
+                fetch(&link).filter(|bytes| decode::picture(bytes, 16, false).is_some())
+            {
                 if let Some(dir) = &cache_dir {
                     keep_copy(dir, &link, &bytes);
                 }
-                Some(bytes)
-            });
-        let image = bytes
-            .and_then(|b| decode::picture(&b, key.px, square))
-            .or(fallback);
-        let _ = done.send((key, image));
-        ctx.request_repaint_after(REPAINT_IN);
+                (Some(bytes), Some(Ok(())))
+            } else {
+                (None, Some(Err(())))
+            };
+        let waiters = queue.finish(&link, outcome);
+        for Job {
+            key, fallback, ctx, ..
+        } in waiters
+        {
+            let square = match &key.want {
+                Want::Link(_) => true,
+                Want::Player(player) => player.discord_first,
+            };
+            let image = bytes
+                .as_deref()
+                .and_then(|b| decode::picture(b, key.px, square))
+                .or(fallback);
+            let _ = done.send((key, image));
+            ctx.request_repaint_after(REPAINT_IN);
+        }
     }
 }
 
@@ -336,20 +442,28 @@ impl Icons {
     pub fn new(sources: impl FnOnce() -> Sources + Send + 'static, fetch: Fetch) -> Self {
         let (jobs, job_queue) = mpsc::channel();
         let (done_tx, done) = mpsc::channel();
+        let remote = Arc::new(RemoteQueue::new());
+        let remote_for_local = remote.clone();
         let _ = thread::Builder::new()
             .name("mprisence-icons".into())
             .spawn(move || {
                 let sources = sources();
                 let cache_dir = sources.cache_dir.clone();
-                let (remote, remote_queue) = mpsc::channel();
-                let (done, dir) = (done_tx.clone(), cache_dir.clone());
-                let _ = thread::Builder::new()
-                    .name("mprisence-icon-links".into())
-                    .spawn(move || work_remote(remote_queue, done, fetch, dir));
+                for i in 0..REMOTE_WORKERS {
+                    let (queue, done, fetch, dir) = (
+                        remote_for_local.clone(),
+                        done_tx.clone(),
+                        fetch.clone(),
+                        cache_dir.clone(),
+                    );
+                    let _ = thread::Builder::new()
+                        .name(format!("mprisence-icon-links-{i}"))
+                        .spawn(move || work_remote(queue, done, fetch, dir));
+                }
                 Local {
                     locator: Locator::new(sources),
                     cache_dir,
-                    remote,
+                    remote: remote_for_local,
                 }
                 .work(job_queue, done_tx);
             });
@@ -358,6 +472,7 @@ impl Icons {
             slots: HashMap::new(),
             jobs,
             done,
+            remote,
         })))
     }
 
@@ -388,7 +503,10 @@ impl Icons {
         }
         match inner.slots.get(&key) {
             Some(Slot::Ready(texture)) => return Some(texture.clone()),
-            Some(Slot::Loading) => return None,
+            Some(Slot::Loading) => {
+                inner.remote.prioritize(&key, ctx.cumulative_frame_nr());
+                return None;
+            }
             Some(Slot::Failed(at)) if at.elapsed() < RETRY_AFTER => return None,
             _ => {}
         }
@@ -425,6 +543,9 @@ pub fn paint(
     discord_first: bool,
     tint: egui::Color32,
 ) -> bool {
+    if !ui.is_rect_visible(rect) {
+        return false;
+    }
     let ctx = ui.ctx();
     let icons = Icons::of(ctx);
     let (link, own) = {
