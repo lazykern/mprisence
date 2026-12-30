@@ -330,8 +330,8 @@ fn enable_systemd(login_only: bool) -> Result<(), Error> {
     let refresh_user_unit = current.path.as_ref() == Some(&user_path)
         && (current.managed || file_is_legacy_unit(&user_path));
     if !current.installed || refresh_user_unit {
-        let executable = stable_executable()?;
-        let unit = render_systemd_unit(&executable)?;
+        let (executable, args) = daemon_launch_command()?;
+        let unit = render_systemd_unit_with_args(&executable, args)?;
         write_atomic(&user_path, &unit)?;
         checked_systemctl(&["daemon-reload"])?;
     }
@@ -353,19 +353,20 @@ fn disable_systemd(login_only: bool) -> Result<(), Error> {
 
 fn enable_desktop(login_only: bool) -> Result<(), Error> {
     let user_path = desktop_user_path();
-    let executable = stable_executable()?;
+    let (executable, args) = daemon_launch_command()?;
     if user_path.exists() && !file_is_managed(&user_path) {
         let content = fs::read_to_string(&user_path)?;
         if desktop_hidden(&content) {
             write_atomic(&user_path, &set_desktop_hidden(&content, false))?;
         }
     } else if user_path.exists() || !desktop_system_paths().into_iter().any(|path| path.exists()) {
-        let entry = render_desktop_entry(&executable)?;
+        let entry = render_desktop_entry_with_args(&executable, args)?;
         write_atomic(&user_path, &entry)?;
     }
 
     if !login_only {
         Command::new(executable)
+            .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -428,6 +429,10 @@ fn config_home() -> PathBuf {
 }
 
 fn stable_executable() -> Result<PathBuf, Error> {
+    if let Some(appimage) = crate::appimage::path() {
+        return Ok(appimage);
+    }
+
     let daemon = crate::service::find_daemon_exe().map_err(autostart_error)?;
     let canonical_daemon = fs::canonicalize(&daemon).unwrap_or_else(|_| daemon.clone());
 
@@ -446,17 +451,42 @@ fn stable_executable() -> Result<PathBuf, Error> {
     Ok(daemon)
 }
 
+fn daemon_launch_command() -> Result<(PathBuf, &'static [&'static str]), Error> {
+    if let Some(appimage) = crate::appimage::path() {
+        return Ok((appimage, &["mprisenced"]));
+    }
+    Ok((stable_executable()?, &[]))
+}
+
+fn format_exec_line(quoted_executable: String, args: &[&str]) -> String {
+    if args.is_empty() {
+        quoted_executable
+    } else {
+        format!("{quoted_executable} {}", args.join(" "))
+    }
+}
+
+#[cfg(test)]
 fn render_systemd_unit(executable: &Path) -> Result<String, Error> {
-    let executable = quote_systemd_path(executable)?;
+    render_systemd_unit_with_args(executable, &[])
+}
+
+fn render_systemd_unit_with_args(executable: &Path, args: &[&str]) -> Result<String, Error> {
+    let exec = format_exec_line(quote_systemd_path(executable)?, args);
     Ok(format!(
-        "# {MANAGED_MARKER}\n[Unit]\nDescription=Discord Rich Presence for MPRIS media players\n\n[Service]\nType=simple\nExecStart={executable}\nRestart=on-failure\nRestartSec=10\nEnvironment=RUST_LOG=info\nEnvironment=RUST_BACKTRACE=1\n\n[Install]\nWantedBy=default.target\n"
+        "# {MANAGED_MARKER}\n[Unit]\nDescription=Discord Rich Presence for MPRIS media players\n\n[Service]\nType=simple\nExecStart={exec}\nRestart=on-failure\nRestartSec=10\nEnvironment=RUST_LOG=info\nEnvironment=RUST_BACKTRACE=1\n\n[Install]\nWantedBy=default.target\n"
     ))
 }
 
+#[cfg(test)]
 fn render_desktop_entry(executable: &Path) -> Result<String, Error> {
-    let executable = quote_desktop_exec(executable)?;
+    render_desktop_entry_with_args(executable, &[])
+}
+
+fn render_desktop_entry_with_args(executable: &Path, args: &[&str]) -> Result<String, Error> {
+    let exec = format_exec_line(quote_desktop_exec(executable)?, args);
     Ok(format!(
-        "# {MANAGED_MARKER}\n[Desktop Entry]\nType=Application\nName=mprisence\nComment=Discord Rich Presence for media players\nExec={executable}\nTerminal=false\nHidden=false\n"
+        "# {MANAGED_MARKER}\n[Desktop Entry]\nType=Application\nName=mprisence\nComment=Discord Rich Presence for media players\nExec={exec}\nTerminal=false\nHidden=false\n"
     ))
 }
 
@@ -470,11 +500,12 @@ fn quote_systemd_path(path: &Path) -> Result<String, Error> {
     let escaped = value
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
-        .replace('%', "%%");
+        .replace('%', "%%")
+        .replace('$', "$$");
     Ok(format!("\"{escaped}\""))
 }
 
-fn quote_desktop_exec(path: &Path) -> Result<String, Error> {
+pub fn quote_desktop_exec(path: &Path) -> Result<String, Error> {
     let value = path_to_str(path)?;
     if value.contains(['\n', '\r']) {
         return Err(autostart_error(
@@ -482,10 +513,11 @@ fn quote_desktop_exec(path: &Path) -> Result<String, Error> {
         ));
     }
     let escaped = value
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('`', "\\`")
-        .replace('$', "\\$");
+        .replace('\\', "\\\\\\\\")
+        .replace('"', "\\\\\"")
+        .replace('`', "\\\\`")
+        .replace('$', "\\\\$")
+        .replace('%', "%%");
     Ok(format!("\"{escaped}\""))
 }
 
@@ -649,5 +681,21 @@ mod tests {
     fn graphical_session_detection_requires_a_nonempty_value() {
         assert!(!has_nonempty_value(["", ""]));
         assert!(has_nonempty_value(["", "KDE"]));
+    }
+
+    #[test]
+    fn appimage_unit_and_desktop_entry_quote_special_paths() {
+        let appimage = Path::new("/home/My Apps/mprisence %1 $HOME \"q\".AppImage");
+        let unit = render_systemd_unit_with_args(appimage, &["mprisenced"]).unwrap();
+        assert!(unit.contains(
+            "ExecStart=\"/home/My Apps/mprisence %%1 $$HOME \\\"q\\\".AppImage\" mprisenced"
+        ));
+        assert!(!unit.contains("/tmp/.mount_"));
+
+        let entry = render_desktop_entry_with_args(appimage, &["mprisenced"]).unwrap();
+        assert!(entry.contains(
+            "Exec=\"/home/My Apps/mprisence %%1 \\\\$HOME \\\\\"q\\\\\".AppImage\" mprisenced"
+        ));
+        assert!(!entry.contains("/tmp/.mount_"));
     }
 }

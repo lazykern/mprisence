@@ -27,6 +27,10 @@ const CHROME_STORE_URL: &str =
     "https://chromewebstore.google.com/detail/pnkkjbdopihogobhhjbgapbpfccinjjo";
 pub const HOST_NAME: &str = "mprisence.web.bridge";
 const HOST_MANIFEST_FILENAME: &str = "mprisence.web.bridge.json";
+const WRAPPER_FILENAME: &str = "mprisence-web-host";
+const WRAPPER_HEADER: &str = "#!/bin/sh\n";
+const WRAPPER_PREFIX: &str = "exec ";
+const WRAPPER_SUFFIX: &str = " mprisence \"$@\"\n";
 const BRIDGE_LOG_PATH: &str = "/tmp/bridge-stderr.log";
 
 pub fn init_host_logging() {
@@ -239,9 +243,98 @@ async fn handle_extension_message(
     }
 }
 
+fn wrapper_path() -> Option<PathBuf> {
+    dirs::data_dir().map(|dir| dir.join("mprisence").join(WRAPPER_FILENAME))
+}
+
+fn quote_shell_arg(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn render_wrapper(appimage: &Path) -> Result<String, String> {
+    let value = appimage
+        .to_str()
+        .ok_or_else(|| "AppImage path is not valid UTF-8".to_string())?;
+    if value.contains(['\n', '\r']) {
+        return Err("AppImage path contains a newline".to_string());
+    }
+    Ok(format!(
+        "{WRAPPER_HEADER}{WRAPPER_PREFIX}{}{WRAPPER_SUFFIX}",
+        quote_shell_arg(value)
+    ))
+}
+
+fn parse_wrapper_target(content: &str) -> Option<PathBuf> {
+    let rest = content
+        .strip_prefix(WRAPPER_HEADER)?
+        .strip_prefix(WRAPPER_PREFIX)?
+        .strip_suffix(WRAPPER_SUFFIX)?;
+    let inner = rest.strip_prefix('\'')?.strip_suffix('\'')?;
+    Some(PathBuf::from(inner.replace("'\\''", "'")))
+}
+
+fn write_wrapper(appimage: &Path) -> Result<PathBuf, String> {
+    let path = wrapper_path().ok_or_else(|| "could not resolve user data directory".to_string())?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create wrapper dir: {e}"))?;
+    }
+    let content = render_wrapper(appimage)?;
+    std::fs::write(&path, content).map_err(|e| format!("write web host wrapper: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod web host wrapper: {e}"))?;
+    }
+    Ok(path)
+}
+
+fn manifest_binary() -> PathBuf {
+    if let Some(appimage) = crate::appimage::path() {
+        return write_wrapper(&appimage).expect("could not write web host wrapper");
+    }
+    std::env::current_exe().expect("could not resolve bridge binary path")
+}
+
+fn all_manifest_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![manifest_dir_firefox()];
+    dirs.extend(chromium_manifest_targets().into_iter().map(|(_, dir)| dir));
+    dirs
+}
+
+fn any_manifest_uses(target: &Path) -> bool {
+    let Some(target_str) = target.to_str() else {
+        return false;
+    };
+    all_manifest_dirs().into_iter().any(|dir| {
+        let Ok(content) = std::fs::read_to_string(dir.join(HOST_MANIFEST_FILENAME)) else {
+            return false;
+        };
+        serde_json::from_str::<serde_json::Value>(&content)
+            .ok()
+            .and_then(|manifest| manifest.get("path")?.as_str().map(|p| p == target_str))
+            .unwrap_or(false)
+    })
+}
+
+fn check_manifest_target(binary_path: &str) -> Result<(), String> {
+    let path = Path::new(binary_path);
+    if !path.exists() {
+        return Err("binary missing/stale".to_string());
+    }
+    if let Ok(content) = std::fs::read_to_string(path) {
+        if let Some(target) = parse_wrapper_target(&content) {
+            if !target.is_file() {
+                return Err(format!("AppImage missing: {}", target.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub async fn install(browsers: Vec<String>) {
     let requested = |name: &str| browsers.is_empty() || browsers.iter().any(|b| b == name);
-    let binary = std::env::current_exe().expect("could not resolve bridge binary path");
+    let binary = manifest_binary();
 
     if requested("firefox") {
         install_firefox_manifest(&binary);
@@ -373,12 +466,18 @@ pub async fn uninstall(browsers: Vec<String>) {
             }
         }
     }
+    if let Some(wrapper) = wrapper_path() {
+        if wrapper.exists() && !any_manifest_uses(&wrapper) {
+            std::fs::remove_file(&wrapper).ok();
+            println!("✗ Removed wrapper: {}", wrapper.display());
+        }
+    }
 }
 
 pub async fn doctor() {
     println!("🧑‍⚕️ mprisence web doctor\n");
 
-    let binary = std::env::current_exe().ok();
+    let binary = crate::appimage::path().or_else(|| std::env::current_exe().ok());
     match &binary {
         Some(p) => println!("✓ Binary: {}", p.display()),
         None => println!("✗ Binary: could not resolve"),
@@ -393,21 +492,21 @@ pub async fn doctor() {
             match std::fs::read_to_string(&manifest_path) {
                 Ok(content) => {
                     if let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&content) {
-                        let path_ok = manifest
-                            .get("path")
-                            .and_then(|p| p.as_str())
-                            .map(|p| Path::new(p).exists())
-                            .unwrap_or(false);
-                        if path_ok {
-                            println!(
-                                "✓ {browser} manifest: {} (binary OK)",
-                                manifest_path.display()
-                            );
-                        } else {
-                            println!(
+                        match manifest.get("path").and_then(|p| p.as_str()) {
+                            Some(p) => match check_manifest_target(p) {
+                                Ok(()) => println!(
+                                    "✓ {browser} manifest: {} (binary OK)",
+                                    manifest_path.display()
+                                ),
+                                Err(reason) => println!(
+                                    "⚠ {browser} manifest: {} ({reason})",
+                                    manifest_path.display()
+                                ),
+                            },
+                            None => println!(
                                 "⚠ {browser} manifest: {} (binary missing/stale)",
                                 manifest_path.display()
-                            );
+                            ),
                         }
                     } else {
                         println!(
@@ -558,6 +657,7 @@ async fn debug_fake_player_inner(mpris_name: String) {
 #[cfg(test)]
 mod doctor_tests {
     use super::is_browser_integration;
+    use std::path::Path;
 
     #[test]
     fn flags_browser_and_plasma_integrations() {
@@ -579,5 +679,36 @@ mod doctor_tests {
         assert!(!is_browser_integration("mprisence_web.youtube.pabc"));
         // substring must not false-match (e.g. a player literally named "chromed")
         assert!(!is_browser_integration("chromed"));
+    }
+
+    #[test]
+    fn wrapper_quotes_special_appimage_paths_and_round_trips() {
+        let appimage = Path::new("/home/My App's/mprisence %1 $HOME \"q\".AppImage");
+        let content = super::render_wrapper(appimage).unwrap();
+        assert!(content.starts_with("#!/bin/sh\nexec '"));
+        assert!(content.ends_with("' mprisence \"$@\"\n"));
+        assert!(!content.contains("/tmp/.mount_"));
+        assert_eq!(
+            super::parse_wrapper_target(&content).as_deref(),
+            Some(appimage)
+        );
+    }
+
+    #[test]
+    fn doctor_check_reports_missing_appimage_in_wrapper() {
+        let dir =
+            std::env::temp_dir().join(format!("mprisence-web-doctor-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing.AppImage");
+        let wrapper = dir.join("wrapper");
+        std::fs::write(&wrapper, super::render_wrapper(&missing).unwrap()).unwrap();
+
+        let err = super::check_manifest_target(wrapper.to_str().unwrap()).unwrap_err();
+        assert!(err.contains("AppImage missing"), "{err}");
+
+        std::fs::write(&missing, b"").unwrap();
+        assert!(super::check_manifest_target(wrapper.to_str().unwrap()).is_ok());
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

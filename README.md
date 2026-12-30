@@ -110,9 +110,27 @@ Releases after 1.10.2 need Debian 12, Ubuntu 22.04, Linux Mint 21 or newer. Down
 sudo apt install ./mprisence_*.deb
 ```
 
-#### Other Linux (prebuilt)
+#### AppImage
 
-Download `mprisence-v<version>-x86_64-unknown-linux-gnu.tar.gz` from [GitHub Releases](https://github.com/lazykern/mprisence/releases) and put `mprisence` and `mprisenced` in a folder on your `PATH`. For the desktop app also download `mprisence-desktop-v<version>-x86_64-unknown-linux-gnu.tar.gz`. It holds the program, the menu entry (`.desktop`) and the icons to copy to `~/.local/share/applications` and `~/.local/share/icons`.
+Download `mprisence-v<version>-x86_64.AppImage` from [GitHub Releases](https://github.com/lazykern/mprisence/releases). It contains the [desktop app](#6-desktop-app-optional), the background service and the command line tool. You do not need to install anything else. Make it executable and run it:
+
+```bash
+chmod +x mprisence-v<version>-x86_64.AppImage
+./mprisence-v<version>-x86_64.AppImage
+```
+
+Pass `mprisence` or `mprisenced` as the first argument to run the command line tool or the service directly:
+
+```bash
+./mprisence-v<version>-x86_64.AppImage mprisence players list
+./mprisence-v<version>-x86_64.AppImage mprisenced
+```
+
+If you move the AppImage file to another path, turn autostart and the browser bridge on again so the saved entries point to the new path.
+
+#### Other Linux (prebuilt tarballs)
+
+The tarballs are separate downloads on [GitHub Releases](https://github.com/lazykern/mprisence/releases). `mprisence-v<version>-x86_64-unknown-linux-gnu.tar.gz` contains the background service and the command line tool. Put `mprisence` and `mprisenced` in a folder on your `PATH`. `mprisence-desktop-v<version>-x86_64-unknown-linux-gnu.tar.gz` contains the desktop app, the menu entry (`.desktop`) and the icons. Copy the menu entry and the icons to `~/.local/share/applications` and `~/.local/share/icons`.
 
 #### crates.io
 

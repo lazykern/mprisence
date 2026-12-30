@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+
+here=$(dirname -- "$(readlink -f -- "$0")")
+appdir=${APPDIR:-$here}
+
+case "${1-}" in
+    mprisence)
+        shift
+        exec "$appdir/usr/bin/mprisence" "$@"
+        ;;
+    mprisenced)
+        shift
+        exec "$appdir/usr/bin/mprisenced" "$@"
+        ;;
+    *)
+        exec "$appdir/usr/bin/mprisence-desktop" "$@"
+        ;;
+esac

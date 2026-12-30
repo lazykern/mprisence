@@ -669,6 +669,7 @@ impl Worker {
             BackendCommand::OpenPath(target) => {
                 let mut open = Command::new("xdg-open");
                 open.arg(&target);
+                mprisence::appimage::strip_env(&mut open);
                 if let Err(err) = spawn_reaped(open) {
                     self.send(BackendEvent::Error(format!(
                         "Could not open {target}: {err}"
