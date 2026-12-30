@@ -16,20 +16,20 @@
 
 </div>
 
-Reads MPRIS metadata over D-Bus → renders Discord Rich Presence → syncs with current media.
+mprisence reads what your media player is playing over MPRIS and shows it on Discord.
 
-Works with **VLC, MPV, Rhythmbox, Strawberry, CMUS, MPD, [and more](#supported-players)**. Has a [browser bridge](#web-players) for web players (YouTube Music, SoundCloud, etc.) when browser MPRIS is not enough.
+It works with **VLC, MPV, Rhythmbox, Strawberry, CMUS, MPD and [more](#supported-players)**. A [browser bridge](#web-players) covers web players such as YouTube Music and SoundCloud when the browser's own MPRIS data falls short.
 
 <p align="center">
   <img src="assets/example.gif" alt="mprisence demo: Strawberry playing through Discord" width="548" />
   <br/>
-  <em>Local player → Discord status, no config needed</em>
+  <em>Strawberry on Discord with the default config</em>
 </p>
 
 <p align="center">
   <img src="assets/app-status.png" alt="The mprisence window with the card preview and the players that are open" width="560" />
   <br/>
-  <em>The desktop app: see the card, turn players on or off, edit the text</em>
+  <em>The desktop app with the card preview and the open players</em>
 </p>
 
 ## Overview
@@ -55,17 +55,17 @@ supported website
 
 ### Highlights
 
-- No config required for common local-player setups
-- [Desktop app](#6-desktop-app-optional) and optional tray icon to turn players on or off, add new ones and edit the Discord card without touching `config.toml`
-- Handlebars templates for title, artist, album, player name, status, duration, IDs, and more
-- Per-player and per-site overrides for app ID, icon, activity type, streaming policy, and status text
+- Common local players work without a config
+- A [desktop app](#6-desktop-app-optional) with an optional tray icon edits the card, adds players and turns them on or off without `config.toml`
+- Handlebars templates for title, artist, album, player name, status, duration and IDs
+- Per-player and per-site overrides for app ID, icon, activity type, streaming policy and status text
 - Cover art from metadata, local files, Catbox/Litterbox, MusicBrainz, or ImgBB
 - Hot reload for most config changes
-- Browser bridge for better metadata, cover art, URLs, and controls on web players
+- A browser bridge for the metadata, cover art, URLs and controls of web players
 
 ## Supported players
 
-Bundled presets in [`config/config.default.toml`](./config/config.default.toml). No setup needed - start `mprisence` and these appear in Discord automatically.
+The presets are in [`config/config.default.toml`](./config/config.default.toml). Start `mprisence` and these players show up on Discord.
 
 **Local players (MPRIS):** Audacious, Amberol, Clementine, CMUS, Elisa, Euphonica, Feishin, Fooyin, Gapless, Gelly, Haruna, Harmony Music, Kew, Lollypop, Media Player Classic Qute Theater, MPV, MPD, Musikcube, MusicBee, QMMP, Quod Libet, Quester, Rhythmbox, AmpCast, SMPlayer, Spotify (legacy), Strawberry, Supersonic, VLC.
 
@@ -74,8 +74,8 @@ Bundled presets in [`config/config.default.toml`](./config/config.default.toml).
 ## Quick start
 
 > [!NOTE]
-> This covers **local media players** (VLC, MPV, Strawberry, etc.).
-> For web players (YouTube Music, SoundCloud, etc.), see [Web players](#web-players).
+> This covers local media players such as VLC, MPV and Strawberry.
+> Web players such as YouTube Music and SoundCloud are in [Web players](#web-players).
 
 ### 1. Install
 
@@ -104,7 +104,7 @@ The desktop app needs mprisence 1.12.0 or newer. If nixpkgs is behind, use the p
 
 #### Debian / Ubuntu
 
-Releases after 1.10.2 need Debian 12, Ubuntu 22.04, Linux Mint 21 or newer. Download the `.deb` from [GitHub Releases](https://github.com/lazykern/mprisence/releases). It installs the service, the command line tool and the [desktop app](#6-desktop-app-optional). Then:
+Releases after 1.10.2 need Debian 12, Ubuntu 22.04, Linux Mint 21 or newer. Download the `.deb` from [GitHub Releases](https://github.com/lazykern/mprisence/releases). It installs the service, the command line tool and the [desktop app](#6-desktop-app-optional). Install it with:
 
 ```bash
 sudo apt install ./mprisence_*.deb
@@ -131,7 +131,7 @@ cargo install --path desktop   # the desktop app, optional
 ```
 
 > [!TIP]
-> Prefer a window to the terminal? Install the [desktop app](#6-desktop-app-optional) too, open it from your application menu and turn on "Show on Discord".
+> The [desktop app](#6-desktop-app-optional) does the same from a window. Open it from your application menu and turn on "Show on Discord".
 
 ### 2. Start it
 
@@ -139,7 +139,7 @@ cargo install --path desktop   # the desktop app, optional
 mprisence
 ```
 
-Run in foreground first to verify it picks up your player. Stop with Ctrl+C.
+Run it in the foreground first to see whether it finds your player. Ctrl+C stops it.
 
 ### 3. Verify
 
@@ -150,7 +150,7 @@ mprisence players list
 mprisence players list --detailed
 ```
 
-If you see your player listed, Discord shows your activity within seconds.
+Once your player is listed, Discord shows your activity within seconds.
 
 Example:
 ```
@@ -201,8 +201,7 @@ mprisence status --json
 
 When a systemd user unit is installed, `start` and `stop` use
 `systemctl --user`. Otherwise they manage the process using its session bus
-name, and also find a 1.11.1 or older mprisence, which has none. If autostart is enabled, `mprisence stop` warns that mprisence will
-start again at the next login.
+name. They also find a 1.11.1 or older mprisence, which has no such name. With autostart enabled, `mprisence stop` warns that mprisence starts again at the next login.
 
 Inspect, show, hide, or add players and websites:
 
@@ -217,46 +216,46 @@ mprisence players add "Example" --website https://example.com
 JSON commands print `"format": 1` to stdout only, and errors print one plain
 sentence to stderr with a non-zero exit code.
 
-The same things are in the [desktop app](#6-desktop-app-optional).
+The [desktop app](#6-desktop-app-optional) does all of this too.
 
 ### 6. Desktop app (optional)
 
-`mprisence-desktop` is a window for everything you can otherwise do in the terminal or in `config.toml`.
+`mprisence-desktop` is a window that does what the terminal commands and `config.toml` do.
 
-- **Status:** the Discord card as it is sent now, and the players that are open, each with a switch.
-- **Players:** every known player and website, with a button to add your own, from what is playing or by hand.
-- **Card:** click any line, the cover or the player icon on the preview to change its text, with conditions and the template code when you want them.
-- **Settings:** every setting. Your comments and the order of `config.toml` stay, and each change can be undone.
+- **Status** shows the card Discord gets right now and the open players, each with a switch.
+- **Players** lists every known player and website. You can add your own from what is playing or by hand.
+- **Card** lets you click a line, the cover or the player icon on the preview and change its text. Conditions and the template code are there when you need them.
+- **Settings** has every setting. Your comments and the order of `config.toml` stay, and each change can be undone.
 
 <p align="center">
   <img src="assets/app-players.png" alt="Players and websites, each with a switch" width="400" />
   <img src="assets/app-card-editor.png" alt="Editing the first line of the card" width="400" />
 </p>
 
-Open it from your application menu (the `.deb` and the Arch packages add an entry) or run `mprisence-desktop`. It needs mprisence 1.12.0 or newer, which the packages already pull in. With `cargo install`, install both programs and note that `cargo install` does not add an application menu entry.
+Open it from your application menu or run `mprisence-desktop`. The `.deb` and the Arch packages add the menu entry, `cargo install` does not. The app needs mprisence 1.12.0 or newer, which the packages pull in, so with `cargo install` install both programs.
 
-It runs on Wayland and X11 and needs OpenGL, xkbcommon and fontconfig at run time.
+It runs on Wayland and X11 and needs OpenGL, xkbcommon and fontconfig.
 
 #### Tray icon
 
-Turn on "Show a tray icon" in Settings. The menu has the on/off switch, a checkmark for each open player, "Open mprisence" and "Remove tray icon". A left click opens the window.
+Turn on "Show a tray icon" in Settings. The menu has the on/off switch, a checkmark for each open player, "Open mprisence" and "Remove tray icon", and a left click opens the window.
 
 #### GNOME
 
-The window works on GNOME as it is. The tray icon needs the AppIndicator extension, because GNOME has no tray of its own.
+The window works on GNOME as it is. The tray icon needs the AppIndicator extension because GNOME has no tray.
 
 - Ubuntu ships it and turns it on.
 - Fedora: `sudo dnf install gnome-shell-extension-appindicator`
 - Debian: `sudo apt install gnome-shell-extension-appindicator`
 - Arch: `sudo pacman -S gnome-shell-extension-appindicator`
-- Or get it from [extensions.gnome.org](https://extensions.gnome.org/extension/615/appindicator-support/).
+- Anywhere else, get it from [extensions.gnome.org](https://extensions.gnome.org/extension/615/appindicator-support/).
 
-Then enable it, for example with `gnome-extensions enable appindicatorsupport@rgcjonas.gmail.com`, and log out and in once. Without it you can still use the window.
+Enable it with `gnome-extensions enable appindicatorsupport@rgcjonas.gmail.com` and log out and in once.
 
 ## Configuration
 
 > [!TIP]
-> No config file needed for first run. Create one for overrides.
+> The first run needs no config file. Create one to override defaults.
 
 Config path: `~/.config/mprisence/config.toml`
 
@@ -517,7 +516,7 @@ Check:
 4. Player visible in `mprisence players list`
 5. Logs show no errors
 
-The [desktop app](#6-desktop-app-optional) shows the same checks on its Status page, such as "cannot connect to Discord".
+The [desktop app](#6-desktop-app-optional) shows the same checks on its Status page, for example "cannot connect to Discord".
 
 ```bash
 mprisence autostart status
@@ -552,7 +551,7 @@ tail -f /tmp/bridge-stderr.log
 
 ### Tray icon missing
 
-Turn on "Show a tray icon" in the app's Settings. GNOME needs the AppIndicator extension, see [GNOME](#gnome). Other desktops need a tray that supports StatusNotifier (KDE and most panels do).
+Turn on "Show a tray icon" in the app's Settings. GNOME needs the AppIndicator extension, see [GNOME](#gnome). Other desktops need a tray that supports StatusNotifier, which KDE and most panels do.
 
 ### Cover art missing
 

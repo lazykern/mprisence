@@ -29,7 +29,7 @@
   ([#87](https://github.com/lazykern/mprisence/issues/87),
   [#88](https://github.com/lazykern/mprisence/issues/88)).
 - Add a D-Bus interface, `io.github.lazykern.mprisence1`, that the app uses.
-- The card preview in the app shows your Discord name and avatar, and the icons of players load several at a time.
+- The card preview in the app shows your Discord name and avatar. Player icons load several at a time.
 - Add `mprisence start`, `mprisence stop`, and `mprisence status [--json]` to
   manage the running process via the systemd user service when installed or a
   session bus name otherwise, without changing autostart.
