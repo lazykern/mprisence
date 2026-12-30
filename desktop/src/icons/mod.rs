@@ -45,11 +45,11 @@ fn shipped_by_link(link: &str) -> Option<&'static [u8]> {
 
 macro_rules! shipped {
     ($($key:literal => $file:literal),+ $(,)?) => {
-        /// The website icons in `assets/icons/web-player`.
+        /// The website icons in `desktop/assets/icons/web-player`, copies of `assets/icons/web-player`.
         fn shipped(key: &str) -> Option<&'static [u8]> {
             match key {
                 $($key => Some(include_bytes!(concat!(
-                    "../../../assets/icons/web-player/", $file, ".png"
+                    "../../assets/icons/web-player/", $file, ".png"
                 ))),)+
                 _ => None,
             }
