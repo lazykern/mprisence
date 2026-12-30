@@ -76,15 +76,14 @@ impl CatboxProvider {
                 .await
                 .map_err(|e| self.error(&e.to_string()))?
         };
-        self.validate_upload_response(&raw)?;
-        Ok(raw)
+        self.validate_upload_response(&raw)
     }
 
     /// The `catbox` crate returns the raw HTTP response body unchecked, so a
     /// 504/5xx HTML error page or any other non-URL payload would be stored
     /// as the cover-art URL and pushed to Discord. Reject anything that
     /// doesn't look like a small HTTPS URL.
-    fn validate_upload_response(&self, raw: &str) -> Result<(), CoverArtError> {
+    fn validate_upload_response(&self, raw: &str) -> Result<String, CoverArtError> {
         const MAX_URL_LEN: usize = 512;
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -112,7 +111,7 @@ impl CatboxProvider {
         if url::Url::parse(trimmed).is_err() {
             return Err(self.error(&format!("upload returned unparseable URL: '{}'", excerpt())));
         }
-        Ok(())
+        Ok(trimmed.to_string())
     }
 
     async fn upload_from_bytes(&self, data: &[u8]) -> Result<String, CoverArtError> {
@@ -346,9 +345,12 @@ mod tests {
                 "{reply:?}"
             );
         }
-        assert!(provider("")
-            .validate_upload_response("https://files.catbox.moe/abc123.jpg\n")
-            .is_ok());
+        assert_eq!(
+            provider("")
+                .validate_upload_response("https://files.catbox.moe/abc123.jpg\n")
+                .unwrap(),
+            "https://files.catbox.moe/abc123.jpg"
+        );
     }
 
     #[test]
