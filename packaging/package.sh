@@ -17,6 +17,7 @@ echo "--- Packaging mprisence version ${VERSION} ---"
 mkdir -p "$DIST_DIR" "$CACHE_DIR"
 rm -f "$DIST_DIR/mprisence-v${VERSION}-x86_64-unknown-linux-gnu.tar.gz"{,.sha256} \
     "$DIST_DIR/mprisence-desktop-v${VERSION}-x86_64-unknown-linux-gnu.tar.gz"{,.sha256} \
+    "$DIST_DIR/mprisence-v${VERSION}-x86_64.AppImage"{,.sha256} \
     "$DIST_DIR/mprisence_${VERSION}-"*_amd64.deb{,.sha256}
 
 docker build --platform linux/amd64 -t "$IMAGE" packaging

@@ -149,7 +149,7 @@ pub fn spawn_or_activate_window(token: Option<&str>, message: Option<&str>) {
     if Connection::new_session().is_ok_and(|c| send_to_existing(&c, token, message)) {
         return;
     }
-    let Ok(exe) = std::env::current_exe() else {
+    let Some(exe) = mprisence::appimage::path().or_else(|| std::env::current_exe().ok()) else {
         return;
     };
     let mut command = Command::new(exe);

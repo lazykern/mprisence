@@ -1,4 +1,5 @@
 pub mod anitomy;
+pub mod appimage;
 pub mod autostart;
 pub mod config;
 pub mod cover;

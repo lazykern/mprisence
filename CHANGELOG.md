@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Added
+
+- Add an `x86_64` AppImage (`mprisence-v<version>-x86_64.AppImage`) that contains the desktop app, the background service and the command line tool.
+
+### Fixed
+
+- Replace the README in the `.deb` `Description` with a short summary stating that it contains the desktop app, the background service and the command line tool.
+- Version the `provides` entry in `mprisence-bin` and `mprisence-desktop-bin` on the AUR so `mprisence-bin` satisfies `mprisence>=1.12.0`.
+- Report when `mprisence start` launches a packaged version older than 1.12.0 instead of timing out with a generic message.
+
 ## [1.12.0] - 2026-12-30
 
 ### Changed

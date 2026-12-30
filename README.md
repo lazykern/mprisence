@@ -104,11 +104,22 @@ The desktop app needs mprisence 1.12.0 or newer. If nixpkgs is behind, use the p
 
 #### Debian / Ubuntu
 
-Releases after 1.10.2 need Debian 12, Ubuntu 22.04, Linux Mint 21 or newer. Download the `.deb` from [GitHub Releases](https://github.com/lazykern/mprisence/releases). It installs the service, the command line tool and the [desktop app](#6-desktop-app-optional). Install it with:
+Releases after 1.10.2 need Debian 12, Ubuntu 22.04, Linux Mint 21 or newer. Download the `.deb` from [GitHub Releases](https://github.com/lazykern/mprisence/releases). It contains the [desktop app](#6-desktop-app-optional), the service and the command line tool. Install it with:
 
 ```bash
 sudo apt install ./mprisence_*.deb
 ```
+
+#### AppImage
+
+Download the `.AppImage` from [GitHub Releases](https://github.com/lazykern/mprisence/releases). It contains the [desktop app](#6-desktop-app-optional), the service and the command line tool. Run it with:
+
+```bash
+chmod +x mprisence-*.AppImage
+./mprisence-*.AppImage
+```
+
+After you move the file or download a new version, turn autostart, the tray icon and the browser bridge on again.
 
 #### Other Linux (prebuilt)
 

@@ -27,8 +27,34 @@ tar -C "$stage/desktop" -czf "$stage/mprisence-desktop-v${version}-x86_64-unknow
 rm -r "$stage/desktop"
 cargo deb --no-build --locked --output "$stage/"
 
+appdir="$stage/mprisence.AppDir"
+mkdir -p \
+    "$appdir/usr/bin" \
+    "$appdir/usr/share/applications" \
+    "$appdir/usr/share/icons/hicolor/256x256/apps" \
+    "$appdir/usr/share/icons/hicolor/scalable/apps" \
+    "$appdir/usr/share/metainfo"
+install -m755 packaging/appimage/AppRun "$appdir/AppRun"
+install -m755 "$binary" "$appdir/usr/bin/mprisence"
+install -m755 "$daemon" "$appdir/usr/bin/mprisenced"
+install -m755 "$desktop" "$appdir/usr/bin/mprisence-desktop"
+install -m644 "packaging/desktop/$app_id.desktop" "$appdir/$app_id.desktop"
+install -m644 "packaging/desktop/$app_id.png" "$appdir/$app_id.png"
+ln -s "$app_id.png" "$appdir/.DirIcon"
+install -m644 "packaging/desktop/$app_id.desktop" "$appdir/usr/share/applications/$app_id.desktop"
+install -m644 "packaging/desktop/$app_id.png" "$appdir/usr/share/icons/hicolor/256x256/apps/$app_id.png"
+install -m644 "packaging/desktop/$app_id.svg" "$appdir/usr/share/icons/hicolor/scalable/apps/$app_id.svg"
+install -m644 "packaging/desktop/$app_id.metainfo.xml" "$appdir/usr/share/metainfo/$app_id.metainfo.xml"
+
+squashfs="$stage/mprisence.squashfs"
+appimage="$stage/mprisence-v${version}-x86_64.AppImage"
+mksquashfs "$appdir" "$squashfs" -root-owned -noappend -comp zstd -Xcompression-level 19 -b 1M -no-xattrs
+cat /opt/appimage-runtime-x86_64 "$squashfs" >"$appimage"
+chmod 755 "$appimage"
+rm -r "$appdir" "$squashfs"
+
 cd "$stage"
-for artifact in *.tar.gz *.deb; do
+for artifact in *.tar.gz *.deb *.AppImage; do
     sha256sum "$artifact" >"$artifact.sha256"
 done
 cp -- * /out/
