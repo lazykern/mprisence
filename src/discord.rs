@@ -41,7 +41,7 @@ const RETRY_PAUSES: [Duration; 3] = [
     Duration::from_secs(10),
     Duration::from_secs(20),
 ];
-/// Discord takes 5 updates in 20 seconds; a retry leaves one of them free.
+/// Discord takes 5 updates in 20 seconds, so a retry leaves one of them free.
 #[cfg(unix)]
 const RATE_WINDOW: Duration = Duration::from_secs(20);
 #[cfg(unix)]
