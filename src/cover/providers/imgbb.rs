@@ -5,7 +5,7 @@ use log::{debug, info, trace, warn};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::{CoverArtProvider, CoverResult, USER_AGENT};
+use super::{redact, CoverArtProvider, CoverResult, USER_AGENT};
 use crate::config::schema::ImgBBConfig;
 use crate::cover::error::CoverArtError;
 use crate::cover::sources::ArtSource;
@@ -87,6 +87,19 @@ impl ImgbbProvider {
         )))
     }
 
+    fn upload_error(&self, error: imgbb::Error) -> CoverArtError {
+        // The request URL carries the API key as a query parameter.
+        let error = match error {
+            imgbb::Error::ReqwestError(err) => imgbb::Error::ReqwestError(err.without_url()),
+            other => other,
+        };
+        let message = redact(
+            &format!("Upload failed: {error}"),
+            self.config.api_key.as_deref(),
+        );
+        CoverArtError::provider_error("imgbb", &message)
+    }
+
     async fn process_source(
         &self,
         source: &ArtSource,
@@ -131,14 +144,7 @@ impl ImgbbProvider {
         }
         .upload()
         .await
-        .map_err(|e| {
-            // The request URL carries the API key as a query parameter.
-            let e = match e {
-                imgbb::Error::ReqwestError(err) => imgbb::Error::ReqwestError(err.without_url()),
-                other => other,
-            };
-            CoverArtError::provider_error("imgbb", &format!("Upload failed: {}", e))
-        })?;
+        .map_err(|e| self.upload_error(e))?;
 
         let expiration = self.hosted_lifetime(response.data.as_ref());
         let url = response.data.and_then(|data| data.url.or(data.display_url));
@@ -235,6 +241,19 @@ mod tests {
             other.set_nonblocking(true).unwrap();
             assert!(other.accept().is_err(), "{status} was followed");
         }
+    }
+
+    #[test]
+    fn a_reply_that_repeats_the_key_does_not_show_it() {
+        let reply = |message: &str| imgbb::Error::InvalidParameters(message.to_string());
+
+        let said = provider(0).upload_error(reply("bad key test")).to_string();
+        assert!(said.ends_with("bad key <hidden>"), "{said}");
+
+        let mut empty = provider(0);
+        empty.config.api_key = Some(String::new());
+        let said = empty.upload_error(reply("bad key")).to_string();
+        assert!(said.ends_with("bad key"), "{said}");
     }
 
     #[test]

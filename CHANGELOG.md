@@ -49,6 +49,8 @@
   key or Catbox hash in the log.
 - Show the file name for a local file without a title.
 - A lower `cover.cache.ttl_hours` also applies to covers already saved.
+- Do not send the ImgBB key along with a redirect, and keep the key and the
+  Catbox hash out of the log when a host repeats them.
 - Leave "Verified" out of the artist name on SoundCloud.
 - Resetting a setting or removing an entry keeps your comments in `config.toml`.
 - Undo in the app after removing or allowing a player or website, or changing or
