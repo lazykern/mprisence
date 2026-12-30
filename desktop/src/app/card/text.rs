@@ -86,9 +86,19 @@ fn engine_reason(error: &str) -> String {
         "This cannot be read".to_string()
     } else if error.contains("regex") {
         "The regular expression is not valid".to_string()
+    } else if let Some(helper) = missing_param(reason) {
+        format!("{helper} needs a value")
     } else {
         reason.trim_end_matches('.').to_string()
     }
+}
+
+/// The helper the engine says was given too little.
+fn missing_param(reason: &str) -> Option<&str> {
+    let (helper, rest) = reason
+        .strip_prefix("Helper/Decorator ")?
+        .split_once(" param ")?;
+    rest.contains("not found").then_some(helper)
 }
 
 impl super::CardEditor {
@@ -238,6 +248,10 @@ impl Editor<'_> {
     }
 
     fn write(&mut self, changes: Vec<(Line, String)>, said: String) -> Option<u64> {
+        let wrote: Vec<_> = changes
+            .iter()
+            .map(|(line, text)| (*line, self.whole(*line), text.clone()))
+            .collect();
         let settings = self.rows.snapshot.settings.as_ref()?;
         let changes = changes
             .into_iter()
@@ -249,6 +263,7 @@ impl Editor<'_> {
             _ => None,
         };
         self.rows.actions.push(action);
+        self.card.wrote = ticket.map(|t| (t, wrote));
         ticket
     }
 
@@ -347,7 +362,7 @@ impl Editor<'_> {
                 self.code(ui, &target);
                 return;
             }
-            self.own_lines_note(ui, &split);
+            self.own_lines_note(ui, line, &split);
             self.line_steps(ui, &target, false);
             return;
         }
@@ -430,7 +445,26 @@ impl Editor<'_> {
         ui.add_space(SPACE_4);
     }
 
-    fn own_lines_note(&self, ui: &mut Ui, split: &Split) {
+    fn remove_own(&mut self, target: &Target) {
+        let mut split = lines::unjoin(&self.whole(target.0));
+        if let Some(player) = &target.1 {
+            split.remove(player);
+        }
+        let lost = self.card.drafts.remove(target);
+        self.card.leave_line();
+        let said = format!("{} changed", target.0.label());
+        let ticket = self.write(vec![(target.0, split.join())], said);
+        if let (Some(ticket), Some(lost)) = (ticket, lost) {
+            let given_up = GivenUp {
+                target: target.clone(),
+                draft: lost,
+                left: None,
+            };
+            self.card.given_up = Some((ticket, vec![given_up]));
+        }
+    }
+
+    fn own_lines_note(&mut self, ui: &mut Ui, line: Line, split: &Split) {
         let mut names: Vec<String> = split
             .own
             .iter()
@@ -445,7 +479,23 @@ impl Editor<'_> {
             }
         };
         controls::hint(ui, &reorder_for_display(&said), &self.rows.p);
+        // A closed player has no panel of its own to remove its line from.
+        for (id, _) in &split.own {
+            if self.publishes(id) {
+                continue;
+            }
+            let label = format!("Remove the line for {}", self.player_name(id));
+            let writable = !self.rows.readonly();
+            if self.button(ui, &reorder_for_display(&label), &label, writable) {
+                self.remove_own(&(line, Some(id.clone())));
+            }
+        }
         ui.add_space(SPACE_4);
+    }
+
+    fn publishes(&self, player: &str) -> bool {
+        let state = self.rows.snapshot.state.as_ref();
+        state.is_some_and(|s| s.activities.iter().any(|a| a.player_id == player))
     }
 
     pub(super) fn player_name(&self, id: &str) -> String {
@@ -496,23 +546,8 @@ impl Editor<'_> {
                 if removable {
                     let label = "Use the line for every player";
                     if self.button(ui, label, label, writable) {
-                        let mut split = lines::unjoin(&whole);
-                        if let Some(player) = &target.1 {
-                            split.remove(player);
-                        }
-                        let lost = self.card.drafts.remove(target);
-                        self.card.leave_line();
                         self.card.every = Some(false);
-                        let said = format!("{} changed", target.0.label());
-                        let ticket = self.write(vec![(target.0, split.join())], said);
-                        if let (Some(ticket), Some(lost)) = (ticket, lost) {
-                            let given_up = GivenUp {
-                                target: target.clone(),
-                                draft: lost,
-                                left: None,
-                            };
-                            self.card.given_up = Some((ticket, vec![given_up]));
-                        }
+                        self.remove_own(target);
                     }
                 }
             });
@@ -552,7 +587,7 @@ impl Editor<'_> {
             Some(r) => match &r.text {
                 None => "Not finished".into(),
                 Some(t) if t.trim().is_empty() => "Empty".into(),
-                Some(t) => normalized(t),
+                Some(t) => normalized(t).trim_end().replace(['\r', '\n'], " "),
             },
         }
     }

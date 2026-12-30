@@ -424,6 +424,14 @@ impl View {
         ctx.request_repaint();
     }
 
+    /// A player that gets its own section may be named differently from then on.
+    pub fn player_renamed(&mut self, from: &str, to: &str) {
+        if self.selected_player.as_deref() == Some(from) {
+            self.selected_player = Some(to.to_string());
+        }
+        self.card.renamed(from, to);
+    }
+
     pub fn restored(&mut self, result: Result<String, String>, can_undo: bool) {
         // The broken-file notice asks from any page, and only Settings has the row.
         let row_shown = self.tab == Tab::Settings && !self.search.open;

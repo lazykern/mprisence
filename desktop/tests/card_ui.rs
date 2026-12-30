@@ -530,6 +530,132 @@ fn undo_leaves_a_later_hand_edit_of_the_same_line() {
 }
 
 #[test]
+fn a_helper_without_its_value_is_said_plainly() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Code");
+    page.type_into("First line code", "{{len}}");
+    page.harness
+        .get_by_label_contains("len needs a value. Fix it before saving.");
+}
+
+#[test]
+fn a_trailing_line_break_is_not_shown_in_your_own_line() {
+    let file = FILE.replace("\"{{{title}}}\"", "\"\"\"{{{album}}} x\\n\"\"\"");
+    let page = Page::new(&file, Part::First);
+    page.harness
+        .get_by_role_and_label(Role::RadioButton, "Your own line: Sample Album x");
+}
+
+#[test]
+fn typing_while_a_close_save_waits_is_not_lost() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Code");
+    page.type_into("First line code", "SAVED");
+    page.ask_and_hang();
+    page.harness
+        .get_by_role_and_label(Role::Button, "Save and close")
+        .click();
+    for _ in 0..4 {
+        page.harness.step();
+    }
+    page.field("First line code").focus();
+    page.harness.step();
+    page.field("First line code").type_text(" LATER");
+    page.harness.step();
+    page.settle();
+    assert!(page.asks());
+    assert_eq!(page.template("details"), "SAVED");
+    page.button("Keep the window open");
+    assert!(page.code_shows().contains("LATER"));
+}
+
+#[test]
+fn a_panel_follows_its_player_to_the_new_id() {
+    let mut snap = playing();
+    for act in &mut snap.state.as_mut().unwrap().activities {
+        if act.player_id == "player:vlc" {
+            act.player_id = "new-player:bus:vlc".into();
+        }
+    }
+    let file = format!("{FILE}[player.vlc]\nignore = false\n");
+    let mut page = Page::with(snap, &file, Part::Name);
+    page.harness
+        .get_by_role_and_label(Role::Button, "Turn on VLC");
+    let view = page.harness.state_mut();
+    view.player_renamed("new-player:bus:vlc", "player:vlc");
+    view.snapshot.state = playing().state;
+    page.settle();
+    assert!(page.harness.query_by_label("Turn on VLC").is_none());
+    page.field("Name");
+}
+
+#[test]
+fn a_closed_players_line_is_removed_from_the_card() {
+    let own = "{{#if (eq player_id \\\"player:mpv\\\")}}x{{else}}{{{title}}}{{/if}}";
+    let file = FILE.replace("{{{title}}}", own);
+    let mut page = Page::new(&file, Part::First);
+    page.button("Every player");
+    page.harness.get_by_label("mpv has its own line.");
+    page.button("Remove the line for mpv");
+    assert_eq!(page.template("details"), "{{{title}}}");
+    page.button("Undo");
+    assert!(page.template("details").contains("player:mpv"));
+    page.comments_kept();
+}
+
+#[test]
+fn the_close_question_says_why_it_cannot_save() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Code");
+    page.type_into("First line code", "{{len}}");
+    page.ask_to_close();
+    page.harness.get_by_label("len needs a value");
+    page.button("Keep the window open");
+
+    page.type_into("First line code", "mine");
+    page.edit_by_hand("\"{{{title}}}\"", "\"theirs\"");
+    page.ask_to_close();
+    page.harness.get_by_label("Changed in config.toml");
+    page.button("Keep the window open");
+
+    page.harness.state_mut().snapshot.config.writable = false;
+    page.settle();
+    page.ask_to_close();
+    page.harness.get_by_label("config.toml cannot be written.");
+    assert!(page.harness.query_by_label("Save and close").is_none());
+}
+
+#[test]
+fn a_conflict_keeps_the_letters_of_the_player_name() {
+    let mut page = Page::new(FILE, Part::Second);
+    page.button("Only VLC");
+    page.button("Write a separate line");
+    page.button("Code");
+    page.type_into("Second line code", "mine");
+    page.edit_by_hand("{{{artist_display}}}{{else}}", "theirs{{else}}");
+    page.harness
+        .get_by_label("The second line for VLC changed in config.toml.");
+}
+
+#[test]
+fn undo_does_not_read_as_a_change_on_disk() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Code");
+    page.type_into("First line code", "SAVED");
+    page.button("Save");
+    page.type_into("First line code", "NEWER");
+    page.button("Undo");
+    assert_eq!(page.template("details"), "{{{title}}}");
+    assert_eq!(page.code_shows(), "NEWER");
+    assert!(page
+        .harness
+        .query_by_label_contains("changed in config.toml")
+        .is_none());
+    page.button("Save");
+    assert_eq!(page.template("details"), "NEWER");
+}
+
+#[test]
 fn pieces_add_move_and_remove() {
     let mut page = Page::new(FILE, Part::First);
     page.button("Pieces");

@@ -179,6 +179,9 @@ pub enum Picker {
     Change,
 }
 
+/// A line, with what it held before a write and after it.
+type Wrote = (Line, String, String);
+
 #[derive(Debug, Default)]
 pub struct CardEditor {
     pub open: Option<Panel>,
@@ -197,6 +200,8 @@ pub struct CardEditor {
     sent: Vec<(u64, Target, String)>,
     /// What an Undo of that write gives back.
     given_up: Option<(u64, Vec<GivenUp>)>,
+    /// The last write, with each line before and after it.
+    wrote: Option<(u64, Vec<Wrote>)>,
     closing: Closing,
     shown_question: bool,
     /// The pieces of one text, kept so an emptied piece does not vanish.
@@ -272,6 +277,7 @@ impl CardEditor {
         self.drafts.clear();
         self.sent.clear();
         self.given_up = None;
+        self.wrote = None;
         self.leave_line();
     }
 
@@ -283,6 +289,12 @@ impl CardEditor {
     pub fn picture_checked(&mut self, url: &str, result: &Result<PictureCheck, String>) {
         if let Some(picture) = self.picture.as_mut() {
             picture.answer(url, result);
+        }
+    }
+
+    pub(super) fn renamed(&mut self, from: &str, to: &str) {
+        if let Some(panel) = self.open.as_mut().filter(|p| p.player_id == from) {
+            panel.player_id = to.to_string();
         }
     }
 

@@ -98,8 +98,20 @@ pub fn call_get_players(conn: &Connection) -> Result<Vec<PlayerRow>, CallError> 
     Ok(reply.players)
 }
 
-pub fn call_set_player_shown(conn: &Connection, id: &str, shown: bool) -> Result<(), CallError> {
-    call_text(conn, "SetPlayerShown", (id, shown), WRITE_TIMEOUT).map(|_| ())
+/// Returns the id the player goes by now, which its new section may have changed.
+pub fn call_set_player_shown(
+    conn: &Connection,
+    id: &str,
+    shown: bool,
+) -> Result<String, CallError> {
+    #[derive(serde::Deserialize)]
+    struct Reply {
+        id: String,
+    }
+    let json = call_text(conn, "SetPlayerShown", (id, shown), WRITE_TIMEOUT)?;
+    serde_json::from_str::<Reply>(&json)
+        .map(|reply| reply.id)
+        .map_err(|e| CallError::Unreadable(e.to_string()))
 }
 
 pub(crate) fn name_has_owner(conn: &Connection) -> Result<bool, CallError> {
@@ -431,6 +443,7 @@ pub enum BackendEvent {
     },
     PlayerUpdated {
         id: String,
+        now: Option<String>,
         error: Option<String>,
     },
     PowerDone {
@@ -617,13 +630,15 @@ impl Worker {
                     });
             }
             BackendCommand::SetPlayerShown { id, shown } => {
-                let error = match &self.conn {
-                    Some(c) => call_set_player_shown(c, &id, shown)
-                        .err()
-                        .map(|e| e.message()),
-                    None => Some(no_bus()),
+                let done = match &self.conn {
+                    Some(c) => call_set_player_shown(c, &id, shown).map_err(|e| e.message()),
+                    None => Err(no_bus()),
                 };
-                self.send(BackendEvent::PlayerUpdated { id, error });
+                let (now, error) = match done {
+                    Ok(now) => (Some(now), None),
+                    Err(error) => (None, Some(error)),
+                };
+                self.send(BackendEvent::PlayerUpdated { id, now, error });
             }
             BackendCommand::StartService => self.send(BackendEvent::PowerDone {
                 starting: true,
