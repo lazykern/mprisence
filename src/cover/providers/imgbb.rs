@@ -5,7 +5,7 @@ use log::{debug, info, trace, warn};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::{CoverArtProvider, CoverResult};
+use super::{CoverArtProvider, CoverResult, USER_AGENT};
 use crate::config::schema::ImgBBConfig;
 use crate::cover::error::CoverArtError;
 use crate::cover::sources::ArtSource;
@@ -13,6 +13,20 @@ use crate::metadata::MetadataSource;
 use tokio_util::sync::CancellationToken;
 
 const MIN_HOSTED_LIFETIME_SECS: u64 = 10 * 60;
+
+/// The key is in the query, so a redirect would hand it to another host in
+/// `Referer`, along with the cover. Any redirect fails the upload, whatever its
+/// body says. No timeout, as in the crate's own client: the lookup has one.
+fn upload_client() -> imgbb_reqwest::Client {
+    imgbb_reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .redirect(imgbb_reqwest::redirect::Policy::custom(|attempt| {
+            attempt.error("ImgBB answered with a redirect")
+        }))
+        .referer(false)
+        .build()
+        .expect("Failed to create the ImgBB client")
+}
 
 pub struct ImgbbProvider {
     config: ImgBBConfig,
@@ -24,7 +38,7 @@ impl ImgbbProvider {
         info!("Initializing ImgBB provider");
         let api_key = config.api_key.clone().expect("API key must be provided");
         Self {
-            client: Arc::new(ImgBB::new(api_key)),
+            client: Arc::new(ImgBB::new_with_client(api_key, upload_client())),
             config,
         }
     }
@@ -179,7 +193,7 @@ impl CoverArtProvider for ImgbbProvider {
 
 #[cfg(test)]
 mod tests {
-    use super::ImgbbProvider;
+    use super::{upload_client, ImgbbProvider};
     use crate::config::schema::ImgBBConfig;
     use imgbb::model::Data;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -194,6 +208,33 @@ mod tests {
     fn data(time: u64, expiration: u64) -> Data {
         serde_json::from_value(serde_json::json!({ "time": time, "expiration": expiration }))
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_redirected_upload_fails_without_reaching_the_other_host() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        for status in [301, 302, 303, 307, 308] {
+            let other = TcpListener::bind("127.0.0.1:0").unwrap();
+            let target = format!("http://{}/", other.local_addr().unwrap());
+            let host = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/?key=secret", host.local_addr().unwrap());
+            std::thread::spawn(move || {
+                let (mut stream, _) = host.accept().unwrap();
+                let _ = stream.read(&mut [0; 4096]);
+                let reply = format!(
+                    "HTTP/1.1 {status} Moved\r\nLocation: {target}\r\nContent-Length: 0\r\n\r\n"
+                );
+                stream.write_all(reply.as_bytes()).unwrap();
+            });
+
+            let sent = upload_client().post(url).body("cover").send().await;
+
+            assert!(sent.unwrap_err().is_redirect(), "{status}");
+            other.set_nonblocking(true).unwrap();
+            assert!(other.accept().is_err(), "{status} was followed");
+        }
     }
 
     #[test]
