@@ -33,13 +33,6 @@ fn labelled_at(ui: &mut Ui, label: &str, top: f32, add: impl FnOnce(&mut Ui)) {
     ui.add_space(SPACE_4);
 }
 
-fn submit(rows: &mut Rows, changes: Vec<Change>, text: &str) {
-    if let Some(settings) = rows.snapshot.settings.as_ref() {
-        let action = rows.forms.submit(settings, changes, text, true);
-        rows.actions.push(action);
-    }
-}
-
 fn is_set(rows: &Rows, path: &[String]) -> bool {
     let settings = rows.snapshot.settings.as_ref();
     settings
@@ -113,7 +106,7 @@ pub fn name(ui: &mut Ui, rows: &mut Rows, source: &Source, path: &[String], labe
                 }
                 if resettable && controls::button(ui, "Reset", "Reset Name", true, &p) {
                     rows.forms.drafts.remove(path);
-                    submit(rows, vec![Change::reset(path)], "Reset");
+                    rows.submit(vec![Change::reset(path)], "Reset", true);
                 }
             });
         }
@@ -123,14 +116,14 @@ pub fn name(ui: &mut Ui, rows: &mut Rows, source: &Source, path: &[String], labe
             rows.forms.errors.remove(path);
         } else if save && unsaved && can && !rows.forms.is_sending(path) {
             if typed.is_empty() && !added {
-                submit(rows, vec![Change::reset(path)], "Name saved");
+                rows.submit(vec![Change::reset(path)], "Name saved", true);
             } else if typed.is_empty() {
                 let reason = format!("An added {} needs a name.", source.word());
                 rows.forms.errors.insert(path.to_vec(), reason);
             } else if let Some(reason) = name_problem(typed) {
                 rows.forms.errors.insert(path.to_vec(), reason.into());
             } else {
-                submit(rows, vec![Change::set(path, typed)], "Name saved");
+                rows.submit(vec![Change::set(path, typed)], "Name saved", true);
             }
         }
         if unsaved && !rows.readonly() && rows.forms.is_held(path) {
@@ -156,7 +149,7 @@ pub struct Editor {
     focus: bool,
 }
 
-pub(crate) fn unreachable_link(reason: &str) -> bool {
+fn unreachable_link(reason: &str) -> bool {
     [
         "Could not resolve",
         "Could not download",
@@ -165,6 +158,21 @@ pub(crate) fn unreachable_link(reason: &str) -> bool {
     ]
     .iter()
     .any(|part| reason.contains(part))
+}
+
+/// Why a checked link is not taken, and whether it may be saved all the same.
+pub(crate) fn refusal(result: Result<PictureCheck, String>) -> Option<(String, bool)> {
+    match result {
+        Ok(check) if check.ok => None,
+        Ok(check) => {
+            let reason = check
+                .error
+                .unwrap_or_else(|| "There is no picture at this link.".into());
+            let anyway = unreachable_link(&reason);
+            Some((reason, anyway))
+        }
+        Err(reason) => Some((format!("Could not check the picture. {reason}"), true)),
+    }
 }
 
 impl Editor {
@@ -196,18 +204,11 @@ impl Editor {
             return;
         }
         self.checking = None;
-        match result {
-            Ok(check) if check.ok => self.accepted = true,
-            Ok(check) => {
-                let reason = check
-                    .error
-                    .unwrap_or_else(|| "There is no picture at this link.".into());
-                self.anyway = unreachable_link(&reason);
+        match refusal(result) {
+            None => self.accepted = true,
+            Some((reason, anyway)) => {
                 self.error = Some(reason);
-            }
-            Err(reason) => {
-                self.anyway = true;
-                self.error = Some(format!("Could not check the picture. {reason}"));
+                self.anyway = anyway;
             }
         }
     }
@@ -452,10 +453,10 @@ pub fn picture(
         page.field = Some(Editor::new(path, text));
     }
     if remove {
-        submit(rows, vec![Change::reset(path)], "Player icon removed");
+        rows.submit(vec![Change::reset(path)], "Player icon removed", true);
     }
     if let Some(link) = save {
-        submit(rows, vec![Change::set(path, link)], "Player icon saved");
+        rows.submit(vec![Change::set(path, link)], "Player icon saved", true);
     }
 }
 
@@ -508,7 +509,7 @@ pub fn title(
         }
         let resettable = set && !editing && !rows.readonly();
         if resettable && controls::button(ui, "Reset", "Reset Page title", true, &p) {
-            submit(rows, vec![Change::reset(path)], "Reset");
+            rows.submit(vec![Change::reset(path)], "Reset", true);
         }
         controls::hint(ui, "Used when the browser hides the address.", &p);
         if let Some(error) = rows.forms.errors.get(path) {
@@ -521,10 +522,10 @@ pub fn title(
     }
     // An empty ending turns title matching off, which no other write does.
     if remove {
-        submit(rows, vec![Change::set(path, "")], "Page title removed");
+        rows.submit(vec![Change::set(path, "")], "Page title removed", true);
     }
     if let Some(text) = save {
-        submit(rows, vec![Change::set(path, text)], "Page title saved");
+        rows.submit(vec![Change::set(path, text)], "Page title saved", true);
     }
 }
 

@@ -356,15 +356,6 @@ pub fn written(editor: &Editor) -> Option<String> {
     (typed && editor.parts.error().is_none()).then(|| editor.pattern(false))
 }
 
-fn save(rows: &mut Rows, path: &[String], items: Vec<String>, said: &str) {
-    let Some(settings) = rows.snapshot.settings.as_ref() else {
-        return;
-    };
-    let changes = vec![Change::set(path, items)];
-    let action = rows.forms.submit(settings, changes, said, true);
-    rows.actions.push(action);
-}
-
 pub fn row(ui: &mut Ui, page: &mut PlayersPage, rows: &mut Rows, source: &Source, path: &[String]) {
     let Some(settings) = rows.snapshot.settings.as_ref() else {
         return;
@@ -459,11 +450,7 @@ pub fn row(ui: &mut Ui, page: &mut PlayersPage, rows: &mut Rows, source: &Source
                 if modified && !source.is_added() && can {
                     let spoken = format!("Reset {label}");
                     if controls::button(ui, "Reset", &spoken, true, &p) {
-                        if let Some(settings) = rows.snapshot.settings.as_ref() {
-                            let change = vec![Change::reset(path)];
-                            let action = rows.forms.submit(settings, change, "Reset", true);
-                            rows.actions.push(action);
-                        }
+                        rows.submit(vec![Change::reset(path)], "Reset", true);
                     }
                 }
             });
@@ -482,7 +469,8 @@ pub fn row(ui: &mut Ui, page: &mut PlayersPage, rows: &mut Rows, source: &Source
     }
     if let Some(items) = next {
         page.editor = None;
-        save(rows, path, items, &format!("{label} changed"));
+        let change = vec![Change::set(path, items)];
+        rows.submit(change, &format!("{label} changed"), true);
     }
 }
 

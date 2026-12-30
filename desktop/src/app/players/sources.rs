@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use crate::model::AppSnapshot;
-use crate::store::{key, Settings};
+use crate::store::{field_path, key, Settings};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Block {
@@ -160,10 +160,7 @@ fn from_settings(settings: &Settings) -> Vec<Source> {
         .into_iter()
         .map(|(website, name)| {
             let section = if website { "web_player" } else { "player" };
-            let field = |f: &str| {
-                let path = vec![section.to_string(), name.clone(), f.to_string()];
-                settings.current(&path)
-            };
+            let field = |f: &str| settings.current(&field_path(section, &name, f));
             let off = website && !websites;
             Source {
                 id: format!("{}:{name}", if website { "web" } else { "player" }),

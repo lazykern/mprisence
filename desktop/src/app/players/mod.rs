@@ -17,7 +17,7 @@ use crate::app::rows::Rows;
 use crate::cover::CoverCache;
 use crate::model::AppSnapshot;
 use crate::model::UiAction;
-use crate::store::{key, Change};
+use crate::store::{field_path, key, Change};
 
 pub use backend::{Action, Reply};
 pub use patterns::AllowedHelp;
@@ -336,24 +336,20 @@ impl PlayersPage {
     }
 }
 
-/// What the remove and allow buttons put back when undone.
-fn before(rows: &Rows, paths: &[Vec<String>]) -> Vec<Change> {
-    let Some(settings) = rows.snapshot.settings.as_ref() else {
-        return Vec::new();
-    };
-    paths.iter().filter_map(|p| settings.inverse(p)).collect()
+fn turn_websites_on(rows: &mut Rows) {
+    let change = vec![Change::set(&key("web_player_enabled"), true)];
+    rows.submit(change, "Setting changed", true);
 }
 
 fn allow(rows: &mut Rows, source: &sources::Source) {
     let mut paths = vec![key("allowed_players")];
     if let Some(name) = source.key() {
-        paths.push(vec![
-            source.section().to_string(),
-            name.to_string(),
-            "ignore".to_string(),
-        ]);
+        paths.push(field_path(source.section(), name, "ignore"));
     }
-    let undo = before(rows, &paths);
+    let settings = rows.snapshot.settings.as_ref();
+    let undo = settings
+        .map(|s| paths.iter().filter_map(|p| s.inverse(p)).collect())
+        .unwrap_or_default();
     PlayersPage::ask(
         rows,
         Action::AllowAndShow {
