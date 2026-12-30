@@ -135,7 +135,7 @@ impl PlaybackState {
         )
     }
 
-    pub fn from_read(
+    pub(crate) fn from_read(
         player: &Player,
         playback_status: Option<PlaybackStatus>,
         metadata: Option<&mpris::Metadata>,

@@ -52,7 +52,7 @@ impl CacheEntry {
 
     /// The URL must be checked again before it is served: after `expires_at`,
     /// or sooner when `ttl` was lowered since the entry was saved or checked.
-    pub fn is_stale(&self, now: SystemTime, ttl: Duration) -> bool {
+    pub(crate) fn is_stale(&self, now: SystemTime, ttl: Duration) -> bool {
         let due = self
             .checked_at
             .and_then(|checked| checked.checked_add(ttl))
@@ -283,7 +283,7 @@ impl CoverCache {
         }
     }
 
-    pub fn is_stale(&self, entry: &CacheEntry) -> bool {
+    pub(crate) fn is_stale(&self, entry: &CacheEntry) -> bool {
         entry.is_stale(SystemTime::now(), self.ttl)
     }
 

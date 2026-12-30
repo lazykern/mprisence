@@ -198,7 +198,7 @@ impl Player {
 
     /// Reads status, metadata and volume in one round trip and answers from
     /// them until `clear_snapshot`. Anything missing is still read on demand.
-    pub fn take_snapshot(&self) {
+    pub(crate) fn take_snapshot(&self) {
         let snapshot = self.read_snapshot().ok();
         if let Some(status) = snapshot.as_ref().and_then(|s| s.status.as_deref()) {
             stall::remember_status(&self.bus_name, &self.unique_name, status);
@@ -206,7 +206,7 @@ impl Player {
         *self.snapshot.borrow_mut() = snapshot;
     }
 
-    pub fn clear_snapshot(&self) {
+    pub(crate) fn clear_snapshot(&self) {
         *self.snapshot.borrow_mut() = None;
     }
 

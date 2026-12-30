@@ -567,7 +567,10 @@ impl Config {
     }
 
     /// The `[web_player.*]` entry for a URL, whether or not websites are detected.
-    pub fn web_player_entry_for_url(&self, url: Option<&str>) -> Option<(String, WebPlayerConfig)> {
+    pub(crate) fn web_player_entry_for_url(
+        &self,
+        url: Option<&str>,
+    ) -> Option<(String, WebPlayerConfig)> {
         let raw_url = url?;
         if raw_url.is_empty() {
             return None;
@@ -2028,13 +2031,9 @@ pub struct PlayerConfigLayer {
 }
 
 impl PlayerConfigLayer {
-    fn sets_patterns(&self) -> bool {
-        self.match_pattern.is_some() || self.match_patterns.is_some()
-    }
-
     /// Only an entry that sets neither pattern key matches by its table key.
     fn matches_by_key(&self) -> bool {
-        !self.sets_patterns()
+        self.match_pattern.is_none() && self.match_patterns.is_none()
     }
 
     pub fn effective_patterns(&self) -> Vec<&str> {
@@ -2081,8 +2080,8 @@ impl PlayerConfigLayer {
     }
 
     /// Applies a higher layer. Either pattern key there replaces both of this one's.
-    pub fn layer_over(&mut self, upper: PlayerConfigLayer) {
-        if upper.sets_patterns() {
+    pub(crate) fn layer_over(&mut self, upper: PlayerConfigLayer) {
+        if !upper.matches_by_key() {
             self.match_pattern = None;
             self.match_patterns = None;
         }
@@ -2262,7 +2261,7 @@ impl WebPlayerConfigLayer {
     }
 
     /// Applies a higher layer. Either pattern key there replaces both of this one's.
-    pub fn layer_over(&mut self, upper: WebPlayerConfigLayer) {
+    pub(crate) fn layer_over(&mut self, upper: WebPlayerConfigLayer) {
         if upper.match_pattern.is_some() || upper.match_patterns.is_some() {
             self.match_pattern = None;
             self.match_patterns = None;
