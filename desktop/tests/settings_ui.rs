@@ -274,6 +274,23 @@ fn search_reaches_settings_whose_page_is_not_built() {
 }
 
 #[test]
+fn provider_order_is_written_as_one_list() {
+    let (mut harness, actions) = page(snapshot(""), Tab::Status);
+    search(&mut harness, "cover sources");
+    harness
+        .get_by_role_and_label(Role::Button, "Try MusicBrainz earlier")
+        .click();
+    harness.run();
+    assert_eq!(
+        writes(&actions)[0].1,
+        vec![Change::set(
+            &key("cover.provider.provider"),
+            json!(["musicbrainz", "catbox"])
+        )]
+    );
+}
+
+#[test]
 fn a_read_only_file_greys_the_settings_but_not_login_or_tray() {
     let mut snap = snapshot("");
     snap.config.writable = false;
