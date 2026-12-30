@@ -2,13 +2,13 @@
 
 pkgname=mprisence-desktop-bin
 _pkgname=${pkgname%-bin}
-pkgver=v1.11.1
+pkgver=v1.12.0
 pkgrel=1
 pkgdesc="Desktop window and system tray for mprisence"
 arch=("x86_64")
 url="https://github.com/lazykern/mprisence"
 license=("MIT")
-depends=("mprisence" "dbus" "libgcc" "hicolor-icon-theme" "fontconfig" "libglvnd"
+depends=("mprisence>=1.12.0" "dbus" "libgcc" "hicolor-icon-theme" "fontconfig" "libglvnd"
          "wayland" "libxkbcommon" "libxkbcommon-x11" "libx11" "libxcb" "libxcursor"
          "libxi" "xdg-utils")
 provides=("mprisence-desktop")

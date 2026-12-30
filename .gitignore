@@ -28,3 +28,5 @@ extension/node_modules/
 
 # Build artifacts
 extension/dist/
+/aur-mprisence-desktop/
+/aur-mprisence-desktop-bin/

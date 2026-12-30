@@ -26,6 +26,12 @@ Works with **VLC, MPV, Rhythmbox, Strawberry, CMUS, MPD, [and more](#supported-p
   <em>Local player → Discord status, no config needed</em>
 </p>
 
+<p align="center">
+  <img src="assets/app-status.png" alt="The mprisence window with the card preview and the players that are open" width="560" />
+  <br/>
+  <em>The desktop app: see the card, turn players on or off, edit the text</em>
+</p>
+
 ## Overview
 
 ### How it works
@@ -50,6 +56,7 @@ supported website
 ### Highlights
 
 - No config required for common local-player setups
+- [Desktop app](#6-desktop-app-optional) and optional tray icon to turn players on or off, add new ones and edit the Discord card without touching `config.toml`
 - Handlebars templates for title, artist, album, player name, status, duration, IDs, and more
 - Per-player and per-site overrides for app ID, icon, activity type, streaming policy, and status text
 - Cover art from metadata, local files, Catbox/Litterbox, MusicBrainz, or ImgBB
@@ -77,6 +84,10 @@ Bundled presets in [`config/config.default.toml`](./config/config.default.toml).
 ```bash
 yay -S mprisence
 # or: yay -S mprisence-bin
+
+# the desktop app (optional)
+yay -S mprisence-desktop
+# or: yay -S mprisence-desktop-bin
 ```
 
 #### Nix / NixOS
@@ -89,18 +100,25 @@ nix-env -iA nixpkgs.mprisence
 nix profile install nixpkgs#mprisence
 ```
 
+The desktop app needs mprisence 1.12.0 or newer. If nixpkgs is behind, use the prebuilt archives below or `cargo install mprisence-desktop`.
+
 #### Debian / Ubuntu
 
-Releases after 1.10.2 need Debian 12, Ubuntu 22.04, Linux Mint 21 or newer. Download `.deb` from [GitHub Releases](https://github.com/lazykern/mprisence/releases), then:
+Releases after 1.10.2 need Debian 12, Ubuntu 22.04, Linux Mint 21 or newer. Download the `.deb` from [GitHub Releases](https://github.com/lazykern/mprisence/releases). It installs the service, the command line tool and the [desktop app](#6-desktop-app-optional). Then:
 
 ```bash
 sudo apt install ./mprisence_*.deb
 ```
 
+#### Other Linux (prebuilt)
+
+Download `mprisence-v<version>-x86_64-unknown-linux-gnu.tar.gz` from [GitHub Releases](https://github.com/lazykern/mprisence/releases) and put `mprisence` and `mprisenced` in a folder on your `PATH`. For the desktop app also download `mprisence-desktop-v<version>-x86_64-unknown-linux-gnu.tar.gz`. It holds the program, the menu entry (`.desktop`) and the icons to copy to `~/.local/share/applications` and `~/.local/share/icons`.
+
 #### crates.io
 
 ```bash
 cargo install mprisence
+cargo install mprisence-desktop   # the desktop app, optional
 ```
 
 #### From source
@@ -109,7 +127,11 @@ cargo install mprisence
 git clone https://github.com/lazykern/mprisence.git
 cd mprisence
 cargo install --path .
+cargo install --path desktop   # the desktop app, optional
 ```
+
+> [!TIP]
+> Prefer a window to the terminal? Install the [desktop app](#6-desktop-app-optional) too, open it from your application menu and turn on "Show on Discord".
 
 ### 2. Start it
 
@@ -195,27 +217,41 @@ mprisence players add "Example" --website https://example.com
 JSON commands print `"format": 1` to stdout only, and errors print one plain
 sentence to stderr with a non-zero exit code.
 
+The same things are in the [desktop app](#6-desktop-app-optional).
+
 ### 6. Desktop app (optional)
 
-`mprisence-desktop` is a window that shows what is being sent to Discord, turns
-players and websites on or off, and edits the text and cover of the Discord card.
+`mprisence-desktop` is a window for everything you can otherwise do in the terminal or in `config.toml`.
 
-It is not in a published release or package yet, so build it from a clone of
-this repository. The app does not work with mprisence 1.11.1 or older, so
-install both from the same clone:
+- **Status:** the Discord card as it is sent now, and the players that are open, each with a switch.
+- **Players:** every known player and website, with a button to add your own, from what is playing or by hand.
+- **Card:** click any line, the cover or the player icon on the preview to change its text, with conditions and the template code when you want them.
+- **Settings:** every setting. Your comments and the order of `config.toml` stay, and each change can be undone.
 
-```bash
-cargo install --path .
-cargo install --path desktop
-mprisence-desktop
-```
+<p align="center">
+  <img src="assets/app-players.png" alt="Players and websites, each with a switch" width="400" />
+  <img src="assets/app-card-editor.png" alt="Editing the first line of the card" width="400" />
+</p>
 
-It runs on Wayland and X11 and needs OpenGL, xkbcommon and fontconfig at run
-time. `cargo install` does not add an application menu entry.
+Open it from your application menu (the `.deb` and the Arch packages add an entry) or run `mprisence-desktop`. It needs mprisence 1.12.0 or newer, which the packages already pull in. With `cargo install`, install both programs and note that `cargo install` does not add an application menu entry.
 
-For a system tray icon, turn on "Show a tray icon" in Settings. GNOME needs the
-[AppIndicator extension](https://extensions.gnome.org/extension/615/appindicator-support/)
-to show it.
+It runs on Wayland and X11 and needs OpenGL, xkbcommon and fontconfig at run time.
+
+#### Tray icon
+
+Turn on "Show a tray icon" in Settings. The menu has the on/off switch, a checkmark for each open player, "Open mprisence" and "Remove tray icon". A left click opens the window.
+
+#### GNOME
+
+The window works on GNOME as it is. The tray icon needs the AppIndicator extension, because GNOME has no tray of its own.
+
+- Ubuntu ships it and turns it on.
+- Fedora: `sudo dnf install gnome-shell-extension-appindicator`
+- Debian: `sudo apt install gnome-shell-extension-appindicator`
+- Arch: `sudo pacman -S gnome-shell-extension-appindicator`
+- Or get it from [extensions.gnome.org](https://extensions.gnome.org/extension/615/appindicator-support/).
+
+Then enable it, for example with `gnome-extensions enable appindicatorsupport@rgcjonas.gmail.com`, and log out and in once. Without it you can still use the window.
 
 ## Configuration
 
@@ -481,6 +517,8 @@ Check:
 4. Player visible in `mprisence players list`
 5. Logs show no errors
 
+The [desktop app](#6-desktop-app-optional) shows the same checks on its Status page, such as "cannot connect to Discord".
+
 ```bash
 mprisence autostart status
 mprisence players list --detailed
@@ -511,6 +549,10 @@ playerctl -l | grep mprisence_web
 ./target/release/mprisence web doctor
 tail -f /tmp/bridge-stderr.log
 ```
+
+### Tray icon missing
+
+Turn on "Show a tray icon" in the app's Settings. GNOME needs the AppIndicator extension, see [GNOME](#gnome). Other desktops need a tray that supports StatusNotifier (KDE and most panels do).
 
 ### Cover art missing
 
