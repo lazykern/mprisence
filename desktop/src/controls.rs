@@ -239,8 +239,13 @@ pub enum Mark {
     Remove,
 }
 
-/// A square button drawn as an arrow or a cross.
-pub fn mark_button(ui: &mut Ui, mark: Mark, name: &str, enabled: bool, p: &Palette) -> bool {
+/// The ground of a small square button.
+pub fn square_button(
+    ui: &mut Ui,
+    name: &str,
+    enabled: bool,
+    p: &Palette,
+) -> (egui::Rect, Response) {
     let sense = if enabled {
         Sense::click()
     } else {
@@ -253,6 +258,12 @@ pub fn mark_button(ui: &mut Ui, mark: Mark, name: &str, enabled: bool, p: &Palet
         ui.painter()
             .rect_filled(rect, egui::CornerRadius::same(4), p.hov);
     }
+    (rect, response)
+}
+
+/// A square button drawn as an arrow or a cross.
+pub fn mark_button(ui: &mut Ui, mark: Mark, name: &str, enabled: bool, p: &Palette) -> bool {
+    let (rect, response) = square_button(ui, name, enabled, p);
     let color = if enabled { p.ink } else { p.line };
     let stroke = egui::Stroke::new(1.5, color);
     let c = rect.center();

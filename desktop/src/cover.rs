@@ -106,13 +106,9 @@ pub fn is_web_url(url: &str) -> bool {
 fn load_picture(url: &str) -> Option<ColorImage> {
     if is_web_url(url) {
         let conn = Connection::new_session().ok()?;
-        return load_through_service(&conn, url);
+        return decode_reply(&check_image_url(&conn, url)?);
     }
     decode_and_downscale(&std::fs::read(local_path(url)?).ok()?)
-}
-
-pub fn load_through_service(conn: &Connection, url: &str) -> Option<ColorImage> {
-    decode_reply(&check_image_url(conn, url)?)
 }
 
 fn check_image_url(conn: &Connection, url: &str) -> Option<String> {
@@ -151,7 +147,7 @@ pub(crate) fn local_path(url: &str) -> Option<PathBuf> {
     }
 }
 
-pub fn decode_and_downscale(bytes: &[u8]) -> Option<ColorImage> {
+fn decode_and_downscale(bytes: &[u8]) -> Option<ColorImage> {
     let img = image::load_from_memory(bytes).ok()?;
     let side = img.width().min(img.height());
     let square = img.crop_imm(

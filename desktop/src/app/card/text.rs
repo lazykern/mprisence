@@ -503,7 +503,7 @@ impl Editor<'_> {
     }
 
     /// Ready-made, Pieces and Code.
-    pub(super) fn line_steps(&mut self, ui: &mut Ui, target: &Target, removable: bool) {
+    fn line_steps(&mut self, ui: &mut Ui, target: &Target, removable: bool) {
         let p = self.p();
         let whole = self.whole(target.0);
         let text = self.card.text_of(&whole, target);

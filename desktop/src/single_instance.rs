@@ -12,9 +12,9 @@ use dbus_crossroads::Crossroads;
 
 use crate::ipc::spawn_reaped;
 
-pub const APP_BUS_NAME: &str = "io.github.lazykern.mprisence.Desktop";
-pub const APP_OBJ_PATH: &str = "/io/github/lazykern/mprisence/Desktop";
-pub const APP_IFACE: &str = "io.github.lazykern.mprisence.Desktop1";
+const APP_BUS_NAME: &str = "io.github.lazykern.mprisence.Desktop";
+const APP_OBJ_PATH: &str = "/io/github/lazykern/mprisence/Desktop";
+const APP_IFACE: &str = "io.github.lazykern.mprisence.Desktop1";
 pub const TRAY_BUS_NAME: &str = "io.github.lazykern.mprisence.Tray";
 pub const TRAY_OBJ_PATH: &str = "/io/github/lazykern/mprisence/Tray";
 pub const TRAY_IFACE: &str = "io.github.lazykern.mprisence.Tray1";

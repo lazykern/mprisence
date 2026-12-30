@@ -16,7 +16,7 @@ const CELL: f32 = 190.0;
 const GAP: f32 = 18.0;
 
 /// The box that shows or hides one player, by whatever way its state is written.
-pub fn source_check(ui: &mut Ui, rows: &mut Rows, source: &Source) {
+fn source_check(ui: &mut Ui, rows: &mut Rows, source: &Source) {
     let p = rows.p;
     let name = format!("Show {} on Discord", source.spoken);
     let ignore = source

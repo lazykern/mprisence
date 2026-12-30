@@ -59,7 +59,7 @@ impl Palette {
         }
     }
 
-    pub fn light() -> Self {
+    fn light() -> Self {
         Self {
             bg: rgb(0xf7, 0xf7, 0xf7),
             field: rgb(0xff, 0xff, 0xff),

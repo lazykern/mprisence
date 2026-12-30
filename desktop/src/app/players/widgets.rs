@@ -110,17 +110,7 @@ pub fn name_button(ui: &mut Ui, label: &str, name: &str, dim: bool, p: &Palette)
 
 /// A square button with a pen on it.
 pub fn pen_button(ui: &mut Ui, name: &str, enabled: bool, p: &Palette) -> bool {
-    let sense = if enabled {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(24.0), sense);
-    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, name));
-    controls::named(ui, &response, name);
-    if enabled && response.hovered() {
-        ui.painter().rect_filled(rect, CornerRadius::same(4), p.hov);
-    }
+    let (rect, response) = controls::square_button(ui, name, enabled, p);
     let stroke = Stroke::new(1.4, if enabled { p.ink } else { p.line });
     let c = rect.center();
     let at = |x: f32, y: f32| c + Vec2::new(x, y);

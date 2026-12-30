@@ -525,7 +525,7 @@ impl View {
     }
 
     /// Opens a line on its code, which is where its mistake shows.
-    pub(super) fn open_mistake(&mut self, line: Line) {
+    fn open_mistake(&mut self, line: Line) {
         let player = self.preview_player();
         let name = self
             .snapshot

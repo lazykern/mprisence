@@ -85,7 +85,7 @@ fn parse<T: DeserializeOwned>(json: &str) -> Result<T, CallError> {
     serde_json::from_str(json).map_err(|e| CallError::Unreadable(e.to_string()))
 }
 
-pub fn call_get_state(conn: &Connection) -> Result<ServiceState, CallError> {
+fn call_get_state(conn: &Connection) -> Result<ServiceState, CallError> {
     let state: ServiceState = parse(&call_text(conn, "GetState", (), STATE_TIMEOUT)?)?;
     if state.format != 1 {
         return Err(CallError::Unreadable(format!("format {}", state.format)));
@@ -93,7 +93,7 @@ pub fn call_get_state(conn: &Connection) -> Result<ServiceState, CallError> {
     Ok(state)
 }
 
-pub fn call_get_players(conn: &Connection) -> Result<Vec<PlayerRow>, CallError> {
+fn call_get_players(conn: &Connection) -> Result<Vec<PlayerRow>, CallError> {
     let reply: PlayersReply = parse(&call_text(conn, "GetPlayers", (), LIST_TIMEOUT)?)?;
     Ok(reply.players)
 }
@@ -429,7 +429,7 @@ fn parent_of(pid: u32) -> Option<u32> {
         .ok()
 }
 
-pub fn restart_service() -> Result<String, String> {
+fn restart_service() -> Result<String, String> {
     service::stop()?;
     start_service()
 }
@@ -499,7 +499,7 @@ pub enum BackendCommand {
     Players(PlayersRequest),
 }
 
-pub fn merge_refreshes(queued: Vec<BackendCommand>) -> (Vec<BackendCommand>, bool) {
+fn merge_refreshes(queued: Vec<BackendCommand>) -> (Vec<BackendCommand>, bool) {
     let total = queued.len();
     let rest: Vec<_> = queued
         .into_iter()
@@ -522,6 +522,15 @@ const PLAYER_PREFIX: &str = "org.mpris.MediaPlayer2.";
 /// no `Changed("players")` and the app watches the bus for them itself.
 pub fn is_player_name(name: &str) -> bool {
     name.starts_with(PLAYER_PREFIX)
+}
+
+pub(crate) fn name_owner_changed() -> MatchRule<'static> {
+    MatchRule::new()
+        .with_type(MessageType::Signal)
+        .with_sender("org.freedesktop.DBus")
+        .with_interface("org.freedesktop.DBus")
+        .with_member("NameOwnerChanged")
+        .with_path("/org/freedesktop/DBus")
 }
 
 /// The other half of that watch: a player changing what a list row shows.
@@ -786,12 +795,7 @@ impl BackendClient {
                     true
                 });
 
-                let owner_rule = MatchRule::new()
-                    .with_type(MessageType::Signal)
-                    .with_sender("org.freedesktop.DBus")
-                    .with_interface("org.freedesktop.DBus")
-                    .with_member("NameOwnerChanged")
-                    .with_path("/org/freedesktop/DBus");
+                let owner_rule = name_owner_changed();
                 let tx_player = cmd_tx_sig.clone();
                 let closed = closed_seen.clone();
                 watch_player_changes(&conn, move || {

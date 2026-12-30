@@ -14,7 +14,7 @@ use dbus_crossroads::Crossroads;
 use mprisence::{dbus_api, service};
 
 use crate::ipc::{self, call_set_player_shown, UnitWatch};
-use crate::model::{PlayerRow, PowerTransition, ServiceConnection, ServiceState};
+use crate::model::{power_label, PlayerRow, PowerTransition, ServiceConnection, ServiceState};
 use crate::single_instance::{self, TRAY_BUS_NAME, TRAY_IFACE, TRAY_OBJ_PATH};
 
 const SNW_DEST: &str = "org.kde.StatusNotifierWatcher";
@@ -76,14 +76,6 @@ impl TrayModel {
 
     fn is_broken_stopped(&self) -> bool {
         self.connection == ServiceConnection::Stopped && self.broken
-    }
-
-    fn power_label(&self) -> &'static str {
-        match self.transition {
-            Some(PowerTransition::Starting) => "Starting…",
-            Some(PowerTransition::Stopping) => "Stopping…",
-            None => "Show on Discord",
-        }
     }
 
     fn tooltip_body(&self) -> String {
@@ -172,7 +164,7 @@ impl TrayModel {
 
         {
             let mut props = PropMap::new();
-            insert_str(&mut props, "label", self.power_label());
+            insert_str(&mut props, "label", power_label(self.transition));
             insert_str(&mut props, "toggle-type", "checkmark");
             insert_i32(&mut props, "toggle-state", i32::from(self.is_on()));
             let enabled = self.transition.is_none() && !self.is_broken_stopped();
@@ -227,7 +219,7 @@ impl TrayModel {
                 insert_bool(&mut out, "enabled", false);
             }
             ITEM_POWER => {
-                insert_str(&mut out, "label", self.power_label());
+                insert_str(&mut out, "label", power_label(self.transition));
                 insert_str(&mut out, "toggle-type", "checkmark");
                 insert_i32(&mut out, "toggle-state", i32::from(self.is_on()));
                 insert_bool(
@@ -523,12 +515,7 @@ pub fn run_tray() -> Result<(), String> {
         true
     });
 
-    let owner_rule = MatchRule::new()
-        .with_type(MessageType::Signal)
-        .with_sender("org.freedesktop.DBus")
-        .with_interface("org.freedesktop.DBus")
-        .with_member("NameOwnerChanged")
-        .with_path("/org/freedesktop/DBus");
+    let owner_rule = ipc::name_owner_changed();
     let tx_player = tx.clone();
     let model_player = model.clone();
     ipc::watch_player_changes(&conn, move || {

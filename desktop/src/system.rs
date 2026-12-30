@@ -43,7 +43,7 @@ pub fn tray_at_login() -> bool {
     tray_entry().is_some_and(|path| path.exists())
 }
 
-pub fn render_tray_entry(executable: &str) -> String {
+fn render_tray_entry(executable: &str) -> String {
     let quoted = executable
         .replace('\\', "\\\\\\\\")
         .replace('"', "\\\\\"")
