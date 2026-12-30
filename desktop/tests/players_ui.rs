@@ -13,7 +13,9 @@ use mprisence::config::edit::{remove_source_entry, SourceKind};
 use mprisence_desktop::app::players::backend::{Matched, PatternTest, PictureCheck};
 use mprisence_desktop::app::players::{Action, Reply};
 use mprisence_desktop::app::{Tab, View};
-use mprisence_desktop::model::{AppSnapshot, PlayerRow, ServiceConnection, ServiceState, UiAction};
+use mprisence_desktop::model::{
+    AppSnapshot, BrokenConfig, PlayerRow, ServiceConnection, ServiceState, UiAction,
+};
 use mprisence_desktop::store::{self, key, Change, Settings};
 use serde_json::json;
 
@@ -1102,4 +1104,60 @@ fn a_pattern_for_every_player_says_so_and_is_still_added() {
         website: false,
         target: "*".into(),
     }));
+}
+
+fn break_and_mend(page: &mut Page) {
+    let view = page.harness.state_mut();
+    view.snapshot.config.broken = Some(BrokenConfig {
+        message: "config.toml has a mistake".into(),
+        line: Some(1),
+        editable: false,
+    });
+    page.harness.run();
+    page.harness.state_mut().snapshot.config.broken = None;
+    page.harness.run();
+}
+
+#[test]
+fn a_typed_name_and_picture_link_stay_over_a_mended_file() {
+    let mut page = page(&seeded("player", "vlc"));
+    page.button("Old name settings");
+    page.type_into("Name", "Typed");
+    page.button("Change the player icon");
+    page.type_into("Picture link", "https://example.com/typed.png");
+    page.enter();
+    break_and_mend(&mut page);
+    page.answer(Reply::Picture {
+        url: "https://example.com/typed.png".into(),
+        result: Ok(PictureCheck {
+            ok: true,
+            error: None,
+        }),
+    });
+    assert!(page.apply().is_empty(), "nothing is saved by itself");
+    let field = page
+        .harness
+        .get_by_role_and_label(Role::TextInput, "Picture link");
+    assert_eq!(
+        field.accesskit_node().value().as_deref(),
+        Some("https://example.com/typed.png")
+    );
+    page.button("Save Name");
+    assert_eq!(page.apply().len(), 1);
+}
+
+#[test]
+fn a_mended_file_keeps_a_new_pattern_and_closes_the_edit_of_a_saved_one() {
+    let mut page = page(&seeded("web_player", "nts"));
+    page.button("Old name settings");
+    page.button("Add an address");
+    page.type_into("Text to compare", "typed.example");
+    break_and_mend(&mut page);
+    page.button("Add the pattern");
+    assert_eq!(page.apply().len(), 1);
+
+    page.button("Change the address old.example");
+    page.type_into("Text to compare", "typed.example");
+    break_and_mend(&mut page);
+    assert!(page.harness.query_by_label("Save the pattern").is_none());
 }

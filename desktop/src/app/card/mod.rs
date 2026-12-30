@@ -278,6 +278,7 @@ impl CardEditor {
         self.sent.clear();
         self.given_up = None;
         self.wrote = None;
+        self.picture = None;
         self.leave_line();
     }
 

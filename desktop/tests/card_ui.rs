@@ -1994,3 +1994,75 @@ fn closing_names_a_typed_field_and_never_its_text() {
     assert!(page.harness.query_by_label("Save and close").is_none());
     assert!(page.harness.query_all_by_label("Name").count() > 1);
 }
+
+#[test]
+fn a_typed_picture_link_stays_over_a_mended_file() {
+    let own = PANELS.replace(
+        "[player.vlc]\n",
+        "[player.vlc]\napp_id = \"12345678901234567\"\n",
+    );
+    let mut page = Page::new(&own, Part::Icon);
+    page.button("Add a picture link");
+    page.type_into("Picture link", "my_asset");
+    page.break_and_mend("# t1", "# hand");
+    assert!(!page.file().contains("my_asset"));
+    assert_eq!(
+        page.field("Picture link")
+            .accesskit_node()
+            .value()
+            .as_deref(),
+        Some("my_asset")
+    );
+    page.button("Save picture link");
+    page.holds("player.vlc.icon", "my_asset");
+}
+
+#[test]
+fn a_link_checked_while_the_file_is_broken_is_not_saved_by_itself() {
+    let mut page = Page::new(PANELS, Part::Icon);
+    page.button("Add a picture link");
+    page.type_into("Picture link", "https://example.invalid/a.png");
+    page.harness
+        .get_by_role_and_label(Role::Button, "Save picture link")
+        .click();
+    page.harness.run();
+    page.actions.borrow_mut().clear();
+    page.harness.state_mut().snapshot.config.writable = false;
+    page.harness.state_mut().card.picture_checked(
+        "https://example.invalid/a.png",
+        &Ok(PictureCheck {
+            ok: true,
+            error: None,
+        }),
+    );
+    page.settle();
+    page.harness.state_mut().snapshot.config.writable = true;
+    page.settle();
+    assert!(!page.file().contains("example.invalid"));
+    page.field("Picture link");
+}
+
+#[test]
+fn a_left_link_checked_over_a_read_only_file_is_said_to_be_unsaved() {
+    let mut page = Page::new(PANELS, Part::Icon);
+    page.button("Add a picture link");
+    page.type_into("Picture link", "https://example.invalid/a.png");
+    page.harness
+        .get_by_role_and_label(Role::Button, "Save picture link")
+        .click();
+    page.harness.run();
+    page.actions.borrow_mut().clear();
+    page.button("Back");
+    page.harness.state_mut().snapshot.config.writable = false;
+    page.harness.state_mut().card.picture_checked(
+        "https://example.invalid/a.png",
+        &Ok(PictureCheck {
+            ok: true,
+            error: None,
+        }),
+    );
+    page.settle();
+    assert!(!page.file().contains("example.invalid"));
+    page.harness
+        .get_by_label("Picture link not saved. config.toml cannot be written.");
+}

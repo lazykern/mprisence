@@ -54,6 +54,12 @@ impl Editor {
         }
     }
 
+    /// Saving replaces the item at a place in the list, which a mended file may
+    /// have given to another one.
+    pub(super) fn replaces_an_item(&self) -> bool {
+        self.index.is_some()
+    }
+
     /// The setting whose typed pattern closing the window would lose.
     pub(super) fn unsaved(&self) -> Option<&[String]> {
         let changed = match &self.raw {

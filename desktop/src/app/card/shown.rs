@@ -112,6 +112,15 @@ impl View {
         if !picture.accepted {
             return;
         }
+        if let Some(why) = self.blocked() {
+            if left {
+                self.snapshot.status_message = Some(format!("Picture link not saved. {why}"));
+            }
+            if let Some(picture) = self.card.picture.as_mut() {
+                picture.accepted = false;
+            }
+            return;
+        }
         self.card.picture = None;
         let Some(settings) = self.snapshot.settings.as_ref() else {
             return;

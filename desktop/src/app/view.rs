@@ -173,8 +173,7 @@ impl View {
         self.card.settle_drafts(&self.forms);
         if self.forms.observe_file(&self.snapshot) {
             self.card.mended();
-            self.card.picture = None;
-            self.players.close_editors();
+            self.players.mended();
         }
         self.request_preview(&mut actions);
         self.guard_close(&ctx, &palette, &mut actions);
@@ -439,6 +438,7 @@ impl View {
         let by_service = self.snapshot.is_running();
         if result.is_ok() {
             self.card.restored();
+            self.players.close_editors();
         }
         self.forms.restored(result, can_undo, by_service);
     }

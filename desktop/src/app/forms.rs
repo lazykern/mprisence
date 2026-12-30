@@ -111,7 +111,8 @@ impl Forms {
     }
 
     /// Forgets typed text that the file has moved on from. Returns true when the
-    /// file can be written again, so nothing typed before belongs to it.
+    /// file can be written again. Typed text stays then, but only the person can
+    /// save it.
     pub fn observe_file(&mut self, snapshot: &AppSnapshot) -> bool {
         self.file.clone_from(&snapshot.config.path);
         if snapshot.config.readonly() {
@@ -122,7 +123,6 @@ impl Forms {
         let service_changed = self.was_running.replace(running) == Some(!running);
         if std::mem::take(&mut self.was_readonly) {
             let app = |path: &Path| path.first().is_some_and(|p| p == "app");
-            self.drafts.retain(|path, _| app(path));
             self.errors.retain(|path, _| app(path));
             self.typed.clear();
             self.refused.clear();

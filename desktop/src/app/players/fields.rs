@@ -183,6 +183,11 @@ impl Editor {
         (self.text.trim() != self.start.trim()).then_some(self.path.as_slice())
     }
 
+    pub(super) fn mended(&mut self) {
+        self.checking = None;
+        self.accepted = false;
+    }
+
     pub fn checked(&mut self, url: &str, result: Result<PictureCheck, String>) {
         if self.checking.as_deref() != Some(url) {
             return;
