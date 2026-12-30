@@ -148,6 +148,13 @@ pub fn restart() -> Result<Status, Error> {
 }
 
 pub fn start_systemd() -> Result<(), Error> {
+    if crate::appimage::path().is_some() {
+        let user_path = systemd_user_path();
+        let current = systemd_status();
+        if current.path.as_ref() == Some(&user_path) && current.managed {
+            write_systemd_unit(&user_path, true)?;
+        }
+    }
     checked_systemctl(&["start", SERVICE_NAME])
 }
 
@@ -330,10 +337,7 @@ fn enable_systemd(login_only: bool) -> Result<(), Error> {
     let refresh_user_unit = current.path.as_ref() == Some(&user_path)
         && (current.managed || file_is_legacy_unit(&user_path));
     if !current.installed || refresh_user_unit {
-        let (executable, args) = daemon_launch_command()?;
-        let unit = render_systemd_unit_with_args(&executable, args)?;
-        write_atomic(&user_path, &unit)?;
-        checked_systemctl(&["daemon-reload"])?;
+        write_systemd_unit(&user_path, false)?;
     }
 
     if login_only {
@@ -466,15 +470,34 @@ fn format_exec_line(quoted_executable: String, args: &[&str]) -> String {
     }
 }
 
-#[cfg(test)]
-fn render_systemd_unit(executable: &Path) -> Result<String, Error> {
-    render_systemd_unit_with_args(executable, &[])
+fn write_systemd_unit(user_path: &Path, only_if_changed: bool) -> Result<(), Error> {
+    let (executable, args) = daemon_launch_command()?;
+    let unit = render_systemd_unit_with_args(&executable, args, crate::appimage::path().is_some())?;
+    if only_if_changed && fs::read_to_string(user_path).ok().as_deref() == Some(unit.as_str()) {
+        return Ok(());
+    }
+    write_atomic(user_path, &unit)?;
+    checked_systemctl(&["daemon-reload"])
 }
 
-fn render_systemd_unit_with_args(executable: &Path, args: &[&str]) -> Result<String, Error> {
+#[cfg(test)]
+fn render_systemd_unit(executable: &Path) -> Result<String, Error> {
+    render_systemd_unit_with_args(executable, &[], false)
+}
+
+fn render_systemd_unit_with_args(
+    executable: &Path,
+    args: &[&str],
+    is_appimage: bool,
+) -> Result<String, Error> {
     let exec = format_exec_line(quote_systemd_path(executable)?, args);
+    let kill_mode = if is_appimage {
+        "KillMode=process\n"
+    } else {
+        ""
+    };
     Ok(format!(
-        "# {MANAGED_MARKER}\n[Unit]\nDescription=Discord Rich Presence for MPRIS media players\n\n[Service]\nType=simple\nExecStart={exec}\nRestart=on-failure\nRestartSec=10\nEnvironment=RUST_LOG=info\nEnvironment=RUST_BACKTRACE=1\n\n[Install]\nWantedBy=default.target\n"
+        "# {MANAGED_MARKER}\n[Unit]\nDescription=Discord Rich Presence for MPRIS media players\n\n[Service]\nType=simple\nExecStart={exec}\n{kill_mode}Restart=on-failure\nRestartSec=10\nEnvironment=RUST_LOG=info\nEnvironment=RUST_BACKTRACE=1\n\n[Install]\nWantedBy=default.target\n"
     ))
 }
 
@@ -500,8 +523,7 @@ fn quote_systemd_path(path: &Path) -> Result<String, Error> {
     let escaped = value
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
-        .replace('%', "%%")
-        .replace('$', "$$");
+        .replace('%', "%%");
     Ok(format!("\"{escaped}\""))
 }
 
@@ -686,11 +708,15 @@ mod tests {
     #[test]
     fn appimage_unit_and_desktop_entry_quote_special_paths() {
         let appimage = Path::new("/home/My Apps/mprisence %1 $HOME \"q\".AppImage");
-        let unit = render_systemd_unit_with_args(appimage, &["mprisenced"]).unwrap();
+        let unit = render_systemd_unit_with_args(appimage, &["mprisenced"], true).unwrap();
         assert!(unit.contains(
-            "ExecStart=\"/home/My Apps/mprisence %%1 $$HOME \\\"q\\\".AppImage\" mprisenced"
+            "ExecStart=\"/home/My Apps/mprisence %%1 $HOME \\\"q\\\".AppImage\" mprisenced"
         ));
+        assert!(unit.contains("\nKillMode=process\n"));
         assert!(!unit.contains("/tmp/.mount_"));
+
+        let normal_unit = render_systemd_unit(Path::new("/usr/bin/mprisenced")).unwrap();
+        assert!(!normal_unit.contains("KillMode="));
 
         let entry = render_desktop_entry_with_args(appimage, &["mprisenced"]).unwrap();
         assert!(entry.contains(

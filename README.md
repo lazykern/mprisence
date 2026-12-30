@@ -131,7 +131,7 @@ Pass `mprisence` or `mprisenced` as the first argument to run the command line t
 ./mprisence-v<version>-x86_64.AppImage mprisenced
 ```
 
-If you move the AppImage file to another path, turn autostart and the browser bridge on again so the saved entries point to the new path.
+If you move the AppImage or download a new version, turn autostart, the tray icon and the browser bridge on again so they use the new file. Starting the service from the new AppImage already updates a managed systemd user unit.
 
 #### Other Linux (prebuilt tarballs)
 
@@ -502,7 +502,7 @@ cd extension && npm install && npm run build:firefox
 
 ### Release packages
 
-`./packaging/package.sh` builds the `.deb` and the `.tar.gz` archives into `dist/` inside an Ubuntu 22.04 container, so it needs Docker.
+`./packaging/package.sh` builds the `.deb`, the `.AppImage` and the `.tar.gz` archives into `dist/` inside an Ubuntu 22.04 container, so it needs Docker.
 
 ### Repository layout
 
