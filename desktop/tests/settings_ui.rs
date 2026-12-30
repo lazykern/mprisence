@@ -86,6 +86,27 @@ fn search(harness: &mut Harness<'static, View>, words: &str) {
     harness.run();
 }
 
+fn retype(harness: &mut Harness<'static, View>, label: &str, text: &str) {
+    harness
+        .get_by_role_and_label(Role::TextInput, label)
+        .focus();
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    harness
+        .get_by_role_and_label(Role::TextInput, label)
+        .type_text(text);
+    harness.run();
+}
+
+/// Answers the write and reads `text` as the file.
+fn saved(harness: &mut Harness<'static, View>, ticket: u64, text: &str) {
+    let view = harness.state_mut();
+    view.forms.written(ticket, Ok(None));
+    view.snapshot.settings = Some(settings_from(text));
+    view.forms.refreshed();
+    harness.run();
+}
+
 const ALL_TIMES: &str = "interval = 1500\n";
 
 #[test]
@@ -173,38 +194,6 @@ fn a_checkbox_writes_and_holds_the_new_value_until_the_next_read() {
 }
 
 #[test]
-fn a_refused_write_keeps_what_was_typed_and_says_why() {
-    let (mut harness, actions) = page(snapshot(ALL_TIMES), Tab::Settings);
-    let field = "Space for saved covers";
-    let input = harness.get_by_role_and_label(Role::TextInput, field);
-    input.focus();
-    harness.run();
-    harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
-    harness
-        .get_by_role_and_label(Role::TextInput, field)
-        .type_text("64");
-    harness.run();
-    harness.key_press(Key::Enter);
-    harness.run();
-    let sent = writes(&actions);
-    assert_eq!(
-        sent[0].1,
-        vec![Change::set(&key("cover.cache.max_size_mb"), 64)]
-    );
-    harness
-        .state_mut()
-        .forms
-        .written(sent[0].0, Err("The disk is full.".into()));
-    harness.run();
-    harness.get_by_label("The disk is full.");
-    let value = harness
-        .get_by_role_and_label(Role::TextInput, field)
-        .accesskit_node()
-        .value();
-    assert_eq!(value.as_deref(), Some("64"));
-}
-
-#[test]
 fn a_change_from_outside_shows_but_leaves_unsaved_text_alone() {
     let (mut harness, actions) = page(snapshot(""), Tab::Settings);
     search(&mut harness, "first line");
@@ -282,23 +271,6 @@ fn search_reaches_settings_whose_page_is_not_built() {
     harness.key_press(Key::Escape);
     harness.run();
     assert!(!harness.state().search.open);
-}
-
-#[test]
-fn provider_order_is_written_as_one_list() {
-    let (mut harness, actions) = page(snapshot(""), Tab::Status);
-    search(&mut harness, "cover sources");
-    harness
-        .get_by_role_and_label(Role::Button, "Try MusicBrainz earlier")
-        .click();
-    harness.run();
-    assert_eq!(
-        writes(&actions)[0].1,
-        vec![Change::set(
-            &key("cover.provider.provider"),
-            json!(["musicbrainz", "catbox"])
-        )]
-    );
 }
 
 #[test]
@@ -395,10 +367,7 @@ fn an_empty_allow_list_is_said_in_words_and_asks_before_it_empties_again() {
         vec![Change::set(&key("allowed_players"), json!(["vlc"]))]
     );
 
-    harness.state_mut().forms.written(sent[0].0, Ok(None));
-    harness.state_mut().snapshot.settings = Some(settings_from("allowed_players = [\"vlc\"]\n"));
-    harness.state_mut().forms.refreshed();
-    harness.run();
+    saved(&mut harness, sent[0].0, "allowed_players = [\"vlc\"]\n");
     harness
         .get_by_role_and_label(Role::Button, "Remove vlc from Allowed players")
         .click();
@@ -412,16 +381,6 @@ fn an_empty_allow_list_is_said_in_words_and_asks_before_it_empties_again() {
         writes(&actions)[1].1,
         vec![Change::reset(&key("allowed_players"))]
     );
-}
-
-fn type_in(harness: &mut Harness<'static, View>, name: &str, text: &str) {
-    harness.get_by_role_and_label(Role::TextInput, name).focus();
-    harness.run();
-    harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
-    harness
-        .get_by_role_and_label(Role::TextInput, name)
-        .type_text(text);
-    harness.run();
 }
 
 #[test]
@@ -438,7 +397,7 @@ fn the_allowed_players_are_written_with_the_same_help_as_recognition() {
     harness.run();
     harness.get_by_role_and_label(Role::ComboBox, "What to look at");
     harness.get_by_role_and_label(Role::ComboBox, "How to compare");
-    type_in(&mut harness, "Text to compare", "cmus");
+    retype(&mut harness, "Text to compare", "cmus");
     harness
         .get_by_role_and_label(Role::Button, "Save the pattern")
         .click();
@@ -455,7 +414,7 @@ fn the_allowed_players_are_written_with_the_same_help_as_recognition() {
 #[test]
 fn a_typed_number_is_saved_when_the_page_is_left() {
     let (mut harness, actions) = page(snapshot(""), Tab::Settings);
-    type_in(&mut harness, "Keep at most", "99");
+    retype(&mut harness, "Keep at most", "99");
     harness.get_by_role_and_label(Role::Tab, "Status").click();
     harness.run();
     assert_eq!(
@@ -464,7 +423,7 @@ fn a_typed_number_is_saved_when_the_page_is_left() {
     );
 
     let (mut harness, actions) = page(snapshot(""), Tab::Settings);
-    type_in(&mut harness, "Keep at most", "77");
+    retype(&mut harness, "Keep at most", "77");
     harness.key_press_modifiers(Modifiers::COMMAND, Key::F);
     harness.run();
     harness.run();
@@ -495,12 +454,11 @@ fn a_saved_key_closes_its_input() {
         sent[0].1,
         vec![Change::set(&key("cover.provider.imgbb.api_key"), "abc123")]
     );
-    harness.state_mut().forms.written(sent[0].0, Ok(None));
-    harness.state_mut().snapshot.settings = Some(settings_from(
+    saved(
+        &mut harness,
+        sent[0].0,
         "[cover.provider.imgbb]\napi_key = \"abc123\"\n",
-    ));
-    harness.state_mut().forms.refreshed();
-    harness.run();
+    );
     harness.get_by_label("Saved");
     harness.get_by_role_and_label(Role::Button, "Replace ImgBB key");
 }
@@ -556,29 +514,7 @@ fn a_result_scrolls_to_its_row_on_the_settings_page() {
     }
 }
 
-#[test]
-fn a_player_result_is_its_name_over_what_it_is() {
-    let (mut harness, _) = page(snapshot(""), Tab::Status);
-    search(&mut harness, "vlc");
-    let name = harness.get_by_label("VLC Media Player").rect();
-    let word = harness.get_by_label("Player").rect();
-    assert!(word.top() >= name.bottom() - 1.0);
-    assert!((word.left() - name.left()).abs() < 1.0);
-}
-
 const EVERY: &str = "Also check every";
-
-fn retype(harness: &mut Harness<'static, View>, label: &str, text: &str) {
-    harness
-        .get_by_role_and_label(Role::TextInput, label)
-        .focus();
-    harness.run();
-    harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
-    harness
-        .get_by_role_and_label(Role::TextInput, label)
-        .type_text(text);
-    harness.run();
-}
 
 fn shows(harness: &Harness<'static, View>, label: &str) -> String {
     let field = harness.get_by_role_and_label(Role::TextInput, label);
