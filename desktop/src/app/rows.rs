@@ -411,6 +411,16 @@ impl Rows<'_> {
         {
             self.commit_number(path, &text, scale, min, max);
         }
+        // Leaving the field does not save text held over a mended file.
+        let held = self.forms.drafts.get(path).is_some_and(|d| *d != stored);
+        if held
+            && enabled
+            && !self.forms.may_save(path)
+            && !self.forms.is_sending(path)
+            && !self.forms.errors.contains_key(path)
+        {
+            controls::hint(ui, "Not saved yet. Press Enter to save.", &p);
+        }
     }
 
     /// A number saves when its field loses the keyboard, which a field that is

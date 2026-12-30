@@ -139,14 +139,19 @@ impl Forms {
         }
         // A file mended before it was ever read as broken only shows on disk.
         let file = (!self.refused.is_empty()).then(|| stamp(&self.file));
+        let mut touched = Vec::new();
         for (path, (held, met)) in &mut self.refused {
             let now = settings.current(path);
-            if service_changed
-                || file != Some(*met)
-                || held.get_or_insert_with(|| now.clone()) != &now
-            {
+            if service_changed || held.get_or_insert_with(|| now.clone()) != &now {
                 stale.push(path.clone());
+            } else if file != Some(*met) {
+                touched.push(path.clone());
             }
+        }
+        // The value is the same, so the text stays and only the person can save it.
+        for path in touched {
+            self.refused.remove(&path);
+            self.errors.remove(&path);
         }
         for path in stale {
             self.typed.remove(&path);

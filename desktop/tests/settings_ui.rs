@@ -651,7 +651,9 @@ fn a_refusal_stays_only_while_the_file_on_disk_is_untouched() {
 
     std::fs::write(&file, "interval = 2000\n# mended\n").unwrap();
     harness.run();
-    assert_eq!(shows(&harness, EVERY), before);
+    assert_ne!(before, "13");
+    assert_eq!(shows(&harness, EVERY), "13");
+    harness.get_by_label("Not saved yet. Press Enter to save.");
     assert!(harness
         .query_by_label("That value is not allowed")
         .is_none());
@@ -668,6 +670,7 @@ fn a_value_typed_before_the_file_broke_stays_and_waits_to_be_saved() {
     leave_and_return(&mut harness);
     file_is_mended(&mut harness);
     assert_eq!(shows(&harness, EVERY), "13");
+    harness.get_by_label("Not saved yet. Press Enter to save.");
     harness
         .get_by_role_and_label(Role::TextInput, EVERY)
         .focus();
