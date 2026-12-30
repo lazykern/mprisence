@@ -235,6 +235,47 @@ fn pick_not_shown_reason(
 }
 
 const MIN_RECONNECT_INTERVAL: Duration = Duration::from_secs(10);
+const PROGRESS_DRIFT_THRESHOLD_SECS: u64 = 5;
+const PROGRESS_DRIFT_COOLDOWN: Duration = Duration::from_secs(15);
+
+fn sent_activity_start(last_sent: Option<&serde_json::Value>) -> Option<i64> {
+    last_sent?.get("timestamps")?.get("start")?.as_i64()
+}
+
+fn progress_bar_drifted(
+    playback_status: PlaybackStatus,
+    sent_start_s: Option<i64>,
+    previous_position: Option<u32>,
+    current_position: Option<Duration>,
+    now: SystemTime,
+    last_drift_resend: Option<SystemTime>,
+) -> bool {
+    if playback_status != PlaybackStatus::Playing {
+        return false;
+    }
+    let (Some(sent_start_s), Some(previous_position), Some(current_position)) =
+        (sent_start_s, previous_position, current_position)
+    else {
+        return false;
+    };
+    if current_position.as_secs() <= u64::from(previous_position) {
+        return false;
+    }
+    if last_drift_resend
+        .and_then(|last| now.duration_since(last).ok())
+        .is_some_and(|elapsed| elapsed < PROGRESS_DRIFT_COOLDOWN)
+    {
+        return false;
+    }
+    let Ok(now_since_epoch) = now.duration_since(UNIX_EPOCH) else {
+        return false;
+    };
+    let expected_start_s = now_since_epoch
+        .checked_sub(current_position)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    expected_start_s.abs_diff(sent_start_s) >= PROGRESS_DRIFT_THRESHOLD_SECS
+}
 
 /// Bundled inputs to `Presence::build_activity`. Borrows everywhere
 /// except the small `Copy` enums to avoid clones on the hot path.
@@ -699,6 +740,7 @@ pub struct Presence {
     last_published: Option<PublishedActivity>,
     /// The activity last written to the current Discord connection.
     last_sent: Option<serde_json::Value>,
+    last_drift_resend: Option<SystemTime>,
     /// A reload may have changed what is shown, and the card has not caught up.
     refresh_pending: bool,
     last_render_context: Option<crate::template::RenderContext>,
@@ -768,6 +810,7 @@ impl Presence {
             discord_activity_is_set: Arc::new(AtomicBool::new(false)),
             last_published: None,
             last_sent: None,
+            last_drift_resend: None,
             refresh_pending: false,
             last_render_context: None,
             first_update_done: AtomicBool::new(false),
@@ -915,6 +958,7 @@ impl Presence {
             self.discord_activity_is_set.store(false, Ordering::Relaxed);
             self.last_published = None;
             self.last_sent = None;
+            self.last_drift_resend = None;
             self.needs_reconnection.store(false, Ordering::Relaxed);
             *self.last_effective_app_id.lock() = None;
             if self.needs_initial_connection.load(Ordering::Relaxed) {
@@ -974,6 +1018,7 @@ impl Presence {
             self.player_id = new_id;
             self.player = player;
             self.last_player_state = None;
+            self.last_drift_resend = None;
             self.cmus.reset();
             *self.last_pushed_track_id.lock() = None;
             *self.last_pushed_track_url.lock() = None;
@@ -1053,11 +1098,19 @@ impl Presence {
         } else {
             self.config.interval()
         };
+        let wall_now = SystemTime::now();
+        let sent_start_s = self
+            .config
+            .time_config()
+            .show
+            .then(|| sent_activity_start(self.last_sent.as_ref()))
+            .flatten();
+        let mut drift_resend = false;
         let significant_change = self
             .last_player_state
             .as_ref()
             .map(|previous_state| {
-                self.last_observed_track.as_ref().is_some_and(|last| {
+                let changed = self.last_observed_track.as_ref().is_some_and(|last| {
                     title_changed(last.title.as_deref(), track.title.as_deref())
                         || artists_changed(&last.artists, &track.artists)
                 }) || new_state.has_significant_changes(previous_state)
@@ -1065,7 +1118,20 @@ impl Presence {
                         previous_state,
                         Duration::from_millis(effective_interval),
                         dbus_delay,
-                    )
+                    );
+                if changed {
+                    return true;
+                }
+                let drifted = progress_bar_drifted(
+                    playback_status,
+                    sent_start_s,
+                    previous_state.position,
+                    read_position,
+                    wall_now,
+                    self.last_drift_resend,
+                );
+                drift_resend = drifted;
+                drifted
             })
             .unwrap_or(true);
 
@@ -1105,6 +1171,9 @@ impl Presence {
                     }
                     err
                 })?;
+                if drift_resend {
+                    self.last_drift_resend = Some(wall_now);
+                }
                 // Update previous URL reference for next tick's track-change check.
                 if let Some(ref url) = track.url {
                     *self.last_pushed_track_url.lock() = Some(url.clone());
@@ -2339,6 +2408,167 @@ mod tests {
         assert!(!looks_the_same(
             &shown,
             &serde_json::json!({"details": "Song"})
+        ));
+    }
+
+    fn wall_time(secs: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    #[test]
+    fn progress_drift_resends_after_freeze_when_position_advances() {
+        let sent_start = 990;
+        let sent_json = serde_json::json!({ "timestamps": { "start": sent_start } });
+        assert_eq!(sent_activity_start(Some(&sent_json)), Some(sent_start));
+
+        for t in 1001..=1060 {
+            assert!(!progress_bar_drifted(
+                PlaybackStatus::Playing,
+                Some(sent_start),
+                Some(10),
+                Some(Duration::from_secs(10)),
+                wall_time(t),
+                None,
+            ));
+        }
+
+        assert!(progress_bar_drifted(
+            PlaybackStatus::Playing,
+            Some(sent_start),
+            Some(10),
+            Some(Duration::from_secs(11)),
+            wall_time(1061),
+            None,
+        ));
+    }
+
+    #[test]
+    fn progress_drift_stays_quiet_during_normal_1x_playback() {
+        let sent_start = 1000;
+        for sec in 1..=120u64 {
+            assert!(!progress_bar_drifted(
+                PlaybackStatus::Playing,
+                Some(sent_start),
+                Some((sec - 1) as u32),
+                Some(Duration::from_secs(sec)),
+                wall_time(1000 + sec),
+                None,
+            ));
+        }
+    }
+
+    #[test]
+    fn progress_drift_ignores_fixed_or_zero_position() {
+        for pos in [0u32, 42] {
+            for t in [1010u64, 1060, 1600] {
+                assert!(!progress_bar_drifted(
+                    PlaybackStatus::Playing,
+                    Some(1000),
+                    Some(pos),
+                    Some(Duration::from_secs(u64::from(pos))),
+                    wall_time(t),
+                    None,
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn progress_drift_uses_five_second_threshold_in_both_directions() {
+        for (now_s, pos_s, expected) in [
+            (1014, 10, false),
+            (1015, 10, true),
+            (1006, 10, false),
+            (1005, 10, true),
+        ] {
+            assert_eq!(
+                progress_bar_drifted(
+                    PlaybackStatus::Playing,
+                    Some(1000),
+                    Some(9),
+                    Some(Duration::from_secs(pos_s)),
+                    wall_time(now_s),
+                    None,
+                ),
+                expected,
+                "now_s={now_s} pos_s={pos_s}"
+            );
+        }
+    }
+
+    #[test]
+    fn progress_drift_rate_limits_double_speed_playback() {
+        let mut sent_start = 1000i64;
+        let mut last_drift_resend = None;
+        let mut resends = Vec::new();
+        for t in 1..=60u64 {
+            let now = wall_time(1000 + t);
+            let prev_pos = ((t - 1) * 2) as u32;
+            let cur_pos = Duration::from_secs(t * 2);
+            if progress_bar_drifted(
+                PlaybackStatus::Playing,
+                Some(sent_start),
+                Some(prev_pos),
+                Some(cur_pos),
+                now,
+                last_drift_resend,
+            ) {
+                resends.push(t);
+                sent_start = (1000 + t - t * 2) as i64;
+                last_drift_resend = Some(now);
+            }
+        }
+        assert!(!resends.is_empty());
+        for pair in resends.windows(2) {
+            assert!(pair[1] - pair[0] >= 15, "resends={resends:?}");
+        }
+    }
+
+    #[test]
+    fn progress_drift_requires_playing_time_display_and_known_positions() {
+        let no_timestamps = serde_json::json!({ "details": "Song" });
+        assert_eq!(sent_activity_start(Some(&no_timestamps)), None);
+        assert_eq!(sent_activity_start(None), None);
+
+        assert!(!progress_bar_drifted(
+            PlaybackStatus::Paused,
+            Some(1000),
+            Some(10),
+            Some(Duration::from_secs(11)),
+            wall_time(1071),
+            None,
+        ));
+        assert!(!progress_bar_drifted(
+            PlaybackStatus::Stopped,
+            Some(1000),
+            Some(10),
+            Some(Duration::from_secs(11)),
+            wall_time(1071),
+            None,
+        ));
+        assert!(!progress_bar_drifted(
+            PlaybackStatus::Playing,
+            None,
+            Some(10),
+            Some(Duration::from_secs(11)),
+            wall_time(1071),
+            None,
+        ));
+        assert!(!progress_bar_drifted(
+            PlaybackStatus::Playing,
+            Some(1000),
+            Some(10),
+            None,
+            wall_time(1071),
+            None,
+        ));
+        assert!(!progress_bar_drifted(
+            PlaybackStatus::Playing,
+            Some(1000),
+            None,
+            Some(Duration::from_secs(11)),
+            wall_time(1071),
+            None,
         ));
     }
 
