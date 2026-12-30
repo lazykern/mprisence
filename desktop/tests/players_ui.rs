@@ -217,6 +217,48 @@ impl Page {
         self.harness.run();
     }
 
+    /// Removes the website `nts` and does what the window would with the answer.
+    fn remove_nts(&mut self) {
+        self.button("Old name settings");
+        self.button("Remove Old name");
+        assert!(self.asked().is_empty(), "removed without asking");
+        self.button("Yes, remove Old name");
+        let Some(Action::Remove {
+            id,
+            label,
+            undoable,
+        }) = self.asked().pop()
+        else {
+            panic!("{:?}", self.asked());
+        };
+        assert_eq!(id, "web:nts");
+        assert!(undoable);
+        let result = remove_source_entry(&self.file, SourceKind::Website, "nts");
+        self.answer(Reply::Removed {
+            id,
+            label,
+            undoable,
+            result,
+        });
+    }
+
+    /// Answers the trial of `pattern` with VLC as the only match.
+    fn matches_vlc(&mut self, pattern: &str) {
+        self.harness.step();
+        self.harness.step();
+        self.answer(Reply::Pattern {
+            kind: "player",
+            pattern: pattern.into(),
+            result: Ok(PatternTest {
+                valid: true,
+                matches: vec![Matched {
+                    id: "player:vlc".into(),
+                    name: "VLC media player".into(),
+                }],
+            }),
+        });
+    }
+
     fn text(&self) -> String {
         std::fs::read_to_string(&self.file).unwrap()
     }
@@ -435,33 +477,17 @@ fn closing_asks_about_text_in_an_open_row() {
 }
 
 #[test]
-fn every_option_of_one_player() {
-    change_every_option("player", "vlc");
-}
-
-#[test]
-fn every_option_of_an_added_player() {
-    change_every_option("player", "tauon_box");
-}
-
-#[test]
-fn every_option_of_one_website() {
-    change_every_option("web_player", "youtube_music");
-}
-
-#[test]
-fn every_option_of_an_added_website() {
-    change_every_option("web_player", "nts");
-}
-
-#[test]
-fn every_option_of_every_player() {
-    change_every_option("player", "default");
-}
-
-#[test]
-fn every_option_of_every_website() {
-    change_every_option("web_player", "default");
+fn every_option_of_each_kind_of_entry_is_written() {
+    for (section, name) in [
+        ("player", "vlc"),
+        ("player", "tauon_box"),
+        ("web_player", "youtube_music"),
+        ("web_player", "nts"),
+        ("player", "default"),
+        ("web_player", "default"),
+    ] {
+        change_every_option(section, name);
+    }
 }
 
 fn row(id: &str, name: &str) -> PlayerRow {
@@ -748,20 +774,6 @@ fn a_bad_picture_link_is_never_saved() {
 }
 
 #[test]
-fn removing_an_added_entry_asks_first_and_can_be_undone() {
-    let mut page = page(&seeded("web_player", "nts"));
-    page.button("Old name settings");
-    page.button("Remove Old name");
-    assert!(page.asked().is_empty());
-    page.button("Yes, remove Old name");
-    let Some(Action::Remove { id, undoable, .. }) = page.asked().pop() else {
-        panic!("{:?}", page.asked());
-    };
-    assert_eq!(id, "web:nts");
-    assert!(undoable);
-}
-
-#[test]
 fn undoing_a_removal_gives_back_the_file() {
     let seed = format!(
         "{SEED}\n# mine\n[web_player.nts] # header\nname = \"Old name\" # beside the key\n\
@@ -769,24 +781,7 @@ fn undoing_a_removal_gives_back_the_file() {
          match_patterns = [\"after.example\"]\n"
     );
     let mut page = page(&seed);
-    page.button("Old name settings");
-    page.button("Remove Old name");
-    page.button("Yes, remove Old name");
-    let Some(Action::Remove {
-        id,
-        label,
-        undoable,
-    }) = page.asked().pop()
-    else {
-        panic!("{:?}", page.asked());
-    };
-    let result = remove_source_entry(&page.file, SourceKind::Website, "nts");
-    page.answer(Reply::Removed {
-        id,
-        label,
-        undoable,
-        result,
-    });
+    page.remove_nts();
     assert_ne!(page.text(), seed);
     page.harness.get_by_label("Old name removed");
     page.button("Undo");
@@ -800,24 +795,7 @@ fn an_undo_that_cannot_be_done_says_so_and_changes_nothing() {
     let seed =
         format!("{SEED}[web_player.nts]\nname = \"Old name\"\nmatch_patterns = [\"nts.live\"]\n");
     let mut page = page(&seed);
-    page.button("Old name settings");
-    page.button("Remove Old name");
-    page.button("Yes, remove Old name");
-    let Some(Action::Remove {
-        id,
-        label,
-        undoable,
-    }) = page.asked().pop()
-    else {
-        panic!("{:?}", page.asked());
-    };
-    let result = remove_source_entry(&page.file, SourceKind::Website, "nts");
-    page.answer(Reply::Removed {
-        id,
-        label,
-        undoable,
-        result,
-    });
+    page.remove_nts();
     std::fs::write(&page.file, &seed).unwrap();
     page.button("Undo");
     page.apply_refused();
@@ -1054,19 +1032,7 @@ fn a_player_that_is_already_saved_opens_instead_of_being_added() {
     page.harness.get_by_label("example.org added");
     page.button("Add a player or website");
     page.type_into("Text to compare", "vlc");
-    page.harness.step();
-    page.harness.step();
-    page.answer(Reply::Pattern {
-        kind: "player",
-        pattern: "vlc".into(),
-        result: Ok(PatternTest {
-            valid: true,
-            matches: vec![Matched {
-                id: "player:vlc".into(),
-                name: "VLC media player".into(),
-            }],
-        }),
-    });
+    page.matches_vlc("vlc");
     let before = page.asked().len();
     page.button("Add");
     assert!(page.asked()[before..]
@@ -1084,19 +1050,7 @@ fn a_pattern_for_every_player_says_so_and_is_still_added() {
     page.button("Add a player or website");
     page.type_into("Name on Discord", "Star");
     page.type_into("Text to compare", "*");
-    page.harness.step();
-    page.harness.step();
-    page.answer(Reply::Pattern {
-        kind: "player",
-        pattern: "*".into(),
-        result: Ok(PatternTest {
-            valid: true,
-            matches: vec![Matched {
-                id: "player:vlc".into(),
-                name: "VLC media player".into(),
-            }],
-        }),
-    });
+    page.matches_vlc("*");
     page.harness.get_by_label("This matches every player.");
     page.button("Add");
     assert!(page.asked().contains(&Action::Add {
