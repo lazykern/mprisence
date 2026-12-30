@@ -5,7 +5,7 @@ use std::time::Duration;
 use dbus::blocking::Connection;
 use serde::Deserialize;
 
-use crate::ipc::{call_text, CallError, LIST_TIMEOUT};
+use crate::ipc::{call_text, read_reply, LIST_TIMEOUT};
 use crate::store::{self, Added, Change};
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
@@ -102,25 +102,20 @@ pub enum Reply {
     },
 }
 
-fn read<T: for<'de> Deserialize<'de>>(json: Result<String, CallError>) -> Result<T, String> {
-    let json = json.map_err(|e| e.message())?;
-    serde_json::from_str(&json).map_err(|e| e.to_string())
-}
-
 pub fn run(conn: Option<&Connection>, action: Action) -> Reply {
     let no_bus = || "Session D-Bus is unavailable.".to_string();
     match action {
         Action::CheckPicture { url } => {
             let result = conn.ok_or_else(no_bus).and_then(|c| {
                 let args = (url.as_str(),);
-                read(call_text(c, "CheckImageUrl", args, CHECK_TIMEOUT))
+                read_reply(call_text(c, "CheckImageUrl", args, CHECK_TIMEOUT))
             });
             Reply::Picture { url, result }
         }
         Action::TestPattern { kind, pattern } => {
             let result = conn.ok_or_else(no_bus).and_then(|c| {
                 let args = (kind, pattern.as_str());
-                read(call_text(c, "TestPattern", args, LIST_TIMEOUT))
+                read_reply(call_text(c, "TestPattern", args, LIST_TIMEOUT))
             });
             Reply::Pattern {
                 kind,

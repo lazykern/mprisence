@@ -154,54 +154,22 @@ impl TrayModel {
             Variant(Box::new("submenu".to_string()) as Box<dyn RefArg>),
         );
 
-        let mut children: Vec<Variant<Box<dyn RefArg>>> = Vec::new();
-        if let Some(title) = self.active_title() {
-            let mut props = PropMap::new();
-            insert_str(&mut props, "label", menu_text(&title));
-            insert_bool(&mut props, "enabled", false);
-            children.push(wrap_node(ITEM_TITLE, props));
+        let mut ids = Vec::new();
+        if self.active_title().is_some() {
+            ids.push(ITEM_TITLE);
         }
-
-        {
-            let mut props = PropMap::new();
-            insert_str(&mut props, "label", power_label(self.transition));
-            insert_str(&mut props, "toggle-type", "checkmark");
-            insert_i32(&mut props, "toggle-state", i32::from(self.is_on()));
-            let enabled = self.transition.is_none() && !self.is_broken_stopped();
-            insert_bool(&mut props, "enabled", enabled);
-            children.push(wrap_node(ITEM_POWER, props));
-        }
-
-        children.push(separator_node(ITEM_SEP_1));
-
+        ids.extend([ITEM_POWER, ITEM_SEP_1]);
         let open = self.open_players();
         if open.is_empty() {
-            let mut props = PropMap::new();
-            insert_str(&mut props, "label", self.empty_label());
-            insert_bool(&mut props, "enabled", false);
-            children.push(wrap_node(ITEM_NO_PLAYERS, props));
+            ids.push(ITEM_NO_PLAYERS);
         } else {
-            for row in open {
-                if let Some(&id) = self.menu_ids.get(&row.id) {
-                    children.push(wrap_node(id, self.player_properties(row)));
-                }
-            }
+            ids.extend(open.iter().filter_map(|row| self.menu_ids.get(&row.id)));
         }
-
-        children.push(separator_node(ITEM_SEP_2));
-
-        {
-            let mut props = PropMap::new();
-            insert_str(&mut props, "label", "Open mprisence");
-            insert_bool(&mut props, "enabled", true);
-            children.push(wrap_node(ITEM_OPEN, props));
-        }
-        {
-            let mut props = PropMap::new();
-            insert_str(&mut props, "label", "Remove tray icon");
-            insert_bool(&mut props, "enabled", true);
-            children.push(wrap_node(ITEM_QUIT, props));
-        }
+        ids.extend([ITEM_SEP_2, ITEM_OPEN, ITEM_QUIT]);
+        let children = ids
+            .into_iter()
+            .map(|id| wrap_node(id, self.item_properties(id)))
+            .collect();
 
         (self.revision, (0, root_props, children))
     }
@@ -769,12 +737,6 @@ fn insert_bool(map: &mut PropMap, key: &str, value: bool) {
 
 fn insert_i32(map: &mut PropMap, key: &str, value: i32) {
     map.insert(key.to_string(), Variant(Box::new(value) as Box<dyn RefArg>));
-}
-
-fn separator_node(id: i32) -> Variant<Box<dyn RefArg>> {
-    let mut props = PropMap::new();
-    insert_str(&mut props, "type", "separator");
-    wrap_node(id, props)
 }
 
 fn wrap_node(id: i32, props: PropMap) -> Variant<Box<dyn RefArg>> {

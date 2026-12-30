@@ -367,8 +367,9 @@ impl Editor<'_> {
             Piece::Text(_) => "Text".to_string(),
             Piece::Separator(_) => "Separator".to_string(),
             Piece::When(_) => "Condition".to_string(),
-            Piece::Value { name, .. } => lines::value_label(name).unwrap_or(name).to_string(),
-            Piece::List { name, .. } => lines::value_label(name).unwrap_or(name).to_string(),
+            Piece::Value { name, .. } | Piece::List { name, .. } => {
+                lines::value_label(name).unwrap_or(name).to_string()
+            }
         };
         let (place, count) = match pieces::list(&mut list, at) {
             Some((siblings, i)) => (i, siblings.len()),

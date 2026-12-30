@@ -563,7 +563,7 @@ impl Setting {
         matches!(self.kind, Kind::Login | Kind::Tray | Kind::Restore)
     }
 
-    /// Whether the page this setting lives on exists yet.
+    /// Whether the Settings page has a row for this, for a search result to lead to.
     pub fn has_page(&self) -> bool {
         matches!(
             self.home,

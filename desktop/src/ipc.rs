@@ -85,6 +85,14 @@ fn parse<T: DeserializeOwned>(json: &str) -> Result<T, CallError> {
     serde_json::from_str(json).map_err(|e| CallError::Unreadable(e.to_string()))
 }
 
+/// The reply to a call, or why there is none in words for the screen.
+pub(crate) fn read_reply<T: DeserializeOwned>(
+    json: Result<String, CallError>,
+) -> Result<T, String> {
+    let json = json.map_err(|e| e.message())?;
+    serde_json::from_str(&json).map_err(|e| e.to_string())
+}
+
 fn call_get_state(conn: &Connection) -> Result<ServiceState, CallError> {
     let state: ServiceState = parse(&call_text(conn, "GetState", (), STATE_TIMEOUT)?)?;
     if state.format != 1 {
@@ -576,7 +584,7 @@ impl Worker {
     }
 
     fn refresh(&mut self) -> Option<Duration> {
-        let fetched = match &self.conn {
+        let mut fetched = match &self.conn {
             Some(c) => fetch(
                 c,
                 &service::runs_without_a_name,
@@ -589,7 +597,6 @@ impl Worker {
                 ..Default::default()
             },
         };
-        let mut fetched = fetched;
         let retry_in = fetched.retry_in;
         self.discord_closed.store(
             fetched.state.as_ref().is_some_and(|s| !s.discord_connected),

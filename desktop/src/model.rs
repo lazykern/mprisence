@@ -444,9 +444,6 @@ impl AppSnapshot {
         if row.is_streaming_off() {
             return RowStatus::StreamingOff;
         }
-        if !row.shown && row.built_in == Some(false) && row.id.starts_with("new-") {
-            return RowStatus::New;
-        }
         if !row.shown && row.id.starts_with("new-") {
             return RowStatus::New;
         }

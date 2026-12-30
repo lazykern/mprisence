@@ -215,8 +215,7 @@ impl Editor<'_> {
         }
         if editing {
             self.picture_form(ui, &value);
-        } else if value.is_empty() {
-        } else {
+        } else if !value.is_empty() {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = SPACE_8;
                 if is_web_url(&value) {
