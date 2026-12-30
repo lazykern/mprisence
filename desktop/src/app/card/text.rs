@@ -248,6 +248,10 @@ impl Editor<'_> {
     }
 
     fn write(&mut self, changes: Vec<(Line, String)>, said: String) -> Option<u64> {
+        let wrote: Vec<_> = changes
+            .iter()
+            .map(|(line, text)| (*line, self.whole(*line), text.clone()))
+            .collect();
         let settings = self.rows.snapshot.settings.as_ref()?;
         let changes = changes
             .into_iter()
@@ -259,6 +263,7 @@ impl Editor<'_> {
             _ => None,
         };
         self.rows.actions.push(action);
+        self.card.wrote = ticket.map(|t| (t, wrote));
         ticket
     }
 

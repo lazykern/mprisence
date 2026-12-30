@@ -107,6 +107,16 @@ impl CardEditor {
 
     /// The write `ticket` was undone, so what it replaced comes back.
     pub(in crate::app) fn undone(&mut self, ticket: u64) {
+        // Text typed over what that write left now stands over what comes back.
+        if let Some((_, lines)) = self.wrote.take_if(|(t, _)| *t == ticket) {
+            for (line, before, after) in lines {
+                for (target, draft) in &mut self.drafts {
+                    if target.0 == line && draft.base == stored(&after, target) {
+                        draft.base = stored(&before, target);
+                    }
+                }
+            }
+        }
         let Some((_, given_up)) = self.given_up.take_if(|(t, _)| *t == ticket) else {
             return;
         };
@@ -381,6 +391,13 @@ impl View {
         undoable: bool,
         actions: &mut Vec<UiAction>,
     ) -> Option<u64> {
+        let wrote: Vec<_> = lines
+            .iter()
+            .map(|(line, text)| {
+                let before = self.configured(*line).unwrap_or_default();
+                (*line, before, text.clone())
+            })
+            .collect();
         let settings = self.snapshot.settings.as_ref()?;
         let changes = lines
             .into_iter()
@@ -392,6 +409,7 @@ impl View {
             _ => None,
         };
         actions.push(action);
+        self.card.wrote = ticket.map(|t| (t, wrote));
         ticket
     }
 

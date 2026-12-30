@@ -638,6 +638,24 @@ fn a_conflict_keeps_the_letters_of_the_player_name() {
 }
 
 #[test]
+fn undo_does_not_read_as_a_change_on_disk() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Code");
+    page.type_into("First line code", "SAVED");
+    page.button("Save");
+    page.type_into("First line code", "NEWER");
+    page.button("Undo");
+    assert_eq!(page.template("details"), "{{{title}}}");
+    assert_eq!(page.code_shows(), "NEWER");
+    assert!(page
+        .harness
+        .query_by_label_contains("changed in config.toml")
+        .is_none());
+    page.button("Save");
+    assert_eq!(page.template("details"), "NEWER");
+}
+
+#[test]
 fn pieces_add_move_and_remove() {
     let mut page = Page::new(FILE, Part::First);
     page.button("Pieces");
