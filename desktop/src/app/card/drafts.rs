@@ -70,6 +70,10 @@ impl CardEditor {
         for draft in self.drafts.values_mut() {
             draft.typed = false;
         }
+        if let Some(picture) = self.picture.as_mut() {
+            picture.checking = false;
+            picture.accepted = false;
+        }
     }
 
     /// Whether the file changed this text since the draft began.
@@ -280,7 +284,7 @@ impl View {
     }
 
     /// Why no draft can be saved at all.
-    fn blocked(&self) -> Option<&'static str> {
+    pub(super) fn blocked(&self) -> Option<&'static str> {
         let config = &self.snapshot.config;
         if config.unreadable() {
             Some("config.toml has a mistake, so nothing can be saved.")

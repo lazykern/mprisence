@@ -2,7 +2,7 @@ use log::{debug, info, trace, warn};
 use reqwest::{header, StatusCode};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tokio::task::spawn_blocking;
 use tokio_util::sync::CancellationToken;
@@ -350,7 +350,7 @@ impl CoverManager {
             let Some(entry) = self.cache.get_by_key(&cache_key).ok().flatten() else {
                 continue;
             };
-            if entry.is_stale(SystemTime::now()) {
+            if self.cache.is_stale(&entry) {
                 continue;
             }
 
@@ -974,7 +974,7 @@ impl CoverManager {
             }
         }
 
-        let needs_validation = entry.is_stale(SystemTime::now())
+        let needs_validation = self.cache.is_stale(&entry)
             || entry
                 .last_validated
                 .elapsed()
@@ -1344,6 +1344,7 @@ mod tests {
             hosted_expires_at: None,
             content_len: None,
             format: 0,
+            checked_at: None,
         };
 
         assert!(CoverManager::is_legacy_catbox_image_url(&entry));

@@ -712,7 +712,7 @@ fn edit_config_atomic_inner(
             .map_err(|e| format!("Could not flush config.toml: {e}"))?;
         drop(file);
 
-        super::load_config_from_file(&tmp).map_err(|e| format!("{REJECTED}: {e}"))?;
+        super::load_candidate_config(&tmp).map_err(|e| format!("{REJECTED}: {e}"))?;
         if let Some(perms) = perms {
             fs::set_permissions(&tmp, perms)
                 .map_err(|e| format!("Could not keep config.toml permissions: {e}"))?;

@@ -20,6 +20,14 @@ pub(crate) const USER_AGENT: &str = concat!(
     " )"
 );
 
+/// A host can repeat the key or hash in its reply, which ends up in the log.
+fn redact(text: &str, secret: Option<&str>) -> String {
+    match secret.filter(|secret| !secret.is_empty()) {
+        Some(secret) => text.replace(secret, "<hidden>"),
+        None => text.to_string(),
+    }
+}
+
 #[derive(Debug)]
 pub struct CoverResult {
     pub url: String,

@@ -14,7 +14,7 @@ use crate::cover::{check_fresh_url, Expect, Timeouts, UrlCheck};
 use crate::metadata::MetadataSource;
 use tokio_util::sync::CancellationToken;
 
-use super::{CoverArtProvider, CoverResult};
+use super::{redact, CoverArtProvider, CoverResult};
 
 pub struct CatboxProvider {
     config: CatboxConfig,
@@ -36,6 +36,11 @@ impl CatboxProvider {
         } else {
             "catbox"
         }
+    }
+
+    fn error(&self, message: &str) -> CoverArtError {
+        let message = redact(message, self.config.user_hash.as_deref());
+        CoverArtError::provider_error(self.provider_label(), &message)
     }
 
     fn litter_time(&self) -> u8 {
@@ -64,60 +69,49 @@ impl CatboxProvider {
         let raw = if self.config.use_litter {
             litter::upload(&path_str, self.litter_time())
                 .await
-                .map_err(|e| {
-                    CoverArtError::provider_error(self.provider_label(), &format!("{e}"))
-                })?
+                .map_err(|e| self.error(&e.to_string()))?
         } else {
             let hash = self.config.user_hash.clone().unwrap_or_default();
             file::from_file(path_str.clone(), hash)
                 .await
-                .map_err(|e| CoverArtError::provider_error("catbox", &format!("{e}")))?
+                .map_err(|e| self.error(&e.to_string()))?
         };
-        Self::validate_upload_response(self.provider_label(), &raw)?;
-        Ok(raw)
+        self.validate_upload_response(&raw)
     }
 
     /// The `catbox` crate returns the raw HTTP response body unchecked, so a
     /// 504/5xx HTML error page or any other non-URL payload would be stored
     /// as the cover-art URL and pushed to Discord. Reject anything that
     /// doesn't look like a small HTTPS URL.
-    fn validate_upload_response(provider: &'static str, raw: &str) -> Result<(), CoverArtError> {
+    fn validate_upload_response(&self, raw: &str) -> Result<String, CoverArtError> {
         const MAX_URL_LEN: usize = 512;
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            return Err(CoverArtError::provider_error(
-                provider,
-                "upload returned empty body",
-            ));
+            return Err(self.error("upload returned empty body"));
         }
         if trimmed.len() > MAX_URL_LEN {
-            return Err(CoverArtError::provider_error(
-                provider,
-                &format!(
-                    "upload returned non-URL payload ({} bytes); likely an HTML error page",
-                    trimmed.len()
-                ),
-            ));
+            return Err(self.error(&format!(
+                "upload returned non-URL payload ({} bytes); likely an HTML error page",
+                trimmed.len()
+            )));
         }
+        // Hidden before it is cut short, which could leave part of the hash.
+        let excerpt = || {
+            redact(trimmed, self.config.user_hash.as_deref())
+                .chars()
+                .take(80)
+                .collect::<String>()
+        };
         if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
-            return Err(CoverArtError::provider_error(
-                provider,
-                &format!(
-                    "upload returned non-URL response: '{}'",
-                    trimmed.chars().take(80).collect::<String>()
-                ),
-            ));
+            return Err(self.error(&format!(
+                "upload returned non-URL response: '{}'",
+                excerpt()
+            )));
         }
         if url::Url::parse(trimmed).is_err() {
-            return Err(CoverArtError::provider_error(
-                provider,
-                &format!(
-                    "upload returned unparseable URL: '{}'",
-                    trimmed.chars().take(80).collect::<String>()
-                ),
-            ));
+            return Err(self.error(&format!("upload returned unparseable URL: '{}'", excerpt())));
         }
-        Ok(())
+        Ok(trimmed.to_string())
     }
 
     async fn upload_from_bytes(&self, data: &[u8]) -> Result<String, CoverArtError> {
@@ -146,12 +140,9 @@ impl CatboxProvider {
             return Ok(url);
         }
         let Some(altered) = Self::alter_jpeg(data) else {
-            return Err(CoverArtError::provider_error(
-                self.provider_label(),
-                &format!(
-                    "hosted file at {url} is empty or missing; only JPEG uploads can be retried"
-                ),
-            ));
+            return Err(self.error(&format!(
+                "hosted file at {url} is empty or missing; only JPEG uploads can be retried"
+            )));
         };
         warn!(
             "{} returned {} but the file is empty or missing; retrying with altered bytes",
@@ -162,10 +153,7 @@ impl CatboxProvider {
         if self.hosted_file_is_usable(&url).await {
             return Ok(url);
         }
-        Err(CoverArtError::provider_error(
-            self.provider_label(),
-            &format!("hosted file at {url} is empty or missing"),
-        ))
+        Err(self.error(&format!("hosted file at {url} is empty or missing")))
     }
 
     /// Alive, or not checkable right now: a timeout or a server error says
@@ -217,9 +205,9 @@ impl CatboxProvider {
             temp_path
         );
 
-        fs::write(&temp_path, data).await.map_err(|e| {
-            CoverArtError::provider_error(self.provider_label(), &format!("write failed: {e}"))
-        })?;
+        fs::write(&temp_path, data)
+            .await
+            .map_err(|e| self.error(&format!("write failed: {e}")))?;
 
         let result = self.upload_from_path(&temp_path).await;
         if let Err(e) = fs::remove_file(&temp_path).await {
@@ -245,7 +233,7 @@ impl CatboxProvider {
     fn base64_to_bytes(&self, data: &str) -> Result<Vec<u8>, CoverArtError> {
         STANDARD
             .decode(data.as_bytes())
-            .map_err(|e| CoverArtError::provider_error(self.provider_label(), &format!("{e}")))
+            .map_err(|e| self.error(&e.to_string()))
     }
 
     async fn process_source(
@@ -264,12 +252,9 @@ impl CatboxProvider {
 
         let url = match source {
             ArtSource::File(path) => {
-                let bytes = fs::read(path).await.map_err(|e| {
-                    CoverArtError::provider_error(
-                        self.provider_label(),
-                        &format!("read {:?}: {e}", path),
-                    )
-                })?;
+                let bytes = fs::read(path)
+                    .await
+                    .map_err(|e| self.error(&format!("read {:?}: {e}", path)))?;
                 Some(self.upload_from_bytes(&bytes).await?)
             }
             ArtSource::Bytes(data) => Some(self.upload_from_bytes(data).await?),
@@ -341,6 +326,14 @@ mod tests {
     use image::{codecs::jpeg::JpegEncoder, DynamicImage, ImageFormat, Rgb, RgbImage};
 
     use super::CatboxProvider;
+    use crate::config::schema::CatboxConfig;
+
+    fn provider(user_hash: &str) -> CatboxProvider {
+        CatboxProvider::with_config(CatboxConfig {
+            user_hash: Some(user_hash.to_string()),
+            ..CatboxConfig::default()
+        })
+    }
 
     /// Catbox answers an empty file with `No file!`; that and other non-URL
     /// replies must fail the upload instead of being cached as a cover URL.
@@ -348,15 +341,32 @@ mod tests {
     fn catbox_error_replies_are_not_used_as_urls() {
         for reply in ["No file!", "", "<html>504 Gateway Time-out</html>"] {
             assert!(
-                CatboxProvider::validate_upload_response("catbox", reply).is_err(),
+                provider("").validate_upload_response(reply).is_err(),
                 "{reply:?}"
             );
         }
-        assert!(CatboxProvider::validate_upload_response(
-            "catbox",
-            "https://files.catbox.moe/abc123.jpg\n"
-        )
-        .is_ok());
+        assert_eq!(
+            provider("")
+                .validate_upload_response("https://files.catbox.moe/abc123.jpg\n")
+                .unwrap(),
+            "https://files.catbox.moe/abc123.jpg"
+        );
+    }
+
+    #[test]
+    fn a_reply_that_repeats_the_user_hash_does_not_show_it() {
+        let hash = "0123456789abcdef";
+        let reply = format!("{}{hash}", "x".repeat(70));
+        let said = provider(hash)
+            .validate_upload_response(&reply)
+            .unwrap_err()
+            .to_string();
+        assert!(!said.contains("0123"), "{said}");
+
+        let said = provider(hash).error(&format!("no {hash}")).to_string();
+        assert!(said.ends_with("no <hidden>"), "{said}");
+        let said = provider("").error("no user").to_string();
+        assert!(said.ends_with("no user"), "{said}");
     }
 
     #[test]

@@ -618,7 +618,6 @@ fn refuse(harness: &mut Harness<'static, View>, actions: &Actions, reason: &str)
 #[test]
 fn a_value_refused_by_a_broken_file_is_never_written_later() {
     let (mut harness, actions) = page(snapshot(""), Tab::Settings);
-    let before = shows(&harness, EVERY);
     retype(&mut harness, EVERY, "13");
     harness.key_press(Key::Enter);
     harness.run();
@@ -626,7 +625,7 @@ fn a_value_refused_by_a_broken_file_is_never_written_later() {
     harness.get_by_label("config.toml has a syntax error");
     file_breaks(&mut harness);
     file_is_mended(&mut harness);
-    assert_eq!(shows(&harness, EVERY), before);
+    assert_eq!(shows(&harness, EVERY), "13");
     assert!(harness
         .query_by_label("config.toml has a syntax error")
         .is_none());
@@ -662,16 +661,26 @@ fn a_refusal_stays_only_while_the_file_on_disk_is_untouched() {
 }
 
 #[test]
-fn a_value_typed_before_the_file_broke_is_dropped_when_it_is_mended() {
+fn a_value_typed_before_the_file_broke_stays_and_waits_to_be_saved() {
     let (mut harness, actions) = page(snapshot(""), Tab::Settings);
-    let before = shows(&harness, EVERY);
     retype(&mut harness, EVERY, "13");
     file_breaks(&mut harness);
     leave_and_return(&mut harness);
     file_is_mended(&mut harness);
-    assert_eq!(shows(&harness, EVERY), before);
+    assert_eq!(shows(&harness, EVERY), "13");
+    harness
+        .get_by_role_and_label(Role::TextInput, EVERY)
+        .focus();
+    harness.run();
     leave_and_return(&mut harness);
     assert!(writes(&actions).is_empty());
+    harness
+        .get_by_role_and_label(Role::TextInput, EVERY)
+        .focus();
+    harness.run();
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert_eq!(writes(&actions).len(), 1);
 }
 
 #[test]
@@ -706,7 +715,9 @@ fn a_read_only_spell_and_a_stopped_service_clear_what_was_refused() {
     harness.state_mut().snapshot.config.writable = false;
     harness.run();
     file_is_mended(&mut harness);
-    assert_eq!(shows(&harness, EVERY), before);
+    assert_eq!(shows(&harness, EVERY), "13");
+    leave_and_return(&mut harness);
+    assert_eq!(writes(&actions).len(), 1);
 
     retype(&mut harness, EVERY, "14");
     leave_and_return(&mut harness);
@@ -866,4 +877,54 @@ fn a_checkbox_reset_sits_beside_its_words() {
         .rect();
     assert!(reset.left() - words.right() < 24.0, "{words:?} {reset:?}");
     assert!((reset.center().y - words.center().y).abs() < 6.0);
+}
+
+#[test]
+fn a_typed_name_in_an_adder_stays_over_a_mended_file_until_added() {
+    let (mut harness, actions) = page(snapshot(""), Tab::Settings);
+    retype(&mut harness, "Names of cover files", "poster");
+    file_breaks(&mut harness);
+    file_is_mended(&mut harness);
+    leave_and_return(&mut harness);
+    assert!(writes(&actions).is_empty());
+    assert_eq!(shows(&harness, "Names of cover files"), "poster");
+    harness
+        .get_by_role_and_label(Role::Button, "Add to Names of cover files")
+        .click();
+    harness.run();
+    assert_eq!(writes(&actions).len(), 1);
+}
+
+#[test]
+fn a_typed_hidden_value_stays_over_a_mended_file_until_saved() {
+    for (words, input, setting) in [
+        ("imgbb key", "ImgBB key", "cover.provider.imgbb.api_key"),
+        (
+            "catbox account",
+            "Catbox account",
+            "cover.provider.catbox.user_hash",
+        ),
+    ] {
+        let (mut harness, actions) = page(snapshot(""), Tab::Status);
+        search(&mut harness, words);
+        harness
+            .get_by_role_and_label(Role::Button, &format!("Add {input}"))
+            .click();
+        harness.run();
+        harness
+            .get_by_role_and_label(Role::PasswordInput, input)
+            .type_text("fake123");
+        harness.run();
+        file_breaks(&mut harness);
+        file_is_mended(&mut harness);
+        assert!(writes(&actions).is_empty());
+        harness
+            .get_by_role_and_label(Role::Button, &format!("Save {input}"))
+            .click();
+        harness.run();
+        assert_eq!(
+            writes(&actions)[0].1,
+            vec![Change::set(&key(setting), "fake123")]
+        );
+    }
 }

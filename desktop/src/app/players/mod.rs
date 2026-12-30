@@ -82,6 +82,14 @@ impl PlayersPage {
         field.into_iter().chain(pattern)
     }
 
+    /// A link check asked for before the file was mended must not save by itself.
+    pub fn mended(&mut self) {
+        self.editor.take_if(|e| e.replaces_an_item());
+        if let Some(field) = self.field.as_mut() {
+            field.mended();
+        }
+    }
+
     pub fn close_editors(&mut self) {
         self.field = None;
         self.editor = None;

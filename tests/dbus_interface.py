@@ -405,6 +405,63 @@ def test_killed_bus(daemon_bin):
     print("PASS: killed private bus leaves CPU flat (or exits) with single warning")
 
 
+def test_config_lines_once(cli_bin, daemon_bin):
+    """Reads that only answer a request say nothing about the file again."""
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        for sub in ("cfg/mprisence", "rt", "cache"):
+            (root / sub).mkdir(parents=True, mode=0o700)
+        cfg = root / "cfg/mprisence/config.toml"
+        text = "[cover.provider]\nprovider = []\n[web_player.default]\nignore = true\n"
+        cfg.write_text(text)
+        env = dict(
+            os.environ,
+            XDG_CONFIG_HOME=str(root / "cfg"),
+            XDG_RUNTIME_DIR=str(root / "rt"),
+            XDG_CACHE_HOME=str(root / "cache"),
+            RUST_LOG="mprisence=info",
+        )
+        log = root / "daemon.log"
+        conn = dbus.bus.BusConnection(os.environ["DBUS_SESSION_BUS_ADDRESS"])
+
+        def said():
+            lines = log.read_text()
+            return lines.count("Loading configuration"), lines.count("is no longer supported")
+
+        def ask():
+            proxy = iface_proxy(conn)
+            for _ in range(3):
+                call_json(proxy, "GetSettings")
+                call_json(proxy, "GetPlayers")
+
+        with open(log, "w") as err:
+            daemon = _track_proc(subprocess.Popen([str(daemon_bin)], env=env, stdout=subprocess.DEVNULL, stderr=err))
+            try:
+                wait_for_bus(bus=conn)
+                ask()
+                assert said() == (1, 1), log.read_text()
+                cfg.write_text(text + "# changed\n")
+                wait_for(lambda: "Reloading configuration" in log.read_text(), "reload")
+                time.sleep(1.0)
+                ask()
+                assert said() == (2, 2), log.read_text()
+                iface_proxy(conn).SetSetting(dbus.Array(["interval"], signature="s"), "1500")
+                wait_for(lambda: log.read_text().count("Reloading configuration") == 2, "reload after a save")
+                time.sleep(1.0)
+                ask()
+                assert said() == (3, 3), log.read_text()
+            finally:
+                _stop_proc(daemon)
+                conn.close()
+        for _ in range(2):
+            cli = subprocess.run([str(cli_bin), "players", "list"], env=env, capture_output=True, text=True, timeout=20)
+            assert cli.stderr.count("is no longer supported") == 1, cli.stderr
+        cli = subprocess.run([str(cli_bin), "players", "disable", "vlc"], env=env, capture_output=True, text=True, timeout=20)
+        print("INFO: warnings from one editing command:", cli.returncode, cli.stderr.count("is no longer supported"))
+        assert cli.returncode == 0 and cli.stderr.count("is no longer supported") >= 1, cli.stderr
+    print("PASS: config warnings once per change of the file and once per command")
+
+
 def main():
     cli_bin = Path(sys.argv[1]).resolve()
     daemon_bin = Path(sys.argv[2]).resolve()
@@ -1315,6 +1372,8 @@ def main():
                 del _name
                 holder.close()
             print("PASS: stops when the bus name is taken")
+
+            test_config_lines_once(cli_bin, daemon_bin)
 
             # 12. Hand-written interval = 0 and fallback_poll_interval = 0 do not panic
             for toml_text in (
