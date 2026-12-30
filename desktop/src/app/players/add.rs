@@ -94,7 +94,10 @@ fn submit(page: &mut PlayersPage, rows: &mut Rows, all: &[Source]) {
         }
     };
     let kind = if form.website { "website" } else { "player" };
-    let covered = page.tests.get(kind, &target).and_then(|test| {
+    // A pattern for everything also matches what is added, and is still its own entry.
+    let everything = !form.website && form.pattern.parts.matches_everything(false);
+    let tested = page.tests.get(kind, &target).filter(|_| !everything);
+    let covered = tested.and_then(|test| {
         let ids = test.matches.iter().map(|m| &m.id);
         ids.filter_map(|id| all.iter().find(|s| s.id == *id))
             .find(|s| s.key().is_some())

@@ -183,15 +183,31 @@ impl Parts {
             .map(|_| ("This is not a valid regular expression.".to_string(), None))
     }
 
+    /// Whether the written pattern leaves no name or address out.
+    pub fn matches_everything(&self, website: bool) -> bool {
+        if self.text.trim().is_empty() {
+            return false;
+        }
+        let made = self.make(website);
+        let body = &made[self.target.prefix().len()..];
+        match regex_body(body) {
+            Some(regex) => matches!(
+                regex.trim_start_matches('^').trim_end_matches('$'),
+                ".*" | ".+"
+            ),
+            None => body.contains('*') && body.chars().all(|c| matches!(c, '*' | '?')),
+        }
+    }
+
     pub fn warning(&self, website: bool) -> Option<(&'static str, Option<(&'static str, String)>)> {
         let x = self.text.trim();
-        let everything = match self.how {
-            How::Regex => matches!(x.trim_start_matches('^').trim_end_matches('$'), ".*" | ".+"),
-            How::Wild => !x.is_empty() && x.chars().all(|c| matches!(c, '*' | '?')),
-            _ => false,
-        };
-        if everything {
-            return Some(("This matches everything.", None));
+        if self.matches_everything(website) {
+            let message = if website {
+                "This matches every website."
+            } else {
+                "This matches every player."
+            };
+            return Some((message, None));
         }
         (!website && self.how == How::Regex && x.contains(' ')).then(|| {
             (
@@ -357,5 +373,24 @@ mod tests {
         assert!(said(r"(a)\1").unwrap().0.contains("earlier group"));
         assert!(said("(?i)vlc.*").is_none());
         assert!(said("a{2,1}").is_some());
+    }
+
+    #[test]
+    fn a_bare_wildcard_is_said_to_match_everything() {
+        let warned = |how, text: &str, website| {
+            Parts {
+                how,
+                text: text.into(),
+                ..Default::default()
+            }
+            .warning(website)
+            .is_some()
+        };
+        for how in [How::Is, How::Has, How::Starts, How::Wild] {
+            assert!(warned(how, "*", false), "{how:?}");
+        }
+        assert!(!warned(How::Is, "?", false));
+        assert!(!warned(How::Is, "vlc*", false));
+        assert!(!warned(How::Is, "*", true));
     }
 }

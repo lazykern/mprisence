@@ -23,6 +23,9 @@ struct Undo {
     after: String,
     edits: Vec<Edit>,
     removed: Vec<Removed>,
+    /// Each written path with a hash of what the write left in it.
+    #[serde(default)]
+    written: Vec<(Vec<String>, String)>,
 }
 
 /// `added` lines at line `at` of the new file were `old` before the write.
@@ -45,6 +48,16 @@ struct Removed {
 
 fn hash(text: &str) -> String {
     blake3::hash(text.as_bytes()).to_hex().to_string()
+}
+
+/// A hash of what the user's table holds at `path`, under either of its names.
+fn held(table: &toml::Value, path: &[String]) -> String {
+    let value = touched(path).into_iter().find_map(|keys| {
+        keys.iter()
+            .try_fold(table, |table, key| table.get(key))
+            .map(toml::Value::to_string)
+    });
+    hash(&value.unwrap_or_default())
 }
 
 fn lines(text: &str) -> Vec<&str> {
@@ -81,11 +94,17 @@ pub(crate) fn record(before: &str, after: &str, paths: &[Vec<String>]) -> Option
             return None;
         }
     }
+    let table = parse(after)?;
+    let written = paths
+        .iter()
+        .map(|path| (path.clone(), held(&table, path)))
+        .collect();
     serde_json::to_string(&Undo {
         before: hash(before),
         after: hash(after),
         edits,
         removed,
+        written,
     })
     .ok()
 }
@@ -205,6 +224,7 @@ fn rebuild(current: &str, edits: &[Edit]) -> String {
 
 /// Takes back the write `token` came from. An unchanged file gets its earlier bytes. A changed one
 /// keeps its changes: what was removed goes back with its own text, and `changes` set the old values.
+/// Nothing is written when a key or entry the write touched was changed since.
 pub fn undo(cfg_path: &Path, token: &str, changes: &[(Vec<String>, String)]) -> Result<(), String> {
     let undo: Undo =
         serde_json::from_str(token).map_err(|_| "This could not be undone.".to_string())?;
@@ -223,6 +243,19 @@ pub fn undo(cfg_path: &Path, token: &str, changes: &[(Vec<String>, String)]) -> 
             let text = rebuild(current, &undo.edits);
             if hash(&text) == undo.before {
                 return Ok(text);
+            }
+        }
+        // What was changed again since the write is newer than what undo holds.
+        if let Some(table) = parse(current) {
+            let newer = undo
+                .written
+                .iter()
+                .find(|(path, was)| held(&table, path) != *was);
+            if let Some((path, _)) = newer {
+                return Err(format!(
+                    "This could not be undone, because {} changed in config.toml since.",
+                    path.join(".")
+                ));
             }
         }
         edit_document(current, |doc| {

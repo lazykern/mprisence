@@ -516,6 +516,20 @@ fn a_value_goes_where_the_cursor_is() {
 }
 
 #[test]
+fn undo_leaves_a_later_hand_edit_of_the_same_line() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Code");
+    page.type_into("First line code", "SAVED");
+    page.button("Save");
+    page.edit_by_hand("\"SAVED\"", "\"HAND\"");
+    page.button("Undo");
+    assert_eq!(page.template("details"), "HAND");
+    page.harness.get_by_label(
+        "This could not be undone, because template.details changed in config.toml since.",
+    );
+}
+
+#[test]
 fn pieces_add_move_and_remove() {
     let mut page = Page::new(FILE, Part::First);
     page.button("Pieces");

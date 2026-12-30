@@ -18,7 +18,7 @@ pub enum SourceKind {
 }
 
 impl SourceKind {
-    fn table_name(self) -> &'static str {
+    pub(crate) fn table_name(self) -> &'static str {
         match self {
             SourceKind::Player => "player",
             SourceKind::Website => "web_player",
@@ -173,12 +173,13 @@ pub fn insert_source_entry(
     Ok(slug)
 }
 
+/// Returns the name of the entry it changed.
 pub fn allow_and_show_entry(
     doc: &mut DocumentMut,
     kind: SourceKind,
     entry_key: &str,
     allowed_rule: Option<&str>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     if let Some(rule) = allowed_rule {
         let mut arr = match doc.get("allowed_players").and_then(Item::as_array) {
             Some(existing) => existing.clone(),
@@ -200,15 +201,15 @@ pub fn allow_and_show_entry(
         .iter()
         .find(|(k, _)| normalize_player_identity(k) == normalize_player_identity(entry_key))
         .map(|(k, _)| k.to_string());
-    let key = existing_key.as_deref().unwrap_or(entry_key);
-    let entry = ensure_table_like_mut(section, key)?;
+    let key = existing_key.unwrap_or_else(|| entry_key.to_string());
+    let entry = ensure_table_like_mut(section, &key)?;
     let item = toml_edit::value(false);
     if let Some(existing) = entry.get_mut("ignore") {
         replace_value_keeping_decor(existing, item);
     } else {
         entry.insert("ignore", item);
     }
-    Ok(())
+    Ok(key)
 }
 
 pub fn slugify_key(name: &str, existing: &HashSet<String>, kind: SourceKind) -> String {

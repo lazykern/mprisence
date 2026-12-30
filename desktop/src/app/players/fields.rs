@@ -143,6 +143,8 @@ pub fn name(ui: &mut Ui, rows: &mut Rows, source: &Source, path: &[String], labe
 pub struct Editor {
     path: Vec<String>,
     text: String,
+    /// The text the field opened with.
+    start: String,
     error: Option<String>,
     /// The link could not be opened, which does not make it wrong.
     anyway: bool,
@@ -166,6 +168,7 @@ impl Editor {
     fn new(path: &[String], text: String) -> Self {
         Self {
             path: path.to_vec(),
+            start: text.clone(),
             text,
             error: None,
             anyway: false,
@@ -173,6 +176,11 @@ impl Editor {
             accepted: false,
             focus: true,
         }
+    }
+
+    /// The setting whose typed text closing the window would lose.
+    pub(super) fn unsaved(&self) -> Option<&[String]> {
+        (self.text.trim() != self.start.trim()).then_some(self.path.as_slice())
     }
 
     pub fn checked(&mut self, url: &str, result: Result<PictureCheck, String>) {
