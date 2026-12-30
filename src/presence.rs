@@ -1204,7 +1204,7 @@ impl Presence {
             self.last_player_state = None;
             self.needs_reconnection.store(true, Ordering::Relaxed);
         }
-        result.map(|_| ())
+        result
     }
 
     /// Push current player state to Discord without consuming the player.
@@ -2319,10 +2319,6 @@ impl Drop for Presence {
     }
 }
 
-/// Create a fresh D-Bus connection to a player and re-read its playback
-/// status. Used to detect stale-connection state where the stored
-/// `Presence::player` holds a connection to an old MPRIS object that was
-/// replaced (e.g. bridge pruning + re-creating its sources).
 #[cfg(test)]
 mod tests {
     use super::*;

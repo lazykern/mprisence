@@ -593,7 +593,7 @@ pub(crate) fn load_default_config() -> Result<Config, ConfigError> {
         )))
         .extract()
         .map_err(ConfigError::from)?;
-    enforce_artwork_timeout_floor(&mut cfg, false);
+    enforce_artwork_timeout_floor(&mut cfg, log::Level::Debug);
     cfg.bundled_player = cfg.player.clone();
     cfg.bundled_web_player = cfg.web_player.clone();
     cfg.rebuild_merged_player();
@@ -652,7 +652,12 @@ fn load_config(path: &Path, quiet: bool) -> Result<Config, ConfigError> {
     let mut config: Config = figment
         .extract()
         .map_err(|e| ConfigError::Invalid(Problem::figment(&e, user_text.as_deref())))?;
-    enforce_artwork_timeout_floor(&mut config, first_time);
+    let level = if first_time {
+        log::Level::Warn
+    } else {
+        log::Level::Debug
+    };
+    enforce_artwork_timeout_floor(&mut config, level);
     // These name what the file holds, so only a file that loads gets them.
     if first_time && path.exists() {
         warn_deprecated_template_config(path);
@@ -668,11 +673,7 @@ fn load_config(path: &Path, quiet: bool) -> Result<Config, ConfigError> {
     config.user_web_player = load_user_web_player_configs(path)?;
     config.rebuild_merged_player();
     config.rebuild_merged_web_player();
-    config.compile_patterns(if first_time {
-        log::Level::Warn
-    } else {
-        log::Level::Debug
-    });
+    config.compile_patterns(level);
     Ok(config)
 }
 
@@ -685,7 +686,7 @@ pub(crate) fn parse_config_str(user_toml: &str) -> Result<Config, ConfigError> {
         )))
         .merge(Toml::string(user_toml));
     let mut config: Config = figment.extract().map_err(ConfigError::from)?;
-    enforce_artwork_timeout_floor(&mut config, true);
+    enforce_artwork_timeout_floor(&mut config, log::Level::Warn);
     config.bundled_player = config.player.clone();
     config.bundled_web_player = config.web_player.clone();
     config.rebuild_merged_player();
@@ -694,12 +695,7 @@ pub(crate) fn parse_config_str(user_toml: &str) -> Result<Config, ConfigError> {
     Ok(config)
 }
 
-fn enforce_artwork_timeout_floor(config: &mut Config, warn: bool) {
-    let level = if warn {
-        log::Level::Warn
-    } else {
-        log::Level::Debug
-    };
+fn enforce_artwork_timeout_floor(config: &mut Config, level: log::Level) {
     if config.interval == 0 {
         log::log!(
             level,

@@ -461,7 +461,6 @@ def test_config_lines_once(cli_bin, daemon_bin):
             assert cli.stderr.count("is no longer supported") == 1, cli.stderr
             assert cli.stderr.count("Invalid pattern") == 2, cli.stderr
         cli = subprocess.run([str(cli_bin), "players", "disable", "vlc"], env=env, capture_output=True, text=True, timeout=20)
-        print("INFO: warnings from one editing command:", cli.returncode, cli.stderr.count("is no longer supported"))
         assert cli.returncode == 0 and cli.stderr.count("is no longer supported") >= 1, cli.stderr
     print("PASS: config warnings once per change of the file and once per command")
 
