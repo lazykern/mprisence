@@ -904,8 +904,8 @@ fn the_icon_panel_writes_the_switch_the_link_and_the_hover_text() {
     page.all_comments(&[]);
 }
 
-#[test]
-fn a_checked_link_is_written_after_its_panel_is_left() {
+/// The panel with a picture link sent to be checked.
+fn checking_a_link() -> Page {
     let mut page = Page::new(PANELS, Part::Icon);
     page.button("Add a picture link");
     page.type_into("Picture link", "https://example.invalid/a.png");
@@ -914,7 +914,10 @@ fn a_checked_link_is_written_after_its_panel_is_left() {
         .click();
     page.harness.run();
     page.actions.borrow_mut().clear();
-    page.button("Back");
+    page
+}
+
+fn finds_the_picture(page: &mut Page) {
     page.harness.state_mut().card.picture_checked(
         "https://example.invalid/a.png",
         &Ok(PictureCheck {
@@ -922,6 +925,13 @@ fn a_checked_link_is_written_after_its_panel_is_left() {
             error: None,
         }),
     );
+}
+
+#[test]
+fn a_checked_link_is_written_after_its_panel_is_left() {
+    let mut page = checking_a_link();
+    page.button("Back");
+    finds_the_picture(&mut page);
     page.settle();
     page.holds("player.vlc.icon", "https://example.invalid/a.png");
 }
@@ -1857,22 +1867,9 @@ fn a_typed_picture_link_stays_over_a_mended_file() {
 
 #[test]
 fn a_link_checked_while_the_file_is_broken_is_not_saved_by_itself() {
-    let mut page = Page::new(PANELS, Part::Icon);
-    page.button("Add a picture link");
-    page.type_into("Picture link", "https://example.invalid/a.png");
-    page.harness
-        .get_by_role_and_label(Role::Button, "Save picture link")
-        .click();
-    page.harness.run();
-    page.actions.borrow_mut().clear();
+    let mut page = checking_a_link();
     page.harness.state_mut().snapshot.config.writable = false;
-    page.harness.state_mut().card.picture_checked(
-        "https://example.invalid/a.png",
-        &Ok(PictureCheck {
-            ok: true,
-            error: None,
-        }),
-    );
+    finds_the_picture(&mut page);
     page.settle();
     page.harness.state_mut().snapshot.config.writable = true;
     page.settle();
@@ -1882,23 +1879,10 @@ fn a_link_checked_while_the_file_is_broken_is_not_saved_by_itself() {
 
 #[test]
 fn a_left_link_checked_over_a_read_only_file_is_said_to_be_unsaved() {
-    let mut page = Page::new(PANELS, Part::Icon);
-    page.button("Add a picture link");
-    page.type_into("Picture link", "https://example.invalid/a.png");
-    page.harness
-        .get_by_role_and_label(Role::Button, "Save picture link")
-        .click();
-    page.harness.run();
-    page.actions.borrow_mut().clear();
+    let mut page = checking_a_link();
     page.button("Back");
     page.harness.state_mut().snapshot.config.writable = false;
-    page.harness.state_mut().card.picture_checked(
-        "https://example.invalid/a.png",
-        &Ok(PictureCheck {
-            ok: true,
-            error: None,
-        }),
-    );
+    finds_the_picture(&mut page);
     page.settle();
     assert!(!page.file().contains("example.invalid"));
     page.harness
