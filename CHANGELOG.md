@@ -48,6 +48,7 @@
 - Errors about `config.toml` no longer quote the file, which could put an ImgBB
   key or Catbox hash in the log.
 - Show the file name for a local file without a title.
+- A lower `cover.cache.ttl_hours` also applies to covers already saved.
 - Leave "Verified" out of the artist name on SoundCloud.
 - Resetting a setting or removing an entry keeps your comments in `config.toml`.
 - Undo in the app after removing or allowing a player or website, or changing or

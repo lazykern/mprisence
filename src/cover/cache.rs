@@ -39,6 +39,10 @@ pub struct CacheEntry {
     /// 1: URL, host expiry and served size; no image copy.
     #[serde(default)]
     pub format: u32,
+    /// When the entry was last saved or checked. Older builds do not write it,
+    /// so reading such an entry takes the file's modification time.
+    #[serde(default)]
+    pub checked_at: Option<SystemTime>,
 }
 
 impl CacheEntry {
@@ -46,9 +50,14 @@ impl CacheEntry {
         SystemTime::UNIX_EPOCH
     }
 
-    /// The URL must be checked again before it is served.
-    pub fn is_stale(&self, now: SystemTime) -> bool {
-        now > self.expires_at
+    /// The URL must be checked again before it is served: after `expires_at`,
+    /// or sooner when `ttl` was lowered since the entry was saved or checked.
+    pub fn is_stale(&self, now: SystemTime, ttl: Duration) -> bool {
+        let due = self
+            .checked_at
+            .and_then(|checked| checked.checked_add(ttl))
+            .map_or(self.expires_at, |due| due.min(self.expires_at));
+        now > due
     }
 
     /// When the host deletes the file. Litterbox entries written by 1.9.0 and
@@ -239,13 +248,17 @@ impl CoverCache {
 
         match fs::read(&path) {
             Ok(data) => match serde_json::from_slice::<CacheEntry>(&data) {
-                Ok(entry) => {
+                Ok(mut entry) => {
                     if entry.is_hosted_expired(SystemTime::now()) {
                         debug!("Hosted cover art expired, removing cache entry");
                         if let Err(err) = self.remove_entry_at_path(&path) {
                             warn!("Failed to remove expired cache entry {:?}: {}", path, err);
                         }
                         return Ok(None);
+                    }
+
+                    if entry.checked_at.is_none() {
+                        entry.checked_at = fs::metadata(&path).and_then(|m| m.modified()).ok();
                     }
 
                     debug!("Found valid cache entry from provider: {}", entry.provider);
@@ -268,6 +281,10 @@ impl CoverCache {
                 Ok(None)
             }
         }
+    }
+
+    pub fn is_stale(&self, entry: &CacheEntry) -> bool {
+        entry.is_stale(SystemTime::now(), self.ttl)
     }
 
     /// Store a cover URL. An entry that is not `verified` is stale from the
@@ -330,6 +347,7 @@ impl CoverCache {
             hosted_expires_at: provider_ttl.map(|ttl| now + ttl),
             content_len,
             format: CACHE_FORMAT,
+            checked_at: Some(now),
         };
 
         let metadata_len = self.persist_entry(&path, &entry)?;
@@ -369,7 +387,9 @@ impl CoverCache {
 
     fn recheck_after(entry: &mut CacheEntry, delay: Duration) {
         entry.hosted_expires_at = entry.hosted_deadline();
-        let recheck_at = SystemTime::now() + delay;
+        let now = SystemTime::now();
+        entry.checked_at = Some(now);
+        let recheck_at = now + delay;
         entry.expires_at = entry
             .hosted_expires_at
             .map_or(recheck_at, |hosted| hosted.min(recheck_at));
@@ -801,6 +821,7 @@ mod tests {
             hosted_expires_at,
             content_len: None,
             format: 0,
+            checked_at: None,
         }
     }
 
@@ -892,7 +913,7 @@ mod tests {
         assert_eq!(entry.content_len, Some(1234));
         assert_eq!(entry.data_file, None);
         assert!(!bin.exists(), "previous entry's image bytes removed");
-        assert!(!entry.is_stale(SystemTime::now()));
+        assert!(!cache.is_stale(&entry));
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -912,7 +933,7 @@ mod tests {
             .expect("store entry");
 
         let entry = cache.get_by_key("cover").unwrap().unwrap();
-        assert!(entry.is_stale(SystemTime::now()));
+        assert!(cache.is_stale(&entry));
         assert_eq!(entry.content_len, Some(10));
         let _ = fs::remove_dir_all(dir);
     }
@@ -1111,7 +1132,7 @@ mod tests {
         let legacy = br#"{"url":"https://example.com/a.jpg","provider":"imgbb","expires_at":{"secs_since_epoch":1,"nanos_since_epoch":0}}"#;
         let entry: CacheEntry = serde_json::from_slice(legacy).expect("legacy entry");
         assert_eq!(entry.hosted_expires_at, None);
-        assert!(entry.is_stale(SystemTime::now()));
+        assert!(entry.is_stale(SystemTime::now(), Duration::MAX));
         assert!(!entry.is_hosted_expired(SystemTime::now()));
     }
 
@@ -1133,6 +1154,87 @@ mod tests {
         write_entry(&cache, "hosted-gone", &entry(past, Some(past)));
         assert!(cache.get_by_key("hosted-gone").unwrap().is_none());
         assert!(!cache.entry_path_from_key("hosted-gone").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    fn with_ttl(dir: &Path, ttl_hours: u64) -> CoverCache {
+        let config = CoverCacheConfig {
+            ttl_hours,
+            ..cache_config(32, 10)
+        };
+        CoverCache::new_in(dir.to_path_buf(), config).expect("open cache")
+    }
+
+    fn save_aged(cache: &CoverCache, age: Duration, hosted: Option<Duration>) {
+        cache
+            .store_with_key(
+                "cover",
+                "imgbb",
+                "https://example.com/c.jpg",
+                hosted,
+                Some(1),
+                true,
+            )
+            .expect("store entry");
+        let mut entry = cache.get_by_key("cover").unwrap().unwrap();
+        entry.expires_at -= age;
+        entry.checked_at = entry.checked_at.map(|checked| checked - age);
+        write_entry(cache, "cover", &entry);
+    }
+
+    fn due(cache: &CoverCache) -> bool {
+        cache.is_stale(&cache.get_by_key("cover").unwrap().unwrap())
+    }
+
+    #[test]
+    fn a_lowered_ttl_applies_to_saved_covers() {
+        let dir = temp_cache_dir();
+        save_aged(&with_ttl(&dir, 72), 2 * HOUR, None);
+        assert!(!due(&with_ttl(&dir, 72)));
+        assert!(due(&with_ttl(&dir, 1)));
+
+        save_aged(&with_ttl(&dir, 72), HOUR / 2, None);
+        assert!(!due(&with_ttl(&dir, 1)));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_raised_ttl_never_shortens_and_earlier_deadlines_win() {
+        let dir = temp_cache_dir();
+        save_aged(&with_ttl(&dir, 4), 2 * HOUR, None);
+        assert!(!due(&with_ttl(&dir, 72)));
+        assert!(!due(&with_ttl(&dir, u64::MAX)));
+
+        save_aged(&with_ttl(&dir, 72), 2 * HOUR, Some(HOUR));
+        assert!(due(&with_ttl(&dir, 72)), "hosted deadline passed");
+
+        let cache = with_ttl(&dir, 72);
+        save_aged(&cache, 2 * HOUR, None);
+        let mut entry = cache.get_by_key("cover").unwrap().unwrap();
+        cache.postpone(&mut entry, HOUR / 2);
+        assert!(
+            !with_ttl(&dir, 1).is_stale(&entry),
+            "backoff is counted anew"
+        );
+        assert!(entry.is_stale(SystemTime::now() + HOUR, 72 * HOUR));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn entries_without_a_check_time_use_the_file_time() {
+        let dir = temp_cache_dir();
+        let cache = with_ttl(&dir, 1);
+        write_entry(&cache, "cover", &entry(SystemTime::now() + 72 * HOUR, None));
+        assert!(!due(&cache));
+
+        fs::File::options()
+            .write(true)
+            .open(cache.entry_path_from_key("cover"))
+            .and_then(|file| file.set_modified(SystemTime::now() - 2 * HOUR))
+            .expect("set mtime");
+        assert!(due(&cache));
         let _ = fs::remove_dir_all(dir);
     }
 
