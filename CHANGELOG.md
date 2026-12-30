@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.12.1] - 2026-12-31
+
 ### Added
 
 - Add an `x86_64` AppImage (`mprisence-v<version>-x86_64.AppImage`) that contains the desktop app, the background service and the command line tool.
