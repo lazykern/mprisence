@@ -668,7 +668,11 @@ fn load_config(path: &Path, quiet: bool) -> Result<Config, ConfigError> {
     config.user_web_player = load_user_web_player_configs(path)?;
     config.rebuild_merged_player();
     config.rebuild_merged_web_player();
-    config.precompile_patterns();
+    config.compile_patterns(if first_time {
+        log::Level::Warn
+    } else {
+        log::Level::Debug
+    });
     Ok(config)
 }
 

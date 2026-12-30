@@ -659,6 +659,19 @@ impl Config {
     /// avoids per-call `Regex::new()` overhead. Must be called after
     /// `rebuild_merged_web_player()` and every config reload.
     pub fn precompile_patterns(&mut self) {
+        self.compile_patterns(log::Level::Debug);
+    }
+
+    /// `level` is how loudly to report a pattern that does not compile.
+    pub(crate) fn compile_patterns(&mut self, level: log::Level) {
+        for rule in &self.allowed_players {
+            let (_, body) = parse_match_target(rule);
+            let body = body
+                .strip_prefix("player:")
+                .or_else(|| body.strip_prefix("web_player:"))
+                .unwrap_or(body);
+            Self::compile_single_pattern(body, level);
+        }
         self.compiled_player_patterns.clear();
         self.compiled_web_player_patterns.clear();
 
@@ -669,11 +682,11 @@ impl Config {
             }
             let patterns = layer.effective_patterns();
             let compiled = if layer.matches_by_key() {
-                vec![Self::compile_player_pattern(key, true)]
+                vec![Self::compile_player_pattern(key, true, level)]
             } else {
                 patterns
                     .iter()
-                    .map(|pattern| Self::compile_player_pattern(pattern, false))
+                    .map(|pattern| Self::compile_player_pattern(pattern, false, level))
                     .collect()
             };
             self.compiled_player_patterns.insert(key.clone(), compiled);
@@ -690,7 +703,7 @@ impl Config {
             }
             let compiled: Vec<CompiledPattern> = patterns
                 .iter()
-                .map(|p| Self::compile_single_pattern(p))
+                .map(|p| Self::compile_single_pattern(p, level))
                 .collect();
             self.compiled_web_player_patterns
                 .insert(key.clone(), compiled);
@@ -727,14 +740,18 @@ impl Config {
         }
     }
 
-    fn compile_single_pattern(pattern: &str) -> CompiledPattern {
+    fn compile_single_pattern(pattern: &str, level: log::Level) -> CompiledPattern {
         Self::try_compile_pattern(pattern).unwrap_or_else(|err| {
-            log::warn!("Invalid pattern '{}': {}", pattern, err);
+            log::log!(level, "Invalid pattern '{}': {}", pattern, err);
             CompiledPattern::Exact(pattern.to_string())
         })
     }
 
-    fn compile_player_pattern(pattern: &str, legacy: bool) -> CompiledPlayerPattern {
+    fn compile_player_pattern(
+        pattern: &str,
+        legacy: bool,
+        level: log::Level,
+    ) -> CompiledPlayerPattern {
         let (target, body) = parse_match_target(pattern);
         let target = target.unwrap_or(PlayerMatchTarget::Any);
         let normalized = if is_regex_pattern(body) {
@@ -745,7 +762,7 @@ impl Config {
         CompiledPlayerPattern {
             target,
             raw: pattern.to_string(),
-            matcher: Self::compile_single_pattern(&normalized),
+            matcher: Self::compile_single_pattern(&normalized, level),
             legacy,
         }
     }
@@ -925,9 +942,11 @@ impl Config {
                     Some(layer) if !layer.matches_by_key() => layer
                         .effective_patterns()
                         .iter()
-                        .map(|pattern| Config::compile_player_pattern(pattern, false))
+                        .map(|pattern| {
+                            Config::compile_player_pattern(pattern, false, log::Level::Debug)
+                        })
                         .collect(),
-                    _ => vec![Config::compile_player_pattern(key, true)],
+                    _ => vec![Config::compile_player_pattern(key, true, log::Level::Debug)],
                 });
 
             let best = patterns
@@ -988,7 +1007,7 @@ pub(crate) fn matches_normalized_pattern(pattern: &str, candidate: &str) -> bool
     } else {
         normalize_player_identity(pattern)
     };
-    Config::compile_single_pattern(&normalized).matches(candidate)
+    Config::compile_single_pattern(&normalized, log::Level::Debug).matches(candidate)
 }
 
 fn match_compiled_player_pattern(
@@ -3190,7 +3209,7 @@ fn find_matching_web_player_entry(
                     let list: Vec<CompiledPattern> = layer
                         .effective_patterns()
                         .iter()
-                        .map(|p| Config::compile_single_pattern(p))
+                        .map(|p| Config::compile_single_pattern(p, log::Level::Debug))
                         .collect();
                     std::borrow::Cow::Owned(list)
                 }
