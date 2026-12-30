@@ -82,7 +82,10 @@ pub enum Piece {
 /// 1 of the first branch of place 2.
 pub type At = Vec<usize>;
 
-pub fn list<'a>(pieces: &'a mut Vec<Piece>, at: &[usize]) -> Option<(&'a mut Vec<Piece>, usize)> {
+pub(super) fn list<'a>(
+    pieces: &'a mut Vec<Piece>,
+    at: &[usize],
+) -> Option<(&'a mut Vec<Piece>, usize)> {
     match at {
         [i] => Some((pieces, *i)),
         [i, branch, rest @ ..] => match pieces.get_mut(*i)? {
@@ -100,7 +103,7 @@ pub fn list<'a>(pieces: &'a mut Vec<Piece>, at: &[usize]) -> Option<(&'a mut Vec
     }
 }
 
-pub fn get<'a>(pieces: &'a [Piece], at: &[usize]) -> Option<&'a Piece> {
+pub(super) fn get<'a>(pieces: &'a [Piece], at: &[usize]) -> Option<&'a Piece> {
     match at {
         [i] => pieces.get(*i),
         [i, branch, rest @ ..] => match pieces.get(*i)? {
@@ -114,7 +117,7 @@ pub fn get<'a>(pieces: &'a [Piece], at: &[usize]) -> Option<&'a Piece> {
 
 /// Adds after the chosen piece, or inside it when it is a condition. Returns
 /// where the new piece went.
-pub fn add(pieces: &mut Vec<Piece>, chosen: Option<&[usize]>, new: Piece) -> At {
+pub(super) fn add(pieces: &mut Vec<Piece>, chosen: Option<&[usize]>, new: Piece) -> At {
     if let Some(at) = chosen {
         if let Some((list, i)) = list(pieces, at) {
             match list.get_mut(i) {
@@ -278,9 +281,6 @@ fn convert(nodes: &[Node]) -> Result<Vec<Piece>, NoPieces> {
     nodes
         .iter()
         .map(|node| match node {
-            node if as_text(node).is_some() => {
-                Ok(Piece::Text(as_text(node).unwrap_or_default().to_string()))
-            }
             Node::Text(s) => Ok(Piece::Text(s.clone())),
             Node::Value { call, triple, .. } => {
                 let name = call.path().ok_or(NoPieces)?;
@@ -292,9 +292,10 @@ fn convert(nodes: &[Node]) -> Result<Vec<Piece>, NoPieces> {
                     escaped: !triple,
                 })
             }
-            Node::Block(b) => match b.kind.as_str() {
-                "each" => each(b),
-                "if" | "unless" => condition(b),
+            Node::Block(b) => match (as_text(node), b.kind.as_str()) {
+                (Some(text), _) => Ok(Piece::Text(text.to_string())),
+                (None, "each") => each(b),
+                (None, "if" | "unless") => condition(b),
                 _ => Err(NoPieces),
             },
         })
@@ -392,6 +393,18 @@ fn seen(pieces: &[Piece], all: bool, known: &str) -> (String, bool) {
     (or2(tests), false)
 }
 
+/// The tests for "something shows" on each side of the piece at `i`.
+fn around(pieces: &[Piece], i: usize, left: &str, right: &str) -> (String, String) {
+    let before = or2(vec![left.to_string(), seen(&pieces[..i], true, "").0]);
+    let (next, stop) = seen(&pieces[i + 1..], false, "");
+    let after = if stop {
+        next
+    } else {
+        or2(vec![next, right.to_string()])
+    };
+    (before, after)
+}
+
 fn write_between(pieces: &[Piece], left: &str, right: &str) -> String {
     pieces
         .iter()
@@ -414,22 +427,14 @@ fn write_between(pieces: &[Piece], left: &str, right: &str) -> String {
                 };
                 format!("{{{{#each {name}}}}}{{{{this}}}}{joined}{{{{/each}}}}")
             }
-            _ => {
-                let before = or2(vec![left.to_string(), seen(&pieces[..i], true, "").0]);
-                let (next, stop) = seen(&pieces[i + 1..], false, "");
-                let after = if stop {
-                    next
-                } else {
-                    or2(vec![next, right.to_string()])
-                };
-                match piece {
-                    Piece::Separator(s) => {
-                        let s = plain(s);
-                        format!("{{{{#if (and {before} {after})}}}}{s}{{{{/if}}}}")
-                    }
-                    Piece::When(w) => write_when(w, &before, &after),
-                    _ => unreachable!("handled above"),
-                }
+            Piece::Separator(s) => {
+                let (before, after) = around(pieces, i, left, right);
+                let s = plain(s);
+                format!("{{{{#if (and {before} {after})}}}}{s}{{{{/if}}}}")
+            }
+            Piece::When(w) => {
+                let (before, after) = around(pieces, i, left, right);
+                write_when(w, &before, &after)
             }
         })
         .collect()

@@ -3,20 +3,16 @@
 use egui::{Ui, Vec2};
 
 use super::sources::{find, Block, Source};
-use super::{allow, fields, patterns, widgets, Action, PlayersPage, Sub};
+use super::{allow, fields, patterns, turn_websites_on, widgets, Action, PlayersPage, Sub};
 use crate::app::rows::Rows;
 use crate::catalog::{lookup, Setting};
 use crate::controls;
 use crate::cover::CoverCache;
 use crate::model::UiAction;
-use crate::store::{key, Change};
+use crate::store::field_path;
 use crate::theme::{SPACE_12, SPACE_4};
 
 const WIDTH: f32 = 640.0;
-
-fn path(section: &str, name: &str, field: &str) -> Vec<String> {
-    vec![section.to_string(), name.to_string(), field.to_string()]
-}
 
 /// The catalog's row for one field, under its own label.
 fn row(ui: &mut Ui, rows: &mut Rows, path: &[String], name: &str) {
@@ -31,7 +27,7 @@ fn label_of(path: &[String]) -> &'static str {
 
 fn rows_of(ui: &mut Ui, rows: &mut Rows, section: &str, name: &str, fields: &[&str]) {
     for field in fields {
-        let path = path(section, name, field);
+        let path = field_path(section, name, field);
         row(ui, rows, &path, label_of(&path));
     }
 }
@@ -46,10 +42,10 @@ fn shared(
     name: &str,
 ) {
     let section = source.section();
-    fields::name(ui, rows, source, &path(section, name, "name"), "Name");
+    fields::name(ui, rows, source, &field_path(section, name, "name"), "Name");
     let middle = ["override_activity_type", "status_display_type", "show_icon"];
     rows_of(ui, rows, section, name, &middle);
-    let icon = path(section, name, "icon");
+    let icon = field_path(section, name, "icon");
     fields::picture(ui, page, rows, covers, source, &icon, label_of(&icon));
     if !source.website {
         rows_of(ui, rows, section, name, &["allow_streaming"]);
@@ -111,11 +107,7 @@ fn notes(ui: &mut Ui, page: &mut PlayersPage, rows: &mut Rows, source: &Source) 
         Some(Block::WebsitesOff) => {
             let button = ("Turn on", "Turn website detection on", writable);
             if widgets::note(ui, "Website detection is off.", Some(button), &p) {
-                if let Some(settings) = rows.snapshot.settings.as_ref() {
-                    let change = vec![Change::set(&key("web_player_enabled"), true)];
-                    let action = rows.forms.submit(settings, change, "Setting changed", true);
-                    rows.actions.push(action);
-                }
+                turn_websites_on(rows);
             }
         }
         Some(Block::Other) => {
@@ -157,7 +149,7 @@ fn one(
         return;
     }
     let section = source.section();
-    let ignore = path(section, &name, "ignore");
+    let ignore = field_path(section, &name, "ignore");
     if source.blocked.is_some() {
         let label = label_of(&ignore);
         ui.horizontal(|ui| {
@@ -170,10 +162,10 @@ fn one(
     shared(ui, page, rows, covers, source, &name);
 
     widgets::section(ui, "How mprisence finds it", &p);
-    let patterns_path = path(section, &name, "match_patterns");
+    let patterns_path = field_path(section, &name, "match_patterns");
     patterns::row(ui, page, rows, source, &patterns_path);
     if source.website {
-        let suffix = path(section, &name, "title_suffix");
+        let suffix = field_path(section, &name, "title_suffix");
         fields::title(ui, page, rows, source, &suffix, label_of(&suffix));
         fields::lost(ui, page, rows, &patterns_path, &suffix);
     }

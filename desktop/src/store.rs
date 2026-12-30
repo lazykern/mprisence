@@ -13,6 +13,11 @@ use serde_json::Value;
 use crate::ipc::{call_text, name_has_owner, read_reply, CallError, LIST_TIMEOUT, WRITE_TIMEOUT};
 use crate::model::{SettingValue, SettingsReply};
 
+/// The path of one field of a player or website.
+pub(crate) fn field_path(section: &str, name: &str, field: &str) -> Vec<String> {
+    [section, name, field].map(String::from).to_vec()
+}
+
 pub fn key(dotted: &str) -> Vec<String> {
     dotted.split('.').map(str::to_owned).collect()
 }

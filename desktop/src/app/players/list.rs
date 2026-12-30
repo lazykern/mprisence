@@ -3,13 +3,13 @@
 use egui::{Align, Frame, Layout, Margin, Sense, Ui, Vec2};
 
 use super::sources::{sources, Block, Source};
-use super::{fields, widgets, Filter, PlayersPage, Sub};
+use super::{fields, turn_websites_on, widgets, Filter, PlayersPage, Sub};
 use crate::app::rows::Rows;
 use crate::catalog::SETTINGS;
 use crate::controls;
 use crate::cover::CoverCache;
 use crate::model::UiAction;
-use crate::store::{key, Change};
+use crate::store::{field_path, key, Change};
 use crate::theme::{self, SPACE_12, SPACE_4};
 
 const CELL: f32 = 190.0;
@@ -21,7 +21,7 @@ fn source_check(ui: &mut Ui, rows: &mut Rows, source: &Source) {
     let name = format!("Show {} on Discord", source.spoken);
     let ignore = source
         .key()
-        .map(|k| vec![source.section().to_string(), k.to_string(), "ignore".into()]);
+        .map(|k| field_path(source.section(), k, "ignore"));
     let running = rows.snapshot.is_running();
     let shown = match (&ignore, rows.snapshot.settings.as_ref()) {
         (Some(path), Some(settings)) if !running || rows.forms.is_sending(path) => {
@@ -42,10 +42,8 @@ fn source_check(ui: &mut Ui, rows: &mut Rows, source: &Source) {
             id: source.id.clone(),
             shown: !checked,
         });
-    } else if let (Some(path), Some(settings)) = (ignore, rows.snapshot.settings.as_ref()) {
-        let change = vec![Change::set(&path, checked)];
-        let action = rows.forms.submit(settings, change, "Setting changed", true);
-        rows.actions.push(action);
+    } else if let Some(path) = ignore {
+        rows.submit(vec![Change::set(&path, checked)], "Setting changed", true);
     }
 }
 
@@ -94,11 +92,7 @@ fn notes(ui: &mut Ui, page: &mut PlayersPage, rows: &mut Rows, all: &[Source]) {
     if off {
         let button = ("Turn on", "Turn website detection on", !rows.readonly());
         if widgets::note(ui, "Website detection is off.", Some(button), &p) {
-            if let Some(settings) = rows.snapshot.settings.as_ref() {
-                let change = vec![Change::set(&websites, true)];
-                let action = rows.forms.submit(settings, change, "Setting changed", true);
-                rows.actions.push(action);
-            }
+            turn_websites_on(rows);
         }
     }
     if all.iter().any(|s| s.blocked == Some(Block::AllowedList)) {
@@ -151,13 +145,7 @@ fn setup(
             controls::hint(ui, "Loading…", &p);
             return;
         };
-        let path = |field: &str| {
-            vec![
-                s.section().to_string(),
-                key_name.to_string(),
-                field.to_string(),
-            ]
-        };
+        let path = |field: &str| field_path(s.section(), key_name, field);
         fields::name(ui, rows, s, &path("name"), "Name on Discord");
         fields::picture(ui, page, rows, covers, s, &path("icon"), "Icon");
 
@@ -180,11 +168,7 @@ fn setup(
                     page.own_app = None;
                     if has_own {
                         rows.forms.drafts.remove(&app);
-                        if let Some(settings) = rows.snapshot.settings.as_ref() {
-                            let change = vec![Change::reset(&app)];
-                            let action = rows.forms.submit(settings, change, "Reset", true);
-                            rows.actions.push(action);
-                        }
+                        rows.submit(vec![Change::reset(&app)], "Reset", true);
                     }
                 }
                 None => {}

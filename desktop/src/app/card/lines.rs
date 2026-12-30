@@ -197,7 +197,7 @@ impl Split {
 }
 
 /// A string the engine reads back as `text`, whatever it holds.
-pub fn quote(text: &str) -> String {
+pub(super) fn quote(text: &str) -> String {
     serde_json::Value::from(text).to_string()
 }
 
@@ -433,7 +433,7 @@ pub const VALUES: &[(&str, &[(&str, &str)])] = &[
     ),
 ];
 
-pub fn value_label(name: &str) -> Option<&'static str> {
+pub(super) fn value_label(name: &str) -> Option<&'static str> {
     if name == "anitomy" {
         return Some("Video file details");
     }
@@ -447,11 +447,11 @@ pub fn value_label(name: &str) -> Option<&'static str> {
         .map(|(_, label)| *label)
 }
 
-pub fn is_list(name: &str) -> bool {
+pub(super) fn is_list(name: &str) -> bool {
     matches!(name, "artists" | "album_artists" | "genres")
 }
 
-pub fn is_text(name: &str) -> bool {
+pub(super) fn is_text(name: &str) -> bool {
     name != "anitomy"
         && !is_list(name)
         && !matches!(
@@ -468,7 +468,7 @@ pub fn is_text(name: &str) -> bool {
         )
 }
 
-pub fn always_there(name: &str) -> bool {
+pub(super) fn always_there(name: &str) -> bool {
     matches!(
         name,
         "player" | "player_bus_name" | "status" | "status_icon"

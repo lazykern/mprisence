@@ -89,7 +89,7 @@ pub const HELPERS: [&str; 16] = [
 ];
 
 /// How long the quoted string at the start of `text` is, with its quotes.
-pub fn string_end(text: &str) -> Option<usize> {
+pub(super) fn string_end(text: &str) -> Option<usize> {
     let mut chars = text.char_indices();
     let (_, quote) = chars.next().filter(|(_, c)| matches!(c, '"' | '\''))?;
     while let Some((i, c)) = chars.next() {
@@ -103,7 +103,7 @@ pub fn string_end(text: &str) -> Option<usize> {
 }
 
 /// What the engine reads in a quoted string.
-pub fn unquote(quoted: &str) -> String {
+pub(super) fn unquote(quoted: &str) -> String {
     let body = &quoted[1..quoted.len() - 1];
     let json = if quoted.starts_with('\'') {
         body.replace("\\'", "'").replace('"', "\\\"")
@@ -115,7 +115,7 @@ pub fn unquote(quoted: &str) -> String {
 
 /// The text from `from` up to the next tag as the engine shows it, and where
 /// that tag starts. A backslash before `{{` makes it text.
-pub fn raw(source: &str, from: usize) -> (String, Option<usize>) {
+pub(super) fn raw(source: &str, from: usize) -> (String, Option<usize>) {
     let mut out = String::new();
     let mut i = from;
     while let Some(found) = source[i..].find("{{") {
@@ -148,7 +148,7 @@ pub fn raw(source: &str, from: usize) -> (String, Option<usize>) {
 
 /// Where the tag whose inside starts at `from` closes. Braces in a quoted
 /// string do not count.
-pub fn tag_end(source: &str, from: usize, closing: &str) -> Option<usize> {
+pub(super) fn tag_end(source: &str, from: usize, closing: &str) -> Option<usize> {
     let comment = source[from..]
         .trim_start_matches('~')
         .trim_start()
@@ -176,7 +176,7 @@ pub fn tag_end(source: &str, from: usize, closing: &str) -> Option<usize> {
 }
 
 /// The line with every quoted string inside its tags written the way `quote` does.
-pub fn requote(source: &str, quote: impl Fn(&str) -> String) -> String {
+pub(super) fn requote(source: &str, quote: impl Fn(&str) -> String) -> String {
     let mut out = String::new();
     let mut done = 0;
     let mut from = 0;
@@ -393,17 +393,14 @@ pub fn parse(source: &str) -> Result<Vec<Node>, Mistake> {
                 chained: false,
             });
         } else if let Some(name) = inner.strip_prefix('/') {
-            let Some(top) = stack.last() else {
+            let Some(open) = stack.iter().rfind(|f| !f.chained) else {
                 return Err(Mistake {
                     message: format!("{{{{{inner}}}}} closes nothing"),
                     at: j,
                     fix: remove("Remove it"),
                 });
             };
-            let mut outer = stack.iter().rev();
-            let kind = outer
-                .find(|f| !f.chained)
-                .map_or(top.block.kind.clone(), |f| f.block.kind.clone());
+            let kind = &open.block.kind;
             if kind != name.trim() {
                 let good = format!("{{{{/{kind}}}}}");
                 return Err(Mistake {

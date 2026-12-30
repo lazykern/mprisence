@@ -6,13 +6,13 @@ use egui::{Id, RichText, Sense, Ui, Vec2};
 use super::lines::Line;
 use super::{Editor, Panel};
 use crate::app::players::backend::{Action as PageAction, PictureCheck};
-use crate::app::players::fields::{has_own_app, link_problem, unreachable_link};
+use crate::app::players::fields::{has_own_app, link_problem, refusal};
 use crate::app::rows::label_width;
 use crate::catalog;
 use crate::controls::{self, Field, Mark};
 use crate::cover::{is_web_url, CoverCache};
 use crate::model::{ActivityInfo, UiAction};
-use crate::store::{key, Change};
+use crate::store::{field_path, key, Change};
 use crate::theme::{self, SPACE_12, SPACE_4, SPACE_8};
 
 /// Order and words of the cover sources.
@@ -63,19 +63,11 @@ impl PictureEdit {
             return;
         }
         self.checking = false;
-        match result {
-            Ok(check) if check.ok => self.accepted = true,
-            Ok(check) => {
-                let reason = check
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| "There is no picture at this link.".into());
-                self.can_force = unreachable_link(&reason);
+        match refusal(result.clone()) {
+            None => self.accepted = true,
+            Some((reason, anyway)) => {
                 self.error = Some(reason);
-            }
-            Err(reason) => {
-                self.can_force = true;
-                self.error = Some(format!("Could not check the picture. {reason}"));
+                self.can_force = anyway;
             }
         }
     }
@@ -94,10 +86,6 @@ fn section_of(player_id: &str) -> Option<(&'static str, &str)> {
 const UNDER_NAME: f32 = 16.0 + SPACE_8;
 
 impl Editor<'_> {
-    fn path(section: &str, name: &str, field: &str) -> Vec<String> {
-        vec![section.to_string(), name.to_string(), field.to_string()]
-    }
-
     /// A row of the catalog, the same as on the other pages.
     fn row(&mut self, ui: &mut Ui, path: &[String]) {
         if let Some(setting) = catalog::lookup(path) {
@@ -148,7 +136,7 @@ impl Editor<'_> {
         self.heading(ui, &format!("Only {}", panel.player_name));
         if let Some((section, name)) = self.own_section(ui, panel) {
             for field in ["name", "override_activity_type"] {
-                self.row(ui, &Self::path(section, name, field));
+                self.row(ui, &field_path(section, name, field));
             }
         }
         self.next_heading(ui, "Automatic activity, for every player");
@@ -165,8 +153,8 @@ impl Editor<'_> {
     pub(super) fn icon_panel(&mut self, ui: &mut Ui, panel: &Panel, covers: &mut CoverCache) {
         self.heading(ui, &format!("Only {}", panel.player_name));
         if let Some((section, name)) = self.own_section(ui, panel) {
-            self.row(ui, &Self::path(section, name, "show_icon"));
-            self.picture(ui, Self::path(section, name, "icon"), panel, covers);
+            self.row(ui, &field_path(section, name, "show_icon"));
+            self.picture(ui, field_path(section, name, "icon"), panel, covers);
         }
         self.next_heading(ui, "Text when someone points at the icon");
         self.line_panel(ui, Line::Icon, panel);
@@ -490,7 +478,7 @@ impl Editor<'_> {
         };
         let every = self.card.friends_every;
         let (section, name) = if every { (own.0, "default") } else { own };
-        let path = Self::path(section, name, "status_display_type");
+        let path = field_path(section, name, "status_display_type");
         let Some(settings) = self.settings() else {
             return;
         };
