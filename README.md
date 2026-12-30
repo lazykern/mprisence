@@ -81,19 +81,14 @@ The presets are in [`config/config.default.toml`](./config/config.default.toml).
 
 #### Arch Linux
 
-Install the prebuilt packages from the AUR:
-
 ```bash
-yay -S mprisence-bin mprisence-desktop-bin
+yay -S mprisence
+# or: yay -S mprisence-bin
+
+# the desktop app (optional)
+yay -S mprisence-desktop
+# or: yay -S mprisence-desktop-bin
 ```
-
-Or compile them from source:
-
-```bash
-yay -S mprisence mprisence-desktop
-```
-
-The AUR packages are separate. `mprisence` and `mprisence-bin` contain the background service and the command line tool. `mprisence-desktop` and `mprisence-desktop-bin` contain the desktop app and are optional.
 
 #### Nix / NixOS
 
@@ -109,7 +104,7 @@ The desktop app needs mprisence 1.12.0 or newer. If nixpkgs is behind, use the p
 
 #### Debian / Ubuntu
 
-Releases after 1.10.2 need Debian 12, Ubuntu 22.04, Linux Mint 21 or newer. Download the `.deb` from [GitHub Releases](https://github.com/lazykern/mprisence/releases). It contains the [desktop app](#6-desktop-app-optional), the background service and the command line tool. You do not need to install anything else. Install it with:
+Releases after 1.10.2 need Debian 12, Ubuntu 22.04, Linux Mint 21 or newer. Download the `.deb` from [GitHub Releases](https://github.com/lazykern/mprisence/releases). It contains the [desktop app](#6-desktop-app-optional), the service and the command line tool. Install it with:
 
 ```bash
 sudo apt install ./mprisence_*.deb
@@ -117,25 +112,18 @@ sudo apt install ./mprisence_*.deb
 
 #### AppImage
 
-Download `mprisence-v<version>-x86_64.AppImage` from [GitHub Releases](https://github.com/lazykern/mprisence/releases). It contains the [desktop app](#6-desktop-app-optional), the background service and the command line tool. You do not need to install anything else. Make it executable and run it:
+Download the `.AppImage` from [GitHub Releases](https://github.com/lazykern/mprisence/releases). It contains the [desktop app](#6-desktop-app-optional), the service and the command line tool. Run it with:
 
 ```bash
-chmod +x mprisence-v<version>-x86_64.AppImage
-./mprisence-v<version>-x86_64.AppImage
+chmod +x mprisence-*.AppImage
+./mprisence-*.AppImage
 ```
 
-Pass `mprisence` or `mprisenced` as the first argument to run the command line tool or the service directly:
+After you move the file or download a new version, turn autostart, the tray icon and the browser bridge on again.
 
-```bash
-./mprisence-v<version>-x86_64.AppImage mprisence players list
-./mprisence-v<version>-x86_64.AppImage mprisenced
-```
+#### Other Linux (prebuilt)
 
-If you move the AppImage or download a new version, turn autostart, the tray icon and the browser bridge on again so they use the new file. Starting the service from the new AppImage already updates a managed systemd user unit.
-
-#### Other Linux (prebuilt tarballs)
-
-The tarballs are separate downloads on [GitHub Releases](https://github.com/lazykern/mprisence/releases). `mprisence-v<version>-x86_64-unknown-linux-gnu.tar.gz` contains the background service and the command line tool. Put `mprisence` and `mprisenced` in a folder on your `PATH`. `mprisence-desktop-v<version>-x86_64-unknown-linux-gnu.tar.gz` contains the desktop app, the menu entry (`.desktop`) and the icons. Copy the menu entry and the icons to `~/.local/share/applications` and `~/.local/share/icons`.
+Download `mprisence-v<version>-x86_64-unknown-linux-gnu.tar.gz` from [GitHub Releases](https://github.com/lazykern/mprisence/releases) and put `mprisence` and `mprisenced` in a folder on your `PATH`. For the desktop app also download `mprisence-desktop-v<version>-x86_64-unknown-linux-gnu.tar.gz`. It holds the program, the menu entry (`.desktop`) and the icons to copy to `~/.local/share/applications` and `~/.local/share/icons`.
 
 #### crates.io
 
@@ -502,7 +490,7 @@ cd extension && npm install && npm run build:firefox
 
 ### Release packages
 
-`./packaging/package.sh` builds the `.deb`, the `.AppImage` and the `.tar.gz` archives into `dist/` inside an Ubuntu 22.04 container, so it needs Docker.
+`./packaging/package.sh` builds the `.deb` and the `.tar.gz` archives into `dist/` inside an Ubuntu 22.04 container, so it needs Docker.
 
 ### Repository layout
 
