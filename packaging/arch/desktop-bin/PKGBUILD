@@ -11,7 +11,7 @@ license=("MIT")
 depends=("mprisence>=1.12.0" "dbus" "libgcc" "hicolor-icon-theme" "fontconfig" "libglvnd"
          "wayland" "libxkbcommon" "libxkbcommon-x11" "libx11" "libxcb" "libxcursor"
          "libxi" "xdg-utils")
-provides=("mprisence-desktop")
+provides=("mprisence-desktop=${pkgver#v}")
 conflicts=("mprisence-desktop")
 options=('!debug')
 _filename="$_pkgname-$pkgver-$CARCH-unknown-linux-gnu.tar.gz"

@@ -81,14 +81,19 @@ The presets are in [`config/config.default.toml`](./config/config.default.toml).
 
 #### Arch Linux
 
-```bash
-yay -S mprisence
-# or: yay -S mprisence-bin
+Install the prebuilt packages from the AUR:
 
-# the desktop app (optional)
-yay -S mprisence-desktop
-# or: yay -S mprisence-desktop-bin
+```bash
+yay -S mprisence-bin mprisence-desktop-bin
 ```
+
+Or compile them from source:
+
+```bash
+yay -S mprisence mprisence-desktop
+```
+
+The AUR packages are separate. `mprisence` and `mprisence-bin` contain the background service and the command line tool. `mprisence-desktop` and `mprisence-desktop-bin` contain the desktop app and are optional.
 
 #### Nix / NixOS
 
