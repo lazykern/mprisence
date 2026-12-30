@@ -142,6 +142,7 @@ pub fn restart() -> Result<Status, Error> {
             "the mprisence systemd user service is not installed",
         ));
     }
+    refresh_managed_appimage_unit(&current.systemd)?;
     replace_old_daemon()?;
     checked_systemctl(&["restart", SERVICE_NAME])?;
     Ok(status())
@@ -149,13 +150,19 @@ pub fn restart() -> Result<Status, Error> {
 
 pub fn start_systemd() -> Result<(), Error> {
     if crate::appimage::path().is_some() {
+        refresh_managed_appimage_unit(&systemd_status())?;
+    }
+    checked_systemctl(&["start", SERVICE_NAME])
+}
+
+fn refresh_managed_appimage_unit(current: &BackendStatus) -> Result<(), Error> {
+    if crate::appimage::path().is_some() {
         let user_path = systemd_user_path();
-        let current = systemd_status();
         if current.path.as_ref() == Some(&user_path) && current.managed {
             write_systemd_unit(&user_path, true)?;
         }
     }
-    checked_systemctl(&["start", SERVICE_NAME])
+    Ok(())
 }
 
 pub fn stop_systemd() -> Result<(), Error> {
