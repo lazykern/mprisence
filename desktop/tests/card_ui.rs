@@ -547,6 +547,29 @@ fn a_trailing_line_break_is_not_shown_in_your_own_line() {
 }
 
 #[test]
+fn typing_while_a_close_save_waits_is_not_lost() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Code");
+    page.type_into("First line code", "SAVED");
+    page.ask_and_hang();
+    page.harness
+        .get_by_role_and_label(Role::Button, "Save and close")
+        .click();
+    for _ in 0..4 {
+        page.harness.step();
+    }
+    page.field("First line code").focus();
+    page.harness.step();
+    page.field("First line code").type_text(" LATER");
+    page.harness.step();
+    page.settle();
+    assert!(page.asks());
+    assert_eq!(page.template("details"), "SAVED");
+    page.button("Keep the window open");
+    assert!(page.code_shows().contains("LATER"));
+}
+
+#[test]
 fn pieces_add_move_and_remove() {
     let mut page = Page::new(FILE, Part::First);
     page.button("Pieces");
