@@ -89,7 +89,9 @@ prepare_repo() {
             exit 1
         fi
         print "Updating ${package_name} AUR repository..."
-        git -C "$repo_dir" pull --ff-only
+        if git -C "$repo_dir" rev-parse --verify -q HEAD >/dev/null; then
+            git -C "$repo_dir" pull --ff-only
+        fi
     elif [ -e "$repo_dir" ]; then
         echo -e "${RED}Error: ${repo_dir} exists but is not a Git repository${NC}"
         exit 1
@@ -127,7 +129,7 @@ publish_repo() {
     git -C "$repo_dir" add -- "$@"
     git -C "$repo_dir" diff --cached --check
     git -C "$repo_dir" commit -m "Update to version ${VERSION}-${pkgrel}"
-    git -C "$repo_dir" push
+    git -C "$repo_dir" push origin HEAD:master
     print "Successfully published ${package_name} version ${VERSION}-${pkgrel}"
 }
 
