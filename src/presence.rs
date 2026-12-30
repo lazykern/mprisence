@@ -798,7 +798,7 @@ impl Presence {
         Some(activity)
     }
 
-    pub fn not_shown_reason(&self) -> Option<&'static str> {
+    pub(crate) fn not_shown_reason(&self) -> Option<&'static str> {
         if self.discord_client.is_none() || self.last_published.is_some() {
             return None;
         }
@@ -822,15 +822,15 @@ impl Presence {
         self.last_render_context.clone()
     }
 
-    /// Returns the current track's URL (xesam:url) if available.
-    pub fn is_stalled(&self) -> bool {
+    pub(crate) fn is_stalled(&self) -> bool {
         crate::player::stall::is_stalled(self.player.unique_name())
     }
 
-    pub fn clear_snapshot(&self) {
+    pub(crate) fn clear_snapshot(&self) {
         self.player.clear_snapshot();
     }
 
+    /// Returns the current track's URL (xesam:url) if available.
     pub fn current_url(&self) -> Option<String> {
         self.player
             .get_metadata()
@@ -1123,7 +1123,7 @@ impl Presence {
 
     /// The first moment after `after` when a held back or unanswered activity
     /// can be sent.
-    pub fn next_wake(&self, after: Instant) -> Option<Instant> {
+    pub(crate) fn next_wake(&self, after: Instant) -> Option<Instant> {
         let client = self.discord_client.as_ref()?.lock();
         let refresh = self
             .refresh_pending
@@ -1178,13 +1178,7 @@ impl Presence {
             self.player.identity()
         );
         self.last_sent = None;
-        let art_decision = self.health.lock().art_decision(track);
-        let result = self.update_activity(art_decision, None, None).await;
-        if matches!(result, Err(DiscordError::ActivityError(_))) {
-            self.last_player_state = None;
-            self.needs_reconnection.store(true, Ordering::Relaxed);
-        }
-        result.map(|_| true)
+        self.update_again(track).await.map(|_| true)
     }
 
     /// Rebuilds the shown activity after a reload, once the rate limit allows,
@@ -1199,13 +1193,18 @@ impl Presence {
         {
             return Ok(false);
         }
+        self.update_again(track).await.map(|_| true)
+    }
+
+    /// Builds the activity for an unchanged track and sends it.
+    async fn update_again(&mut self, track: &TrackFingerprint) -> Result<(), DiscordError> {
         let art_decision = self.health.lock().art_decision(track);
         let result = self.update_activity(art_decision, None, None).await;
         if matches!(result, Err(DiscordError::ActivityError(_))) {
             self.last_player_state = None;
             self.needs_reconnection.store(true, Ordering::Relaxed);
         }
-        result.map(|_| true)
+        result
     }
 
     /// Push current player state to Discord without consuming the player.
@@ -2320,10 +2319,6 @@ impl Drop for Presence {
     }
 }
 
-/// Create a fresh D-Bus connection to a player and re-read its playback
-/// status. Used to detect stale-connection state where the stored
-/// `Presence::player` holds a connection to an old MPRIS object that was
-/// replaced (e.g. bridge pruning + re-creating its sources).
 #[cfg(test)]
 mod tests {
     use super::*;

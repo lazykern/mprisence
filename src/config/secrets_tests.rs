@@ -5,28 +5,16 @@ mod cases;
 
 use std::error::Error as _;
 use std::fs;
-use std::path::PathBuf;
 
+use super::tests::temp_config;
 use super::*;
 use cases::{assert_clean, mistakes};
-
-fn file(name: &str, text: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "mprisence-secrets-{}-{}",
-        std::process::id(),
-        name.replace(' ', "-")
-    ));
-    fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("config.toml");
-    fs::write(&path, text).unwrap();
-    path
-}
 
 #[test]
 fn no_error_about_a_broken_file_quotes_it() {
     for case in mistakes() {
         let name = case.name;
-        let path = file(name, "interval = 500\n");
+        let (_dir, path) = temp_config("interval = 500\n");
         let manager = ConfigManager::new(path.clone()).unwrap();
         fs::write(&path, &case.text).unwrap();
 
@@ -91,7 +79,7 @@ fn no_error_about_a_broken_file_quotes_it() {
             &edit::load_config_fresh(&path).err().unwrap_or_default(),
         );
         // A token from before the file broke.
-        let token = r#"{"before":"","after":"","edits":[],"removed":[]}"#;
+        let token = r#"{"before":"","after":"","edits":[],"removed":[],"written":[]}"#;
         let undone = undo::undo(&path, token, &[(interval.clone(), "600".into())]);
         assert_clean(name, "undo", &undone.expect_err(name));
         let text = fs::read_to_string(&path).unwrap();
@@ -106,7 +94,6 @@ fn no_error_about_a_broken_file_quotes_it() {
         if let Err(said) = backup::restore_defaults(&path) {
             assert_clean(name, "restore", &said);
         }
-        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }
 
@@ -114,7 +101,7 @@ fn no_error_about_a_broken_file_quotes_it() {
 fn a_template_that_does_not_compile_is_named_by_position_only() {
     let mark = cases::MARK;
     let text = format!("[template]\ndetails = \"\"\"{{{{#if {mark}}}}}\n{mark}\"\"\"\n");
-    let path = file("template", &text);
+    let (_dir, path) = temp_config(&text);
     let manager = Arc::new(ConfigManager::new(path.clone()).unwrap());
 
     let err = crate::template::TemplateManager::new(&manager)
@@ -124,12 +111,11 @@ fn a_template_that_does_not_compile_is_named_by_position_only() {
     let (message, _) = manager.apply_error(&err.to_string());
     assert_clean("template", "apply_error", &message);
     assert!(message.contains("details, line "), "{message}");
-    fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
 #[test]
 fn a_value_that_would_be_refused_is_not_repeated() {
-    let path = file("set", "interval = 500\n");
+    let (_dir, path) = temp_config("interval = 500\n");
     let key = |dotted: &str| -> Vec<String> { dotted.split('.').map(Into::into).collect() };
     for dotted in [
         "cover.provider.imgbb.api_key",
@@ -145,5 +131,4 @@ fn a_value_that_would_be_refused_is_not_repeated() {
             assert_clean(dotted, "set", &said);
         }
     }
-    fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }

@@ -412,7 +412,10 @@ def test_config_lines_once(cli_bin, daemon_bin):
         for sub in ("cfg/mprisence", "rt", "cache"):
             (root / sub).mkdir(parents=True, mode=0o700)
         cfg = root / "cfg/mprisence/config.toml"
-        text = "[cover.provider]\nprovider = []\n[web_player.default]\nignore = true\n"
+        text = (
+            'allowed_players = ["re:("]\n[cover.provider]\nprovider = []\n'
+            '[web_player.default]\nignore = true\n[web_player.broken]\nmatch_pattern = "re:["\n'
+        )
         cfg.write_text(text)
         env = dict(
             os.environ,
@@ -426,7 +429,7 @@ def test_config_lines_once(cli_bin, daemon_bin):
 
         def said():
             lines = log.read_text()
-            return lines.count("Loading configuration"), lines.count("is no longer supported")
+            return tuple(lines.count(line) for line in ("Loading configuration", "is no longer supported", "Invalid pattern"))
 
         def ask():
             proxy = iface_proxy(conn)
@@ -439,25 +442,25 @@ def test_config_lines_once(cli_bin, daemon_bin):
             try:
                 wait_for_bus(bus=conn)
                 ask()
-                assert said() == (1, 1), log.read_text()
+                assert said() == (1, 1, 2), log.read_text()
                 cfg.write_text(text + "# changed\n")
                 wait_for(lambda: "Reloading configuration" in log.read_text(), "reload")
                 time.sleep(1.0)
                 ask()
-                assert said() == (2, 2), log.read_text()
+                assert said() == (2, 2, 4), log.read_text()
                 iface_proxy(conn).SetSetting(dbus.Array(["interval"], signature="s"), "1500")
                 wait_for(lambda: log.read_text().count("Reloading configuration") == 2, "reload after a save")
                 time.sleep(1.0)
                 ask()
-                assert said() == (3, 3), log.read_text()
+                assert said() == (3, 3, 6), log.read_text()
             finally:
                 _stop_proc(daemon)
                 conn.close()
         for _ in range(2):
             cli = subprocess.run([str(cli_bin), "players", "list"], env=env, capture_output=True, text=True, timeout=20)
             assert cli.stderr.count("is no longer supported") == 1, cli.stderr
+            assert cli.stderr.count("Invalid pattern") == 2, cli.stderr
         cli = subprocess.run([str(cli_bin), "players", "disable", "vlc"], env=env, capture_output=True, text=True, timeout=20)
-        print("INFO: warnings from one editing command:", cli.returncode, cli.stderr.count("is no longer supported"))
         assert cli.returncode == 0 and cli.stderr.count("is no longer supported") >= 1, cli.stderr
     print("PASS: config warnings once per change of the file and once per command")
 

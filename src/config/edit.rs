@@ -390,24 +390,29 @@ fn lookup<'a>(root: &'a Item, path: &[String]) -> Option<&'a Item> {
         .try_fold(root, |item, key| item.as_table_like()?.get(key))
 }
 
+/// The table at `parents`, and whether an inline table is on the way there.
+fn descend<'a>(
+    mut table: &'a dyn TableLike,
+    parents: &[String],
+) -> Option<(&'a dyn TableLike, bool)> {
+    let mut inline = false;
+    for key in parents {
+        let item = table.get(key)?;
+        inline |= item.is_inline_table();
+        table = item.as_table_like()?;
+    }
+    Some((table, inline))
+}
+
 /// Takes `match_pattern` out of a table whose `match_patterns` is about to be written: the key
 /// is renamed when it is alone, and otherwise dropped. Its comments stay either way.
 pub(crate) fn fold_single_pattern(doc: &mut DocumentMut, path: &[String]) -> Result<(), String> {
     let text = doc.to_string();
     let parsed = toml_edit::Document::parse(text.as_str()).map_err(|e| syntax_error(&text, e))?;
     let (name, parents) = path.split_last().ok_or("Empty setting path.")?;
-    let mut table: &dyn TableLike = parsed.as_table();
-    let mut inline = false;
-    for key in parents {
-        let Some(item) = table.get(key) else {
-            return Ok(());
-        };
-        inline |= item.is_inline_table();
-        let Some(child) = item.as_table_like() else {
-            return Ok(());
-        };
-        table = child;
-    }
+    let Some((table, inline)) = descend(parsed.as_table(), parents) else {
+        return Ok(());
+    };
     let Some((key, item)) = table.get_key_value(name) else {
         return Ok(());
     };
@@ -439,18 +444,9 @@ fn cut(doc: &mut DocumentMut, path: &[String], removal: Removal) -> Result<Strin
     let text = doc.to_string();
     let parsed = toml_edit::Document::parse(text.as_str()).map_err(|e| syntax_error(&text, e))?;
     let (name, parents) = path.split_last().ok_or("Empty setting path.")?;
-    let mut table: &dyn TableLike = parsed.as_table();
-    let mut inline = false;
-    for key in parents {
-        let Some(item) = table.get(key) else {
-            return Ok(String::new());
-        };
-        inline |= item.is_inline_table();
-        let Some(child) = item.as_table_like() else {
-            return Ok(String::new());
-        };
-        table = child;
-    }
+    let Some((table, inline)) = descend(parsed.as_table(), parents) else {
+        return Ok(String::new());
+    };
     let Some((key, item)) = table.get_key_value(name) else {
         return Ok(String::new());
     };

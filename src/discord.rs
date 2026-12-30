@@ -41,7 +41,7 @@ const RETRY_PAUSES: [Duration; 3] = [
     Duration::from_secs(10),
     Duration::from_secs(20),
 ];
-/// Discord takes 5 updates in 20 seconds; a retry leaves one of them free.
+/// Discord takes 5 updates in 20 seconds, so a retry leaves one of them free.
 #[cfg(unix)]
 const RATE_WINDOW: Duration = Duration::from_secs(20);
 #[cfg(unix)]
@@ -607,14 +607,12 @@ impl DiscordClient {
                     }
                     self.socket = Some(socket);
                     self.connected_socket = Some((pipe, modified));
-                    if !do_handshake {
-                        if let Some(socket) = &self.socket {
-                            let _ = socket.set_read_timeout(None);
-                        }
-                        self.start_reader();
-                        return Ok(());
-                    }
-                    match self.send_handshake() {
+                    let greeted = if do_handshake {
+                        self.send_handshake()
+                    } else {
+                        Ok(())
+                    };
+                    match greeted {
                         Ok(()) => {
                             if let Some(socket) = &self.socket {
                                 let _ = socket.set_read_timeout(None);
@@ -689,14 +687,16 @@ impl DiscordIpc for DiscordClient {
             let _ = self.send(serde_json::json!({}), 2);
         }
         self.connected_socket = None;
-        if let Some(mut socket) = self.socket.take() {
-            let flush_result = socket.flush().map_err(IpcError::FlushError);
-            let _ = socket.shutdown(Shutdown::Both);
-            self.stop_reader();
-            flush_result?;
-        }
+        let flushed = match self.socket.take() {
+            Some(mut socket) => {
+                let flushed = socket.flush().map_err(IpcError::FlushError);
+                let _ = socket.shutdown(Shutdown::Both);
+                flushed
+            }
+            None => Ok(()),
+        };
         self.stop_reader();
-        Ok(())
+        flushed
     }
 }
 

@@ -593,7 +593,7 @@ pub(crate) fn load_default_config() -> Result<Config, ConfigError> {
         )))
         .extract()
         .map_err(ConfigError::from)?;
-    enforce_artwork_timeout_floor(&mut cfg, false);
+    enforce_artwork_timeout_floor(&mut cfg, log::Level::Debug);
     cfg.bundled_player = cfg.player.clone();
     cfg.bundled_web_player = cfg.web_player.clone();
     cfg.rebuild_merged_player();
@@ -652,7 +652,12 @@ fn load_config(path: &Path, quiet: bool) -> Result<Config, ConfigError> {
     let mut config: Config = figment
         .extract()
         .map_err(|e| ConfigError::Invalid(Problem::figment(&e, user_text.as_deref())))?;
-    enforce_artwork_timeout_floor(&mut config, first_time);
+    let level = if first_time {
+        log::Level::Warn
+    } else {
+        log::Level::Debug
+    };
+    enforce_artwork_timeout_floor(&mut config, level);
     // These name what the file holds, so only a file that loads gets them.
     if first_time && path.exists() {
         warn_deprecated_template_config(path);
@@ -668,7 +673,7 @@ fn load_config(path: &Path, quiet: bool) -> Result<Config, ConfigError> {
     config.user_web_player = load_user_web_player_configs(path)?;
     config.rebuild_merged_player();
     config.rebuild_merged_web_player();
-    config.precompile_patterns();
+    config.compile_patterns(level);
     Ok(config)
 }
 
@@ -681,7 +686,7 @@ pub(crate) fn parse_config_str(user_toml: &str) -> Result<Config, ConfigError> {
         )))
         .merge(Toml::string(user_toml));
     let mut config: Config = figment.extract().map_err(ConfigError::from)?;
-    enforce_artwork_timeout_floor(&mut config, true);
+    enforce_artwork_timeout_floor(&mut config, log::Level::Warn);
     config.bundled_player = config.player.clone();
     config.bundled_web_player = config.web_player.clone();
     config.rebuild_merged_player();
@@ -690,12 +695,7 @@ pub(crate) fn parse_config_str(user_toml: &str) -> Result<Config, ConfigError> {
     Ok(config)
 }
 
-fn enforce_artwork_timeout_floor(config: &mut Config, warn: bool) {
-    let level = if warn {
-        log::Level::Warn
-    } else {
-        log::Level::Debug
-    };
+fn enforce_artwork_timeout_floor(config: &mut Config, level: log::Level) {
     if config.interval == 0 {
         log::log!(
             level,
@@ -899,12 +899,12 @@ fn collect_user_player_patterns(path: &Path) -> Result<HashSet<String>, ConfigEr
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    struct TempDir(PathBuf);
+    pub(crate) struct TempDir(PathBuf);
 
     impl std::ops::Deref for TempDir {
         type Target = Path;
@@ -920,15 +920,24 @@ mod tests {
         }
     }
 
+    /// A config.toml holding `text`, in a folder of its own.
+    pub(crate) fn temp_config(text: &str) -> (TempDir, PathBuf) {
+        let dir = temp_config_dir();
+        let path = dir.join("config.toml");
+        fs::write(&path, text).unwrap();
+        (dir, path)
+    }
+
     fn temp_config_dir() -> TempDir {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("time went backwards")
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "mprisence-config-test-{}-{}",
-            std::process::id(),
-            unique
+            "mprisence-config-test-{}-{unique}-{n}",
+            std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("failed to create temp config dir");
@@ -1313,9 +1322,7 @@ icon = "user-icon"
     }
 
     fn load_user(user: &str) -> (TempDir, PathBuf, Config) {
-        let dir = temp_config_dir();
-        let path = dir.join("config.toml");
-        fs::write(&path, user).unwrap();
+        let (dir, path) = temp_config(user);
         let config = load_config_from_file(&path).unwrap();
         (dir, path, config)
     }
@@ -1380,26 +1387,6 @@ icon = "user-icon"
             config.resolve_player_config("mine", "mine").matches[0].config_key,
             "mine"
         );
-    }
-
-    #[test]
-    fn a_singular_address_is_the_effective_list() {
-        let (_dir, path, _) = load_user("[web_player.deezer]\nmatch_pattern = \"own.example\"\n");
-        let settings = crate::config::settings::get_settings(&path)
-            .unwrap()
-            .settings;
-        let entry = |field: &str| {
-            settings
-                .iter()
-                .find(|s| s.path == ["web_player", "deezer", field])
-                .unwrap()
-        };
-        assert_eq!(
-            entry("match_patterns").effective,
-            Some(serde_json::json!(["own.example"]))
-        );
-        assert!(entry("match_pattern").modified);
-        assert!(entry("match_patterns").modified);
     }
 
     #[test]

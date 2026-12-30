@@ -233,14 +233,10 @@ impl Mprisence {
     pub async fn update(&mut self) -> Result<(), MprisenceError> {
         self.pass_started = std::time::Instant::now();
         let result = self.update_pass().await;
-        self.clear_snapshots();
-        result
-    }
-
-    fn clear_snapshots(&self) {
         for presence in self.media_players.values() {
             presence.clear_snapshot();
         }
+        result
     }
 
     async fn update_pass(&mut self) -> Result<(), MprisenceError> {
