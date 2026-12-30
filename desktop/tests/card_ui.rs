@@ -530,6 +530,15 @@ fn undo_leaves_a_later_hand_edit_of_the_same_line() {
 }
 
 #[test]
+fn a_helper_without_its_value_is_said_plainly() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Code");
+    page.type_into("First line code", "{{len}}");
+    page.harness
+        .get_by_label_contains("len needs a value. Fix it before saving.");
+}
+
+#[test]
 fn pieces_add_move_and_remove() {
     let mut page = Page::new(FILE, Part::First);
     page.button("Pieces");

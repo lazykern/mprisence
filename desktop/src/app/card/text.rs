@@ -86,9 +86,19 @@ fn engine_reason(error: &str) -> String {
         "This cannot be read".to_string()
     } else if error.contains("regex") {
         "The regular expression is not valid".to_string()
+    } else if let Some(helper) = missing_param(reason) {
+        format!("{helper} needs a value")
     } else {
         reason.trim_end_matches('.').to_string()
     }
+}
+
+/// The helper the engine says was given too little.
+fn missing_param(reason: &str) -> Option<&str> {
+    let (helper, rest) = reason
+        .strip_prefix("Helper/Decorator ")?
+        .split_once(" param ")?;
+    rest.contains("not found").then_some(helper)
 }
 
 impl super::CardEditor {
