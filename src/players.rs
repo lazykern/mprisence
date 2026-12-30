@@ -820,9 +820,13 @@ pub fn allow_and_show_player(input: &str) -> Result<AllowAndShowResult, String> 
                 format!("web_player:{norm}")
             }
         });
+        let mut changed = norm.clone();
         let (before, after) = edit_config_atomic(&path, |doc| {
-            allow_and_show_entry(doc, kind, &norm, rule.as_deref())
+            changed = allow_and_show_entry(doc, kind, &norm, rule.as_deref())?;
+            Ok(())
         })?;
+        let entry = [kind.table_name(), changed.as_str(), "ignore"];
+        let written = allow_paths(&entry, rule.is_some());
         let prefix = if kind == SourceKind::Player {
             "player"
         } else {
@@ -837,7 +841,7 @@ pub fn allow_and_show_player(input: &str) -> Result<AllowAndShowResult, String> 
             key: norm,
             added_rule: rule,
             message,
-            undo: undo::record(&before, &after, &[]),
+            undo: undo::record(&before, &after, &written),
         });
     }
 
@@ -876,12 +880,14 @@ pub fn allow_and_show_player(input: &str) -> Result<AllowAndShowResult, String> 
             Some(r) => format!("Allowed ({r}) and enabled {slug}."),
             None => done_word(true, &slug),
         };
+        let entry = [SourceKind::Player.table_name(), slug.as_str()];
+        let written = allow_paths(&entry, added_rule.is_some());
         return Ok(AllowAndShowResult {
             id: format!("player:{slug}"),
             key: slug,
             added_rule,
             message,
-            undo: undo::record(&before, &after, &[]),
+            undo: undo::record(&before, &after, &written),
         });
     }
 
@@ -917,16 +923,25 @@ pub fn allow_and_show_player(input: &str) -> Result<AllowAndShowResult, String> 
             Some(r) => format!("Allowed ({r}) and enabled {slug}."),
             None => done_word(true, &slug),
         };
+        let entry = [SourceKind::Website.table_name(), slug.as_str()];
+        let written = allow_paths(&entry, added_rule.is_some());
         return Ok(AllowAndShowResult {
             id: format!("web:{slug}"),
             key: slug,
             added_rule,
             message,
-            undo: undo::record(&before, &after, &[]),
+            undo: undo::record(&before, &after, &written),
         });
     }
 
     Err(format!("Could not find player or website '{target_id}'."))
+}
+
+/// What `allow_and_show` wrote, so undo can tell whether it was changed since.
+fn allow_paths(entry: &[&str], added_rule: bool) -> Vec<Vec<String>> {
+    let entry = entry.iter().map(|k| k.to_string()).collect();
+    let rule = added_rule.then(|| vec!["allowed_players".to_string()]);
+    std::iter::once(entry).chain(rule).collect()
 }
 
 pub fn add_source(

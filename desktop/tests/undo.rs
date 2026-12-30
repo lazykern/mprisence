@@ -158,6 +158,53 @@ fn undo_gives_back_the_file_whatever_the_service_did_in_between() {
         assert_eq!(text(), allowing, "{on}");
     }
 
+    // What was changed again by hand is newer than what undo holds.
+    for on in [false, true] {
+        service.set(conn, on);
+        let refused = |token: String, back: &[Change], from: &str, to: &str| {
+            let changed = text().replace(from, to);
+            std::fs::write(&config, &changed).unwrap();
+            let error = store::undo(Some(conn), &config, &token, back).unwrap_err();
+            assert!(error.contains("changed in config.toml"), "{on}: {error}");
+            assert_eq!(text(), changed, "{on}");
+        };
+
+        let path = key("player.mine.name");
+        let back = [Change::set(&path, "Mine")];
+        for (change, from, to) in [
+            (Change::set(&path, "New"), "\"New\"", "\"Hand\""),
+            (
+                Change::reset(&path),
+                "# header\n",
+                "# header\nname = \"Hand\"\n",
+            ),
+        ] {
+            std::fs::write(&config, SEED).unwrap();
+            let token = store::write(Some(conn), &config, &[change])
+                .unwrap()
+                .expect("a token");
+            refused(token, &back, from, to);
+        }
+
+        std::fs::write(&config, SEED).unwrap();
+        let back = [Change::reset(&key("player.mine.name"))];
+        let token = store::remove_source(Some(conn), false, "mine")
+            .unwrap()
+            .expect("a token");
+        refused(
+            token,
+            &back,
+            "# my site",
+            "[player.mine]\nname = \"Hand\"\n# my site",
+        );
+
+        std::fs::write(&config, allowing).unwrap();
+        let back = [Change::reset(&key("player.cmus.ignore"))];
+        let allowed = store::allow_and_show(Some(conn), "player:cmus").unwrap();
+        let token = allowed.undo.expect("a token");
+        refused(token, &back, "ignore = false", "ignore = true");
+    }
+
     // A restart between the two.
     std::fs::write(&config, SEED).unwrap();
     service.set(conn, true);

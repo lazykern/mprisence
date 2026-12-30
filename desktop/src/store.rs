@@ -159,7 +159,8 @@ pub fn write(
     })
 }
 
-/// Takes back the write `token` came from. `changes` set the old values if the file has moved on.
+/// Takes back the write `token` came from. `changes` set the old values if the file has moved on,
+/// unless what the write touched was changed again, which is an error.
 pub fn undo(
     conn: Option<&Connection>,
     config: &Path,

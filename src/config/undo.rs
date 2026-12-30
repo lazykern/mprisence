@@ -224,6 +224,7 @@ fn rebuild(current: &str, edits: &[Edit]) -> String {
 
 /// Takes back the write `token` came from. An unchanged file gets its earlier bytes. A changed one
 /// keeps its changes: what was removed goes back with its own text, and `changes` set the old values.
+/// Nothing is written when a key or entry the write touched was changed since.
 pub fn undo(cfg_path: &Path, token: &str, changes: &[(Vec<String>, String)]) -> Result<(), String> {
     let undo: Undo =
         serde_json::from_str(token).map_err(|_| "This could not be undone.".to_string())?;
@@ -246,9 +247,10 @@ pub fn undo(cfg_path: &Path, token: &str, changes: &[(Vec<String>, String)]) -> 
         }
         // What was changed again since the write is newer than what undo holds.
         if let Some(table) = parse(current) {
-            let newer = undo.written.iter().find(|(path, was)| {
-                changes.iter().any(|(changed, _)| changed == path) && held(&table, path) != *was
-            });
+            let newer = undo
+                .written
+                .iter()
+                .find(|(path, was)| held(&table, path) != *was);
             if let Some((path, _)) = newer {
                 return Err(format!(
                     "This could not be undone, because {} changed in config.toml since.",
