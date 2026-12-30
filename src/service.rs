@@ -341,6 +341,15 @@ pub fn runs_without_a_name() -> bool {
     autostart::systemd_active() == Some(true) || !old_daemons().is_empty()
 }
 
+fn start_timeout_error(older_running: bool) -> String {
+    if older_running {
+        "An older mprisence is installed. Update it to 1.12.0 or newer, then start it again."
+            .to_string()
+    } else {
+        "mprisence did not start in time".to_string()
+    }
+}
+
 pub fn start() -> Result<String, String> {
     let mut st = autostart::status();
     if daemon_pid().is_none() && !settled_old_daemons().is_empty() {
@@ -380,7 +389,7 @@ pub fn start() -> Result<String, String> {
         thread::sleep(POLL_STEP);
     }
 
-    Err("mprisence did not start in time".to_string())
+    Err(start_timeout_error(!old_daemons().is_empty()))
 }
 
 pub fn stop() -> Result<String, String> {
