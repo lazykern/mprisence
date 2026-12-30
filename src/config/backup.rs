@@ -176,7 +176,7 @@ fn write_bytes_atomic(
         drop(file);
 
         if validate {
-            super::load_config_from_file(&tmp)
+            super::load_candidate_config(&tmp)
                 .map_err(|e| format!("Default config failed validation: {e}"))?;
         }
         if let Some(perms) = perms {
