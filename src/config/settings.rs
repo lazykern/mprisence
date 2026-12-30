@@ -5,14 +5,19 @@ use serde_json::{Map, Value};
 use toml_edit::{Array, DocumentMut, Item, Table, TableLike};
 
 use crate::{
+    config::Problem,
     config::{
         config_error_with_line,
-        edit::{edit_config_atomic, load_config_fresh, replace_value_keeping_decor},
+        edit::{
+            self, edit_config_atomic, fold_single_pattern, load_config_fresh,
+            remove_keeping_comments, replace_value_keeping_decor, Removal,
+        },
         load_config_from_file, load_default_config,
         schema::{
             validate_pattern, Config, PlayerConfigLayer, WebPlayerConfigLayer,
             MIN_ARTWORK_TIMEOUT_MS,
         },
+        undo,
     },
     template,
     utils::normalize_player_identity,
@@ -66,10 +71,10 @@ fn read_user_toml(path: &Path) -> Result<toml::Value, String> {
     }
     let text =
         std::fs::read_to_string(path).map_err(|e| format!("Could not read config.toml: {e}"))?;
-    toml::from_str(&text).map_err(|e| format!("config.toml has a syntax error: {e}"))
+    toml::from_str(&text).map_err(|e| Problem::syntax(&text, e.message(), e.span()).file_message())
 }
 
-fn user_has_path(user: &toml::Value, path: &[String]) -> bool {
+pub(crate) fn user_has_path(user: &toml::Value, path: &[String]) -> bool {
     let mut cur = user;
     for (idx, seg) in path.iter().enumerate() {
         let Some(table) = cur.as_table() else {
@@ -91,6 +96,63 @@ fn user_has_path(user: &toml::Value, path: &[String]) -> bool {
         }
     }
     true
+}
+
+/// A `match_patterns` path. It and `match_pattern` are one setting.
+fn is_pattern_list(path: &[String]) -> bool {
+    matches!(path, [section, _, field]
+        if matches!(section.as_str(), "player" | "web_player") && field == "match_patterns")
+}
+
+fn single_pattern(path: &[String]) -> Vec<String> {
+    [&path[..2], &["match_pattern".to_string()]].concat()
+}
+
+fn both_patterns(entry: &Map<String, Value>) -> Value {
+    let single = entry.get("match_pattern").and_then(Value::as_str);
+    let list = entry.get("match_patterns").and_then(Value::as_array);
+    let mut patterns: Vec<&str> = Vec::new();
+    for pattern in single
+        .into_iter()
+        .chain(list.into_iter().flatten().filter_map(Value::as_str))
+    {
+        if !pattern.is_empty() && !patterns.contains(&pattern) {
+            patterns.push(pattern);
+        }
+    }
+    patterns.into()
+}
+
+/// Takes `path` out of `value`, with every table that leaves empty.
+pub(crate) fn remove_empty(value: &mut toml::Value, path: &[String]) {
+    fn walk(value: &mut toml::Value, path: &[String], idx: usize) {
+        let Some(table) = value.as_table_mut() else {
+            return;
+        };
+        let map_key = idx == 1 && matches!(path[0].as_str(), "player" | "web_player");
+        let found: Vec<String> = table
+            .keys()
+            .filter(|k| {
+                **k == path[idx]
+                    || map_key
+                        && normalize_player_identity(k) == normalize_player_identity(&path[idx])
+            })
+            .cloned()
+            .collect();
+        for key in found {
+            if idx + 1 < path.len() {
+                let Some(child) = table.get_mut(&key) else {
+                    continue;
+                };
+                walk(child, path, idx + 1);
+                if child.as_table().is_some_and(|t| !t.is_empty()) {
+                    continue;
+                }
+            }
+            table.remove(&key);
+        }
+    }
+    walk(value, path, 0);
 }
 
 fn collect_global_entries(
@@ -160,15 +222,25 @@ fn collect_map_entries<T: Serialize + Default>(
         fields.sort();
         for field in fields {
             let path = vec![section.to_string(), key.clone(), field.clone()];
-            let ev = eff_map.get(field).cloned().unwrap_or(Value::Null);
+            let own_list = is_pattern_list(&path)
+                && (user_has_path(user, &path) || user_has_path(user, &single_pattern(&path)));
+            let ev = if own_list {
+                both_patterns(eff_map)
+            } else {
+                eff_map.get(field).cloned().unwrap_or(Value::Null)
+            };
             let dv = def_map.get(field).cloned().unwrap_or(Value::Null);
             let res_field = resolved_val
                 .as_ref()
+                .filter(|_| !own_list)
                 .and_then(|v| v.as_object())
                 .and_then(|m| m.get(field))
                 .cloned()
                 .unwrap_or_else(|| ev.clone());
             push_entry(path, ev, dv, Some(res_field), user, out);
+            if let Some(entry) = out.last_mut().filter(|_| own_list) {
+                entry.modified = true;
+            }
         }
     }
 }
@@ -530,10 +602,7 @@ fn friendly_config_error(path: &[String], raw: String) -> String {
     if is_secret_path(path) {
         return format!("Could not update '{joined}'.");
     }
-    if raw.contains("Figment error")
-        || raw.contains("invalid type")
-        || raw.contains("unknown variant")
-    {
+    if raw.starts_with(edit::REJECTED) {
         let hint = match path.last().map(String::as_str) {
             Some("default") if path.first().map(String::as_str) == Some("activity_type") => {
                 "must be listening, watching, playing, or competing"
@@ -601,55 +670,34 @@ fn resolve_map_key_like(table: &dyn TableLike, idx: usize, path: &[String]) -> S
     }
 }
 
-fn file_header_comment(doc: &DocumentMut) -> Option<String> {
-    let raw = doc.to_string();
-    let end = raw.find("\n\n")? + 2;
-    let head = &raw[..end];
-    (head.contains('#')
-        && head
-            .lines()
-            .all(|l| l.trim().is_empty() || l.trim_start().starts_with('#')))
-    .then(|| head.to_string())
+pub(crate) fn keys_in(doc: &DocumentMut, path: &[String]) -> Vec<String> {
+    let mut table: Option<&dyn TableLike> = Some(doc.as_table());
+    let mut keys = Vec::with_capacity(path.len());
+    for idx in 0..path.len() {
+        let key = table.map_or_else(|| path[idx].clone(), |t| resolve_map_key_like(t, idx, path));
+        table = table.and_then(|t| t.get(&key)?.as_table_like());
+        keys.push(key);
+    }
+    keys
 }
 
-fn remove_path_and_prune(doc: &mut DocumentMut, path: &[String]) {
-    let header = file_header_comment(doc);
-    fn inner(table: &mut dyn TableLike, path: &[String], idx: usize) {
-        let key = resolve_map_key_like(table, idx, path);
-        if idx + 1 == path.len() {
-            table.remove(&key);
-            return;
-        }
-        let is_empty = match table.get_mut(&key).and_then(Item::as_table_like_mut) {
-            Some(child) => {
-                inner(child, path, idx + 1);
-                child.is_empty()
-            }
-            None => false,
-        };
-        if is_empty {
-            table.remove(&key);
-        }
-    }
-    inner(doc.as_table_mut(), path, 0);
-    if let Some(hdr) = header {
-        let rest = doc.to_string();
-        if !rest.contains(&hdr) {
-            if rest.trim().is_empty() {
-                doc.set_trailing(hdr);
-            } else if let Ok(rebuilt) = format!("{hdr}{rest}").parse::<DocumentMut>() {
-                *doc = rebuilt;
-            }
-        }
-    }
+fn remove_path_and_prune(doc: &mut DocumentMut, path: &[String]) -> Result<(), String> {
+    remove_keeping_comments(doc, &keys_in(doc, path), Removal::Setting).map(|_| ())
 }
 
-enum PreparedChange {
+fn reset_path(doc: &mut DocumentMut, path: &[String]) -> Result<(), String> {
+    if is_pattern_list(path) {
+        remove_path_and_prune(doc, &single_pattern(path))?;
+    }
+    remove_path_and_prune(doc, path)
+}
+
+pub(crate) enum PreparedChange {
     Set(Vec<String>, Item),
     Reset(Vec<String>),
 }
 
-fn prepare_setting(
+pub(crate) fn prepare_setting(
     path: &[String],
     value_json: &str,
     defaults: &Config,
@@ -669,13 +717,17 @@ fn prepare_setting(
     Ok(PreparedChange::Set(path.to_vec(), item))
 }
 
-fn apply_prepared_change(doc: &mut DocumentMut, change: PreparedChange) -> Result<(), String> {
+pub(crate) fn apply_prepared_change(
+    doc: &mut DocumentMut,
+    change: PreparedChange,
+) -> Result<(), String> {
     match change {
-        PreparedChange::Reset(path) => {
-            remove_path_and_prune(doc, &path);
-            Ok(())
-        }
+        PreparedChange::Reset(path) => reset_path(doc, &path),
         PreparedChange::Set(path, item) => {
+            if is_pattern_list(&path) {
+                let single = keys_in(doc, &single_pattern(&path));
+                fold_single_pattern(doc, &single)?;
+            }
             let mut table: &mut dyn TableLike = doc.as_table_mut();
             for (idx, _) in path[..path.len() - 1].iter().enumerate() {
                 let key = resolve_map_key_like(table, idx, &path);
@@ -705,23 +757,51 @@ fn apply_prepared_change(doc: &mut DocumentMut, change: PreparedChange) -> Resul
     }
 }
 
-pub fn set_setting(cfg_path: &Path, path: &[String], value_json: &str) -> Result<(), String> {
+/// The paths a change to `path` writes.
+pub(crate) fn touched(path: &[String]) -> Vec<Vec<String>> {
+    let mut paths = vec![path.to_vec()];
+    if is_pattern_list(path) {
+        paths.push(single_pattern(path));
+    }
+    paths
+}
+
+/// Returns what `undo::undo` needs to take the change back.
+fn recorded(
+    cfg_path: &Path,
+    paths: &[&[String]],
+    mutate: impl FnOnce(&mut DocumentMut) -> Result<(), String>,
+) -> Result<Option<String>, String> {
+    let (before, after) = edit_config_atomic(cfg_path, mutate)?;
+    let paths: Vec<Vec<String>> = paths.iter().flat_map(|path| touched(path)).collect();
+    Ok(undo::record(&before, &after, &paths))
+}
+
+pub fn set_setting(
+    cfg_path: &Path,
+    path: &[String],
+    value_json: &str,
+) -> Result<Option<String>, String> {
     let defaults = load_default_config().map_err(|e| e.to_string())?;
     let change = prepare_setting(path, value_json, &defaults)?;
-    edit_config_atomic(cfg_path, |doc| apply_prepared_change(doc, change))
+    recorded(cfg_path, &[path], |doc| apply_prepared_change(doc, change))
         .map_err(|e| friendly_config_error(path, e))
 }
 
-pub fn set_settings(cfg_path: &Path, changes: &[(Vec<String>, String)]) -> Result<(), String> {
+pub fn set_settings(
+    cfg_path: &Path,
+    changes: &[(Vec<String>, String)],
+) -> Result<Option<String>, String> {
     if changes.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let defaults = load_default_config().map_err(|e| e.to_string())?;
     let mut prepared = Vec::with_capacity(changes.len());
     for (path, value_json) in changes {
         prepared.push(prepare_setting(path, value_json, &defaults)?);
     }
-    edit_config_atomic(cfg_path, |doc| {
+    let paths: Vec<&[String]> = changes.iter().map(|(path, _)| path.as_slice()).collect();
+    recorded(cfg_path, &paths, |doc| {
         for change in prepared {
             apply_prepared_change(doc, change)?;
         }
@@ -730,7 +810,7 @@ pub fn set_settings(cfg_path: &Path, changes: &[(Vec<String>, String)]) -> Resul
     .map_err(|e| {
         if changes.len() == 1 {
             friendly_config_error(&changes[0].0, e)
-        } else if e.contains("Figment error") {
+        } else if e.starts_with(edit::REJECTED) {
             "One or more settings have invalid values.".to_string()
         } else {
             e
@@ -738,18 +818,16 @@ pub fn set_settings(cfg_path: &Path, changes: &[(Vec<String>, String)]) -> Resul
     })
 }
 
-pub fn reset_setting(cfg_path: &Path, path: &[String]) -> Result<(), String> {
+pub fn reset_setting(cfg_path: &Path, path: &[String]) -> Result<Option<String>, String> {
     let defaults = load_default_config().map_err(|e| e.to_string())?;
     validate_path(path, &defaults)?;
-    edit_config_atomic(cfg_path, |doc| {
-        remove_path_and_prune(doc, path);
-        Ok(())
-    })
+    recorded(cfg_path, &[path], |doc| reset_path(doc, path))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::tests::temp_config;
     use std::collections::HashSet;
 
     fn collect_leaf_paths(prefix: &mut Vec<String>, val: &Value, out: &mut HashSet<Vec<String>>) {
@@ -900,7 +978,257 @@ mod tests {
         remove_path_and_prune(
             &mut doc,
             &["cover".into(), "provider".into(), "provider".into()],
-        );
+        )
+        .unwrap();
         assert!(doc.to_string().contains("# keep this comment"), "{doc:?}");
+    }
+
+    fn path_of(dotted: &str) -> Vec<String> {
+        dotted.split('.').map(String::from).collect()
+    }
+
+    fn reset_text(text: &str, dotted: &str) -> String {
+        let (_dir, path) = temp_config(text);
+        reset_setting(&path, &path_of(dotted)).unwrap();
+        std::fs::read_to_string(&path).unwrap()
+    }
+
+    #[test]
+    fn reset_takes_only_the_line_of_its_key() {
+        for (before, key, after) in [
+            (
+                "# top\ninterval = 5 # mine\n# about events\nevent_driven = false # keep\n",
+                "interval",
+                "# top\n# about events\nevent_driven = false # keep\n",
+            ),
+            (
+                "interval = 5\n# above\nevent_driven = false # gone\n# below\n",
+                "event_driven",
+                "interval = 5\n# above\n# below\n",
+            ),
+            (
+                "interval = 5\n\n# the player\n[player.vlc] # header\n# inside\nignore = true\n# after\n\n[time]\nshow = false\n",
+                "player.vlc.ignore",
+                "interval = 5\n\n# the player\n# inside\n# after\n\n[time]\nshow = false\n",
+            ),
+            (
+                "[player.vlc]\n# one\nignore = true\n# two\nshow_icon = true\n",
+                "player.vlc.show_icon",
+                "[player.vlc]\n# one\nignore = true\n# two\n",
+            ),
+            (
+                "[player]\nvlc = { ignore = true, show_icon = true } # v\n",
+                "player.vlc.show_icon",
+                "[player]\nvlc = { ignore = true } # v\n",
+            ),
+            (
+                "[player]\n# v\nvlc = { ignore = true } # gone\n# end\n",
+                "player.vlc.ignore",
+                "# v\n# end\n",
+            ),
+            (
+                "# a\nplayer.vlc.ignore = true # b\n# c\n",
+                "player.vlc.ignore",
+                "# a\n# c\n",
+            ),
+            (
+                "[cover] # my covers\nartwork_timeout_ms = 900\n[cover.cache]\nttl_hours = 4\n",
+                "cover.artwork_timeout_ms",
+                "[cover] # my covers\n[cover.cache]\nttl_hours = 4\n",
+            ),
+        ] {
+            assert_eq!(reset_text(before, key), after, "{before:?} {key}");
+        }
+    }
+
+    #[test]
+    fn set_then_reset_gives_back_the_same_file() {
+        let files = [
+            "",
+            "# only a comment\n",
+            "# header\n\n# more\n",
+            "interval = 5 # mine\n",
+            "# top\n\ninterval = 5\n\n# about vlc\n[player.vlc] # v\nignore = true\n# trailing note\n",
+            "[cover.provider]\nprovider = [] # none\n\n# end\n",
+            "[player.mpv]\nignore = true\n\n",
+            "[cover]\nfile_names = [\"a\"]\n\n[cover.cache]\nttl_hours = 4\n",
+            "[player]\nvlc = { ignore = true } # v\nmpv = {ignore = true}\n",
+        ];
+        let changes = [
+            ("event_driven", "false"),
+            ("player.vlc.show_icon", "true"),
+            ("web_player.deezer.match_patterns", "[\"a.example\"]"),
+            ("cover.artwork_timeout_ms", "900"),
+            ("cover.provider.imgbb.expiration", "60"),
+        ];
+        for file in files {
+            for (key, value) in changes {
+                let (_dir, path) = temp_config(file);
+                set_setting(&path, &path_of(key), value).unwrap();
+                reset_setting(&path, &path_of(key)).unwrap();
+                assert_eq!(
+                    std::fs::read_to_string(&path).unwrap(),
+                    file,
+                    "{file:?} {key}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn removing_an_entry_keeps_the_lines_around_it() {
+        use crate::config::edit::{remove_source_entry, SourceKind};
+        for (before, after) in [
+            (
+                "interval = 5\n\n# about mine\n[player.mine] # h\n# inside\nignore = true # i\n# after mine\n\n[player.other]\n# o\nignore = true\n",
+                "interval = 5\n\n# about mine\n\n[player.other]\n# o\nignore = true\n",
+            ),
+            (
+                "interval = 5\n\n# about mine\n\n[player.mine]\n# o\nignore = true\n",
+                "interval = 5\n\n# about mine\n",
+            ),
+            (
+                "[player]\n[player.mine]\nignore = true\n[player.other]\nignore = true\n",
+                "[player]\n[player.other]\nignore = true\n",
+            ),
+            (
+                "[player.mine]\nignore = true\n# icon = \"x\"\n\n[time]\n",
+                "\n[time]\n",
+            ),
+            (
+                "[player.mine]\n# only\n# comments\n\n[time]\n",
+                "\n[time]\n",
+            ),
+            (
+                "[time]\n\n[player.mine]\nignore = true\n# last\n",
+                "[time]\n",
+            ),
+            (
+                "[player.mine]\nignore = true\n# about time\n[time]\n",
+                "# about time\n[time]\n",
+            ),
+            (
+                "[player.mine]\nignore = true\n# in\nextra.a = 1\n\n# next\n[time]\n",
+                "\n# next\n[time]\n",
+            ),
+            (
+                "[player]\n# keep\nmine.ignore = true\nother.ignore = true\n",
+                "[player]\n# keep\nother.ignore = true\n",
+            ),
+            (
+                "player = { mine = { ignore = true }, other = {} }\n",
+                "player = { other = {} }\n",
+            ),
+        ] {
+            let (_dir, path) = temp_config(before);
+            remove_source_entry(&path, SourceKind::Player, "mine").unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), after, "{before:?}");
+        }
+    }
+
+    #[test]
+    fn writing_the_list_takes_the_single_key_with_it() {
+        for table in ["web_player.deezer", "player.vlc"] {
+            let list = format!("{table}.match_patterns");
+            for (before, after) in [
+                (
+                    "match_pattern = \"own\" # mine\nname = \"N\"\n",
+                    "match_patterns = [] # mine\nname = \"N\"\n",
+                ),
+                (
+                    "match_pattern = \"own\" # mine\nmatch_patterns = [\"two\"] # list\n",
+                    "# mine\nmatch_patterns = [] # list\n",
+                ),
+                (
+                    "match_patterns = [\"two\"]\n# above\nmatch_pattern = \"own\"\n",
+                    "match_patterns = []\n# above\n",
+                ),
+            ] {
+                let (_dir, path) = temp_config(&format!("[{table}]\n{before}"));
+                set_setting(&path, &path_of(&list), "[]").unwrap();
+                assert_eq!(
+                    std::fs::read_to_string(&path).unwrap(),
+                    format!("[{table}]\n{after}"),
+                    "{before:?}"
+                );
+            }
+        }
+        let (_dir, path) = temp_config("[player]\nvlc = { match_pattern = \"own\" }\n");
+        let batch = [(path_of("player.vlc.match_patterns"), "[\"a\"]".to_string())];
+        set_settings(&path, &batch).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "[player]\nvlc = { match_patterns = [\"a\"] }\n"
+        );
+        for (before, after) in [
+            (
+                "[player]\nvlc.match_pattern = \"x\" # mine\n",
+                "[player]\nvlc.match_patterns = [\"y\"] # mine\n",
+            ),
+            (
+                "[player]\nvlc.match_pattern = \"x\" # mine\nvlc.match_patterns = []\n",
+                "[player]\n# mine\nvlc.match_patterns = [\"y\"]\n",
+            ),
+            (
+                "[player]\nvlc = { match_pattern = \"x\", match_patterns = [] }\n",
+                "[player]\nvlc = { match_patterns = [\"y\"] }\n",
+            ),
+            (
+                "[player.VLC]\n  match_pattern = \"x\" # mine\n  match_patterns = []\n",
+                "[player.VLC]\n  # mine\n  match_patterns = [\"y\"]\n",
+            ),
+        ] {
+            let (_dir, path) = temp_config(before);
+            set_setting(&path, &path_of("player.vlc.match_patterns"), "[\"y\"]").unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(text.replace("{match", "{ match"), after, "{before:?}");
+        }
+    }
+
+    #[test]
+    fn resetting_the_list_resets_both_keys() {
+        let both =
+            "[web_player.deezer]\nmatch_pattern = \"a\"\nmatch_patterns = [\"b\"]\nname = \"N\"\n";
+        assert_eq!(
+            reset_text(both, "web_player.deezer.match_patterns"),
+            "[web_player.deezer]\nname = \"N\"\n"
+        );
+        assert_eq!(
+            reset_text(both, "web_player.deezer.match_pattern"),
+            "[web_player.deezer]\nmatch_patterns = [\"b\"]\nname = \"N\"\n"
+        );
+        assert_eq!(
+            reset_text(
+                "[player.vlc]\nmatch_pattern = \"a\"\n",
+                "player.vlc.match_patterns"
+            ),
+            ""
+        );
+        let (_dir, path) =
+            temp_config("[player.vlc]\nmatch_pattern = \"a\"\nmatch_patterns = [\"b\"]\n");
+        let batch = [(path_of("player.vlc.match_patterns"), "null".to_string())];
+        set_settings(&path, &batch).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+    }
+
+    #[test]
+    fn the_list_counts_as_changed_when_either_key_is_set() {
+        for table in ["web_player.deezer", "player.vlc"] {
+            for (keys, value) in [
+                ("match_pattern = \"own\"", vec!["own"]),
+                (
+                    "match_pattern = \"a\"\nmatch_patterns = [\"a\", \"b\"]",
+                    vec!["a", "b"],
+                ),
+            ] {
+                let (_dir, path) = temp_config(&format!("[{table}]\n{keys}\n"));
+                let settings = get_settings(&path).unwrap().settings;
+                let list = path_of(&format!("{table}.match_patterns"));
+                let entry = settings.iter().find(|s| s.path == list).unwrap();
+                assert!(entry.modified, "{table} {keys}");
+                assert_eq!(entry.value, serde_json::json!(value), "{table} {keys}");
+                assert_eq!(entry.effective, Some(serde_json::json!(value)), "{table}");
+            }
+        }
     }
 }

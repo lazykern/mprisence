@@ -22,7 +22,7 @@ use crate::{
         backup::{self, RestoreUndo},
         config_error_with_line,
         edit::config_path,
-        load_config_from_file, settings, ConfigManager,
+        load_config_from_file, settings, undo, ConfigManager,
     },
     discord::DiscordActivityStatus,
     image_check, pattern_test,
@@ -34,8 +34,8 @@ use crate::{
 
 pub const OBJECT_PATH: &str = "/io/github/lazykern/mprisence";
 /// Session D-Bus interface for `mprisenced`.
-/// `Changed("players")` reports changes to the set of running players or their
-/// shown/hidden/blocked state; track titles are not covered by it.
+/// `Changed("players")` reports changes to the set of running players, their
+/// playback state or their shown/hidden/blocked state. Track titles are not covered.
 pub const INTERFACE_NAME: &str = "io.github.lazykern.mprisence1";
 
 #[derive(Debug, Clone, Serialize)]
@@ -57,17 +57,17 @@ pub struct ActivitySnapshot {
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct StateOutput {
-    format: u8,
-    version: &'static str,
-    config_path: String,
-    config_error: Option<String>,
-    config_error_line: Option<usize>,
-    config_writable: bool,
-    last_backup_path: Option<String>,
-    restore_undo_available: bool,
-    discord_connected: bool,
-    activities: Vec<ActivitySnapshot>,
+pub struct StateOutput {
+    pub format: u8,
+    pub version: &'static str,
+    pub config_path: String,
+    pub config_error: Option<String>,
+    pub config_error_line: Option<usize>,
+    pub config_writable: bool,
+    pub last_backup_path: Option<String>,
+    pub restore_undo_available: bool,
+    pub discord_connected: bool,
+    pub activities: Vec<ActivitySnapshot>,
 }
 
 struct SharedState {
@@ -83,6 +83,8 @@ struct SharedState {
     preview_contexts: HashMap<String, RenderContext>,
     preview_order: Vec<String>,
     seen_players: HashSet<String>,
+    /// Reasons by player bus name.
+    not_shown: HashMap<String, &'static str>,
 }
 
 enum PlayerOp {
@@ -95,6 +97,7 @@ enum WriteOp {
     SetSettings(Vec<(Vec<String>, String)>),
     ResetSetting(Vec<String>),
     RemoveEntry(String, String),
+    UndoWrite(String, Vec<(Vec<String>, String)>),
     BackupConfig,
     RestoreDefaults,
     UndoRestoreDefaults,
@@ -199,6 +202,23 @@ fn ok_json() -> String {
     r#"{"format":1,"ok":true}"#.to_string()
 }
 
+#[derive(Serialize)]
+struct WrittenReply {
+    format: u8,
+    ok: bool,
+    /// What `UndoWrite` takes. The service keeps no copy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    undo: Option<String>,
+}
+
+fn written_json(undo: Option<String>) -> Result<String, String> {
+    to_json(&WrittenReply {
+        format: 1,
+        ok: true,
+        undo,
+    })
+}
+
 fn to_json<T: Serialize>(value: &T) -> Result<String, String> {
     serde_json::to_string(value).map_err(|e| e.to_string())
 }
@@ -258,6 +278,8 @@ struct AllowAndShowReply {
     id: String,
     added_rule: Option<String>,
     message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    undo: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -301,9 +323,12 @@ impl DbusHandle {
         discord_connected: bool,
         published: Vec<PublishedActivity>,
         preview_contexts: Vec<RenderContext>,
+        not_shown: HashMap<String, &'static str>,
     ) {
-        let emit = {
+        let (emit, players_changed) = {
             let mut st = self.shared.lock();
+            let players_changed = st.not_shown != not_shown;
+            st.not_shown = not_shown;
             st.discord_connected = discord_connected;
             st.published = published;
             st.preview_contexts.clear();
@@ -317,13 +342,16 @@ impl DbusHandle {
             let sig = serde_json::to_string(&build_state_output(&st, false)).unwrap_or_default();
             if sig != st.last_state_sig {
                 st.last_state_sig = sig;
-                true
+                (true, players_changed)
             } else {
-                false
+                (false, players_changed)
             }
         };
         if emit {
             self.emit_changed("state");
+        }
+        if players_changed {
+            self.emit_changed("players");
         }
     }
 
@@ -429,6 +457,7 @@ pub fn start_server(conn: Arc<SyncConnection>, cfg_manager: Arc<ConfigManager>) 
         preview_contexts: HashMap::new(),
         preview_order: Vec::new(),
         seen_players: HashSet::new(),
+        not_shown: HashMap::new(),
     };
     initial.last_state_sig =
         serde_json::to_string(&build_state_output(&initial, false)).unwrap_or_default();
@@ -457,6 +486,7 @@ pub fn start_server(conn: Arc<SyncConnection>, cfg_manager: Arc<ConfigManager>) 
                         }
                     };
                     let (entries, _) = discover_players(&cfg)?;
+                    let mut not_shown = HashMap::new();
                     let seen_snapshot = {
                         let mut st = shared_players.lock();
                         for entry in entries
@@ -464,19 +494,24 @@ pub fn start_server(conn: Arc<SyncConnection>, cfg_manager: Arc<ConfigManager>) 
                             .filter(|e| !e.is_duplicate && !e.is_suppressed)
                         {
                             let id = players::source_id_for_listed(&cfg, &entries, entry);
+                            if let Some(reason) = st.not_shown.get(&entry.player_bus_name) {
+                                not_shown.insert(id.clone(), *reason);
+                            }
                             st.seen_players.insert(id);
                         }
                         st.seen_players.clone()
                     };
                     match op {
                         PlayerOp::GetPlayers => {
+                            let mut items = players::list_players_with_builtins_and_seen(
+                                &cfg,
+                                &entries,
+                                Some(&seen_snapshot),
+                            );
+                            players::set_not_shown_reasons(&mut items, &not_shown);
                             let out = players::PlayersOutput {
                                 format: 1,
-                                players: players::list_players_with_builtins_and_seen(
-                                    &cfg,
-                                    &entries,
-                                    Some(&seen_snapshot),
-                                ),
+                                players: items,
                                 config_error,
                                 config_error_line,
                             };
@@ -501,16 +536,19 @@ pub fn start_server(conn: Arc<SyncConnection>, cfg_manager: Arc<ConfigManager>) 
             while let Ok((op, reply)) = writes_rx.recv() {
                 let res = match op {
                     WriteOp::SetSetting(path, value) => {
-                        settings::set_setting(&config_path(), &path, &value).map(|_| ok_json())
+                        settings::set_setting(&config_path(), &path, &value).and_then(written_json)
                     }
                     WriteOp::SetSettings(changes) => {
-                        settings::set_settings(&config_path(), &changes).map(|_| ok_json())
+                        settings::set_settings(&config_path(), &changes).and_then(written_json)
                     }
                     WriteOp::ResetSetting(path) => {
-                        settings::reset_setting(&config_path(), &path).map(|_| ok_json())
+                        settings::reset_setting(&config_path(), &path).and_then(written_json)
                     }
                     WriteOp::RemoveEntry(kind, key) => {
-                        players::remove_entry(&kind, &key).map(|_| ok_json())
+                        players::remove_entry(&kind, &key).and_then(written_json)
+                    }
+                    WriteOp::UndoWrite(token, changes) => {
+                        undo::undo(&config_path(), &token, &changes).map(|_| ok_json())
                     }
                     WriteOp::BackupConfig => backup::backup_config(&config_path()).and_then(|p| {
                         let backup_path = p.map(|x| x.display().to_string());
@@ -575,6 +613,7 @@ pub fn start_server(conn: Arc<SyncConnection>, cfg_manager: Arc<ConfigManager>) 
                                 id: r.id,
                                 added_rule: r.added_rule,
                                 message: r.message,
+                                undo: r.undo,
                             })
                         }),
                     WriteOp::AddPlayer(name, kind, target, icon, app_id) => match kind.as_str() {
@@ -699,6 +738,14 @@ pub fn start_server(conn: Arc<SyncConnection>, cfg_manager: Arc<ConfigManager>) 
             ("path",),
             (Vec<String>,),
             |(path,)| WriteOp::ResetSetting(path)
+        );
+        async_write_method!(
+            b,
+            writes_tx,
+            "UndoWrite",
+            ("token", "changes"),
+            (String, Vec<(Vec<String>, String)>),
+            |(token, changes)| WriteOp::UndoWrite(token, changes)
         );
         async_write_method!(b, writes_tx, "BackupConfig", (), (), |()| {
             WriteOp::BackupConfig

@@ -79,16 +79,31 @@ pub fn enable(method: Method, login_only: bool) -> Result<Status, Error> {
                 ));
             }
             prevent_conflicting_method(&before.desktop, "desktop-login")?;
+            if !login_only {
+                replace_old_daemon()?;
+            }
             enable_systemd(login_only)?;
         }
         Method::Desktop => {
             prevent_conflicting_method(&before.systemd, "systemd")?;
+            if !login_only {
+                replace_old_daemon()?;
+            }
             enable_desktop(login_only)?;
         }
         Method::Auto => unreachable!(),
     }
 
     Ok(status())
+}
+
+/// Starting now must not put a second service beside one without a bus name.
+fn replace_old_daemon() -> Result<(), Error> {
+    // An active unit's process is systemd's to stop, and the name's owner is not old.
+    if crate::service::daemon_pid().is_none() && systemd_active() != Some(true) {
+        crate::service::stop_old_daemons().map_err(autostart_error)?;
+    }
+    Ok(())
 }
 
 pub fn disable(login_only: bool) -> Result<Status, Error> {
@@ -127,6 +142,7 @@ pub fn restart() -> Result<Status, Error> {
             "the mprisence systemd user service is not installed",
         ));
     }
+    replace_old_daemon()?;
     checked_systemctl(&["restart", SERVICE_NAME])?;
     Ok(status())
 }

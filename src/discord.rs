@@ -11,6 +11,8 @@ use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
+use std::collections::VecDeque;
 use std::env;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(unix)]
@@ -19,14 +21,33 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 #[cfg(unix)]
 use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 use std::time::SystemTime;
 
 #[cfg(unix)]
 const MAX_IPC_FRAME_LEN: usize = 64 * 1024;
 #[cfg(unix)]
-const REPLY_READ_TIMEOUT: Duration = Duration::from_millis(250);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(unix)]
+const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(unix)]
 const MAX_REFUSAL_REASON_UTF16: usize = 200;
+/// Pause after each send that got no answer. The activity is given up on after
+/// the last one.
+#[cfg(unix)]
+const RETRY_PAUSES: [Duration; 3] = [
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+    Duration::from_secs(20),
+];
+/// Discord takes 5 updates in 20 seconds, so a retry leaves one of them free.
+#[cfg(unix)]
+const RATE_WINDOW: Duration = Duration::from_secs(20);
+#[cfg(unix)]
+const MAX_SENDS_BEFORE_RETRY: usize = 4;
+#[cfg(unix)]
+const MAX_SENDS_PER_WINDOW: usize = 5;
 
 /// Latest Discord response to `SET_ACTIVITY` on a player's IPC connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +64,22 @@ struct ReplyState {
     status: DiscordActivityStatus,
     last_logged_refusal: Option<String>,
     next_seq: u64,
+    delivery: Delivery,
+}
+
+/// What it takes to decide on a resend. It outlives a reconnection.
+#[cfg(unix)]
+#[derive(Debug, Default)]
+struct Delivery {
+    /// Sends within the rate window, oldest first.
+    sent: VecDeque<Instant>,
+    unanswered: bool,
+    /// When Discord closed the connection.
+    lost: Option<Instant>,
+    retries: usize,
+    retrying: bool,
+    /// When the last retry began, which may not have led to a send.
+    retried_at: Option<Instant>,
 }
 
 #[cfg(unix)]
@@ -53,6 +90,7 @@ impl Default for ReplyState {
             status: DiscordActivityStatus::Waiting,
             last_logged_refusal: None,
             next_seq: 1,
+            delivery: Delivery::default(),
         }
     }
 }
@@ -65,10 +103,71 @@ impl ReplyState {
         let nonce = format!("mprisence-{}-{seq}", std::process::id());
         self.latest_nonce = Some(nonce.clone());
         self.status = DiscordActivityStatus::Waiting;
+        self.record_send(Instant::now());
         nonce
     }
 
+    fn record_send(&mut self, now: Instant) {
+        let delivery = &mut self.delivery;
+        if !std::mem::take(&mut delivery.retrying) {
+            delivery.retries = 0;
+        }
+        delivery.unanswered = true;
+        delivery
+            .sent
+            .retain(|sent| now.duration_since(*sent) < RATE_WINDOW);
+        delivery.sent.push_back(now);
+    }
+
+    /// Whether the last activity should be sent again: Discord neither
+    /// accepted nor refused it, or closed the connection since.
+    fn retry_due(&self, now: Instant) -> bool {
+        self.retry_at().is_some_and(|at| now >= at)
+    }
+
+    fn retry_at(&self) -> Option<Instant> {
+        let delivery = &self.delivery;
+        if matches!(self.status, DiscordActivityStatus::Refused(_))
+            || !(delivery.unanswered || delivery.lost.is_some())
+        {
+            return None;
+        }
+        let pause = RETRY_PAUSES.get(delivery.retries)?;
+        let latest = delivery.sent.back().copied().max(delivery.retried_at)?;
+        [
+            Some(latest + *pause),
+            self.room_at(MAX_SENDS_BEFORE_RETRY),
+            delivery.lost,
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+    }
+
+    /// When fewer than `limit` sends will be left in the rate window.
+    fn room_at(&self, limit: usize) -> Option<Instant> {
+        let sent = &self.delivery.sent;
+        let index = sent.len().checked_sub(limit)?;
+        Some(sent[index] + RATE_WINDOW)
+    }
+
+    fn recent_sends(&self, now: Instant) -> usize {
+        self.delivery
+            .sent
+            .iter()
+            .filter(|sent| now.duration_since(**sent) < RATE_WINDOW)
+            .count()
+    }
+
+    fn start_retry(&mut self, now: Instant) {
+        self.delivery.retried_at = Some(now);
+        self.delivery.retries += 1;
+        self.delivery.retrying = true;
+    }
+
     fn clear_pending(&mut self) {
+        self.delivery.unanswered = false;
+        self.delivery.retrying = false;
         self.latest_nonce = None;
         self.status = DiscordActivityStatus::Waiting;
     }
@@ -85,6 +184,8 @@ impl ReplyState {
             Ok(()) => {
                 if nonce.is_some() && nonce.as_deref() == self.latest_nonce.as_deref() {
                     self.status = DiscordActivityStatus::Accepted;
+                    self.delivery.unanswered = false;
+                    self.delivery.retries = 0;
                     self.last_logged_refusal = None;
                 }
             }
@@ -97,6 +198,7 @@ impl ReplyState {
                     return false;
                 }
                 self.status = DiscordActivityStatus::Refused(reason.clone());
+                self.delivery.unanswered = false;
                 if self.last_logged_refusal.as_deref() != Some(reason.as_str()) {
                     warn!("Discord refused activity update: {}", reason);
                     self.last_logged_refusal = Some(reason);
@@ -172,56 +274,17 @@ fn parse_activity_reply(payload: &Value) -> Option<(Option<String>, Result<(), S
 }
 
 #[cfg(unix)]
-fn read_exact_stoppable(
-    stream: &mut UnixStream,
-    buf: &mut [u8],
-    stop: &AtomicBool,
-) -> std::io::Result<bool> {
-    let mut offset = 0;
-    while offset < buf.len() {
-        if stop.load(Ordering::Acquire) {
-            return Ok(false);
-        }
-        match stream.read(&mut buf[offset..]) {
-            Ok(0) => return Ok(false),
-            Ok(n) => offset += n,
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::WouldBlock
-                        | std::io::ErrorKind::TimedOut
-                        | std::io::ErrorKind::Interrupted
-                ) =>
-            {
-                continue;
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(true)
-}
-
-#[cfg(unix)]
 fn spawn_reply_reader(
     mut stream: UnixStream,
-    stop: Arc<AtomicBool>,
     reply_state: Arc<Mutex<ReplyState>>,
     status_notify: Option<Arc<tokio::sync::Notify>>,
-) -> Option<JoinHandle<()>> {
-    if let Err(err) = stream.set_read_timeout(Some(REPLY_READ_TIMEOUT)) {
-        debug!("Failed to set read timeout on Discord IPC socket: {}", err);
-        return None;
-    }
-    Some(thread::spawn(move || {
+) -> JoinHandle<()> {
+    thread::spawn(move || {
         let mut header = [0u8; 8];
-        while !stop.load(Ordering::Acquire) {
-            match read_exact_stoppable(&mut stream, &mut header, &stop) {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(err) => {
-                    debug!("Discord IPC reply reader stopped: {}", err);
-                    break;
-                }
+        loop {
+            if let Err(err) = stream.read_exact(&mut header) {
+                debug!("Discord IPC reply reader stopped: {}", err);
+                break;
             }
             let opcode = u32::from_le_bytes(header[0..4].try_into().unwrap());
             let length = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
@@ -233,16 +296,12 @@ fn spawn_reply_reader(
                 break;
             }
             let mut body = vec![0u8; length];
-            match read_exact_stoppable(&mut stream, &mut body, &stop) {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(err) => {
-                    debug!(
-                        "Discord IPC reply reader stopped while reading body: {}",
-                        err
-                    );
-                    break;
-                }
+            if let Err(err) = stream.read_exact(&mut body) {
+                debug!(
+                    "Discord IPC reply reader stopped while reading body: {}",
+                    err
+                );
+                break;
             }
             if opcode == 2 {
                 debug!("Discord IPC sent close frame");
@@ -268,7 +327,17 @@ fn spawn_reply_reader(
                 Err(err) => debug!("Ignoring malformed Discord IPC reply: {}", err),
             }
         }
-    }))
+        // `stop_reader` takes this back when the end was our own doing.
+        if let Ok(mut state) = reply_state.lock() {
+            state.delivery.lost = Some(Instant::now());
+            if state.status == DiscordActivityStatus::Accepted {
+                state.status = DiscordActivityStatus::Waiting;
+            }
+        }
+        if let Some(notify) = &status_notify {
+            notify.notify_one();
+        }
+    })
 }
 
 static DISCORD_CONNECTION_ERROR_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -365,8 +434,7 @@ pub struct DiscordClient {
     search_dirs: Option<Vec<PathBuf>>,
     reply_state: Arc<Mutex<ReplyState>>,
     status_notify: Option<Arc<tokio::sync::Notify>>,
-    reader_stop: Option<Arc<AtomicBool>>,
-    reader_handle: Option<JoinHandle<()>>,
+    reader: Option<(UnixStream, JoinHandle<()>)>,
 }
 
 #[cfg(unix)]
@@ -379,8 +447,7 @@ impl DiscordClient {
             search_dirs: None,
             reply_state: Arc::new(Mutex::new(ReplyState::default())),
             status_notify: None,
-            reader_stop: None,
-            reader_handle: None,
+            reader: None,
         }
     }
 
@@ -397,8 +464,7 @@ impl DiscordClient {
             search_dirs: Some(search_dirs),
             reply_state: Arc::new(Mutex::new(ReplyState::default())),
             status_notify: None,
-            reader_stop: None,
-            reader_handle: None,
+            reader: None,
         }
     }
 
@@ -430,6 +496,40 @@ impl DiscordClient {
         self.send(payload, 1)
     }
 
+    pub fn connection_lost(&self) -> bool {
+        self.reply_state
+            .lock()
+            .is_ok_and(|state| state.delivery.lost.is_some())
+    }
+
+    /// Whether one more update stays within Discord's rate limit.
+    pub fn may_send(&self) -> bool {
+        self.reply_state
+            .lock()
+            .is_ok_and(|state| state.recent_sends(Instant::now()) < MAX_SENDS_PER_WINDOW)
+    }
+
+    pub fn retry_due(&self) -> bool {
+        self.reply_state
+            .lock()
+            .is_ok_and(|state| state.retry_due(Instant::now()))
+    }
+
+    pub fn retry_at(&self) -> Option<Instant> {
+        self.reply_state.lock().ok()?.retry_at()
+    }
+
+    pub fn send_room_at(&self) -> Option<Instant> {
+        self.reply_state.lock().ok()?.room_at(MAX_SENDS_PER_WINDOW)
+    }
+
+    /// Counts the next send as a resend of the last one.
+    pub fn start_retry(&mut self) {
+        if let Ok(mut state) = self.reply_state.lock() {
+            state.start_retry(Instant::now());
+        }
+    }
+
     pub fn clear_pending(&mut self) {
         if let Ok(mut state) = self.reply_state.lock() {
             state.clear_pending();
@@ -442,11 +542,12 @@ impl DiscordClient {
     }
 
     fn stop_reader(&mut self) {
-        if let Some(stop) = self.reader_stop.take() {
-            stop.store(true, Ordering::Release);
-        }
-        if let Some(handle) = self.reader_handle.take() {
-            drop(handle);
+        if let Some((socket, handle)) = self.reader.take() {
+            let _ = socket.shutdown(Shutdown::Both);
+            let _ = handle.join();
+            if let Ok(mut state) = self.reply_state.lock() {
+                state.delivery.lost = None;
+            }
         }
     }
 
@@ -455,19 +556,16 @@ impl DiscordClient {
         let Some(socket) = self.socket.as_ref() else {
             return;
         };
-        let Ok(read_stream) = socket.try_clone() else {
+        let (Ok(read_stream), Ok(stop_handle)) = (socket.try_clone(), socket.try_clone()) else {
             debug!("Failed to clone Discord IPC socket for reply reader");
             return;
         };
-        let stop = Arc::new(AtomicBool::new(false));
         let handle = spawn_reply_reader(
             read_stream,
-            stop.clone(),
             self.reply_state.clone(),
             self.status_notify.clone(),
         );
-        self.reader_stop = Some(stop);
-        self.reader_handle = handle;
+        self.reader = Some((stop_handle, handle));
     }
 
     fn candidate_dirs(&self) -> Vec<PathBuf> {
@@ -501,14 +599,24 @@ impl DiscordClient {
             match UnixStream::connect(&pipe) {
                 Ok(socket) => {
                     debug!("find_pipe: found pipe at {}", pipe.display());
+                    if let Err(err) = socket
+                        .set_write_timeout(Some(WRITE_TIMEOUT))
+                        .and_then(|_| socket.set_read_timeout(Some(HANDSHAKE_TIMEOUT)))
+                    {
+                        debug!("Failed to set Discord IPC socket timeouts: {}", err);
+                    }
                     self.socket = Some(socket);
                     self.connected_socket = Some((pipe, modified));
-                    if !do_handshake {
-                        self.start_reader();
-                        return Ok(());
-                    }
-                    match self.send_handshake() {
+                    let greeted = if do_handshake {
+                        self.send_handshake()
+                    } else {
+                        Ok(())
+                    };
+                    match greeted {
                         Ok(()) => {
+                            if let Some(socket) = &self.socket {
+                                let _ = socket.set_read_timeout(None);
+                            }
                             self.start_reader();
                             return Ok(());
                         }
@@ -572,7 +680,6 @@ impl DiscordIpc for DiscordClient {
     }
 
     fn close(&mut self) -> Result<(), IpcError> {
-        self.stop_reader();
         if let Ok(mut state) = self.reply_state.lock() {
             state.reset();
         }
@@ -580,12 +687,16 @@ impl DiscordIpc for DiscordClient {
             let _ = self.send(serde_json::json!({}), 2);
         }
         self.connected_socket = None;
-        if let Some(mut socket) = self.socket.take() {
-            let flush_result = socket.flush().map_err(IpcError::FlushError);
-            let _ = socket.shutdown(Shutdown::Both);
-            flush_result?;
-        }
-        Ok(())
+        let flushed = match self.socket.take() {
+            Some(mut socket) => {
+                let flushed = socket.flush().map_err(IpcError::FlushError);
+                let _ = socket.shutdown(Shutdown::Both);
+                flushed
+            }
+            None => Ok(()),
+        };
+        self.stop_reader();
+        flushed
     }
 }
 
@@ -611,6 +722,28 @@ impl DiscordClient {
     ) -> Result<(), discord_rich_presence::error::Error> {
         discord_rich_presence::DiscordIpc::set_activity(&mut self.0, activity)
     }
+
+    pub fn connection_lost(&self) -> bool {
+        false
+    }
+
+    pub fn may_send(&self) -> bool {
+        true
+    }
+
+    pub fn retry_at(&self) -> Option<std::time::Instant> {
+        None
+    }
+
+    pub fn send_room_at(&self) -> Option<std::time::Instant> {
+        None
+    }
+
+    pub fn retry_due(&self) -> bool {
+        false
+    }
+
+    pub fn start_retry(&mut self) {}
 
     pub fn clear_pending(&mut self) {}
 
@@ -941,6 +1074,139 @@ mod unix_client_tests {
         fn drop(&mut self) {
             self.shutdown();
         }
+    }
+
+    fn after(start: Instant, seconds: u64) -> Instant {
+        start + Duration::from_secs(seconds)
+    }
+
+    #[test]
+    fn an_unanswered_activity_is_resent_with_growing_pauses_then_dropped() {
+        let start = Instant::now();
+        let mut state = ReplyState::default();
+        assert!(!state.retry_due(start), "nothing sent yet");
+        state.record_send(start);
+        assert!(!state.retry_due(after(start, 4)));
+        let mut at = 0;
+        for pause in [5, 10, 20] {
+            at += pause;
+            assert!(!state.retry_due(after(start, at - 1)), "{at}");
+            assert!(state.retry_due(after(start, at)), "{at}");
+            state.start_retry(after(start, at));
+            state.record_send(after(start, at));
+        }
+        assert!(!state.retry_due(after(start, 600)));
+        state.record_send(after(start, 600));
+        assert!(
+            state.retry_due(after(start, 605)),
+            "a new activity starts over"
+        );
+    }
+
+    #[test]
+    fn a_retry_leaves_room_under_the_rate_limit() {
+        let start = Instant::now();
+        let mut state = ReplyState::default();
+        for second in 0..4 {
+            state.record_send(after(start, second));
+        }
+        assert!(!state.retry_due(after(start, 9)));
+        assert_eq!(state.recent_sends(after(start, 9)), 4);
+        assert_eq!(state.recent_sends(after(start, 21)), 2);
+        assert!(state.retry_due(after(start, 20)));
+    }
+
+    #[test]
+    fn answered_refused_and_cleared_activities_are_not_resent() {
+        let start = Instant::now();
+        for end in [
+            |s: &mut ReplyState, n: String| {
+                s.record_reply(Some(n), Ok(()));
+            },
+            |s: &mut ReplyState, n: String| {
+                s.record_reply(Some(n), Err("no".to_string()));
+                s.delivery.lost = Some(Instant::now());
+            },
+            |s: &mut ReplyState, _| s.clear_pending(),
+        ] {
+            let mut state = ReplyState::default();
+            let nonce = state.begin_activity();
+            end(&mut state, nonce);
+            assert!(!state.retry_due(after(start, 60)));
+        }
+    }
+
+    #[test]
+    fn a_closed_socket_is_noticed_and_only_then() {
+        let dir = TempDir::new("closed-by-discord");
+        let listener = UnixListener::bind(dir.path().join("discord-ipc-0")).unwrap();
+        let (close, closing) = std::sync::mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut header = [0u8; 8];
+                stream.read_exact(&mut header).unwrap();
+                let len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+                stream.read_exact(&mut vec![0u8; len]).unwrap();
+                stream.write_all(&1u32.to_le_bytes()).unwrap();
+                stream.write_all(&2u32.to_le_bytes()).unwrap();
+                stream.write_all(b"{}").unwrap();
+                let _ = closing.recv();
+            }
+        });
+
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let mut client =
+            DiscordClient::with_search_dirs("test-app", vec![dir.path().to_path_buf()]);
+        client.set_status_notify(notify);
+        client.connect().unwrap();
+        assert!(!client.connection_lost());
+        close.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !client.connection_lost() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(client.connection_lost());
+
+        client.reconnect().unwrap();
+        assert!(!client.connection_lost());
+        client.close().unwrap();
+        assert!(!client.connection_lost(), "closing it ourselves is no loss");
+        close.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn close_returns_while_discord_stays_silent_and_open() {
+        let dir = TempDir::new("silent-open");
+        let listener = UnixListener::bind(dir.path().join("discord-ipc-0")).unwrap();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut header = [0u8; 8];
+            stream.read_exact(&mut header).unwrap();
+            let len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+            stream.read_exact(&mut vec![0u8; len]).unwrap();
+            stream.write_all(&1u32.to_le_bytes()).unwrap();
+            stream.write_all(&2u32.to_le_bytes()).unwrap();
+            stream.write_all(b"{}").unwrap();
+            let _ = held.recv();
+        });
+
+        let mut client =
+            DiscordClient::with_search_dirs("test-app", vec![dir.path().to_path_buf()]);
+        client.connect().unwrap();
+        let (done, closed) = std::sync::mpsc::channel();
+        let closer = thread::spawn(move || {
+            client.close().unwrap();
+            done.send(client).unwrap();
+        });
+        let client = closed.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(client.reader.is_none());
+
+        closer.join().unwrap();
+        release.send(()).unwrap();
+        server.join().unwrap();
     }
 
     #[test]

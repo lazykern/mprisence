@@ -6,7 +6,7 @@ use log::trace;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
@@ -17,39 +17,32 @@ pub mod backup;
 pub mod edit;
 mod error;
 pub mod schema;
+#[cfg(test)]
+mod secrets_tests;
 pub mod settings;
+pub mod undo;
 
-pub use error::ConfigError;
+pub use error::{ConfigError, Problem};
 pub use schema::Config;
 
+/// The message and line for a file that did not load. Neither holds text from the file.
 pub fn config_error_with_line(path: &Path, err: &ConfigError) -> (String, Option<usize>) {
-    let raw = err.to_string();
-    let contents = std::fs::read_to_string(path).ok();
-    if let Some(text) = contents.as_deref() {
-        if let Err(toml_err) = toml::from_str::<toml::Value>(text) {
-            let line = toml_err.span().map(|s| {
-                text[..s.start.min(text.len())]
-                    .bytes()
-                    .filter(|&b| b == b'\n')
-                    .count()
-                    + 1
-            });
-            let msg = match line {
-                Some(l) => format!(
-                    "config.toml has a syntax error on line {l}: {}",
-                    toml_err.message()
-                ),
-                None => format!("config.toml has a syntax error: {}", toml_err.message()),
-            };
-            return (msg, line);
-        }
-        if let ConfigError::Figment(fig_err) = err {
-            if let Some(line) = find_line_for_figment_path(text, &fig_err.path) {
-                return (raw, Some(line));
-            }
-        }
+    let problem = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| syntax_problem(&text))
+        .or_else(|| match err {
+            ConfigError::Invalid(problem) => Some(problem.clone()),
+            _ => None,
+        });
+    match problem {
+        Some(problem) => (problem.file_message(), problem.line),
+        None => (err.to_string(), None),
     }
-    (raw, None)
+}
+
+fn syntax_problem(text: &str) -> Option<Problem> {
+    let err = toml::from_str::<toml::Table>(text).err()?;
+    Some(Problem::syntax(text, err.message(), err.span()))
 }
 
 fn find_line_for_figment_path(text: &str, path: &[String]) -> Option<usize> {
@@ -362,6 +355,29 @@ impl ConfigManager {
         Ok(())
     }
 
+    /// The error for a file that loads but that the service cannot apply.
+    pub fn apply_error(&self, reason: &str) -> (String, Option<usize>) {
+        let templates = self.template_config();
+        let lines = [
+            ("details", &templates.details),
+            ("state", &templates.state),
+            ("large_text", &templates.large_text),
+            ("small_text", &templates.small_text),
+        ];
+        for (key, source) in lines {
+            if let Err(why) = crate::template::validate_template(source) {
+                let path = ["template".to_string(), key.to_string()];
+                let line = std::fs::read_to_string(&self.path)
+                    .ok()
+                    .and_then(|text| find_line_for_figment_path(&text, &path));
+                // The reason can name what the line holds, so only the position goes on.
+                let at = why.split(':').next().unwrap_or("syntax error");
+                return (format!("config.toml has a mistake in {key}, {at}"), line);
+            }
+        }
+        (reason.to_string(), None)
+    }
+
     pub fn last_error(&self) -> Option<(String, Option<usize>)> {
         self.last_error.read().ok().and_then(|g| g.clone())
     }
@@ -577,7 +593,7 @@ pub(crate) fn load_default_config() -> Result<Config, ConfigError> {
         )))
         .extract()
         .map_err(ConfigError::from)?;
-    enforce_artwork_timeout_floor(&mut cfg);
+    enforce_artwork_timeout_floor(&mut cfg, log::Level::Debug);
     cfg.bundled_player = cfg.player.clone();
     cfg.bundled_web_player = cfg.web_player.clone();
     cfg.rebuild_merged_player();
@@ -586,9 +602,25 @@ pub(crate) fn load_default_config() -> Result<Config, ConfigError> {
     Ok(cfg)
 }
 
-pub(crate) fn load_config_from_file(path: &Path) -> Result<Config, ConfigError> {
-    log::info!("Loading configuration from {}", path.display());
+/// The service rereads the file to answer requests, so what a load has to say
+/// is said once for each content.
+fn is_new_content(text: Option<&str>) -> bool {
+    static SEEN: Mutex<Option<Option<String>>> = Mutex::new(None);
+    let now = Some(text.map(str::to_string));
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::replace(&mut *seen, now.clone()) != now
+}
 
+pub fn load_config_from_file(path: &Path) -> Result<Config, ConfigError> {
+    load_config(path, false)
+}
+
+/// Checks a file about to replace the settings file, which is not one yet.
+fn load_candidate_config(path: &Path) -> Result<Config, ConfigError> {
+    load_config(path, true)
+}
+
+fn load_config(path: &Path, quiet: bool) -> Result<Config, ConfigError> {
     let default_provider = Figment::new().merge(Toml::string(include_str!(
         "../../config/config.default.toml"
     )));
@@ -598,18 +630,39 @@ pub(crate) fn load_config_from_file(path: &Path) -> Result<Config, ConfigError> 
         .map_err(ConfigError::from)?;
     let mut figment = default_provider;
     let mut legacy_template_detail_override = None;
+    let user_text = path
+        .exists()
+        .then(|| std::fs::read_to_string(path))
+        .transpose()?;
+    let first_time = !quiet && is_new_content(user_text.as_deref());
+    if first_time {
+        log::info!("Loading configuration from {}", path.display());
+    }
 
-    if path.exists() {
-        warn_deprecated_template_config(path);
-        warn_deprecated_player_matching(path, &bundled.player);
+    if let Some(text) = user_text.as_deref() {
+        if let Some(problem) = syntax_problem(text) {
+            return Err(ConfigError::Invalid(problem));
+        }
         legacy_template_detail_override = read_legacy_template_detail_override(path);
         log::debug!("Merging user config from {}", path.display());
         let user_config = Figment::new().merge(Toml::file(path));
         figment = figment.merge(user_config);
     }
 
-    let mut config: Config = figment.extract().map_err(ConfigError::from)?;
-    enforce_artwork_timeout_floor(&mut config);
+    let mut config: Config = figment
+        .extract()
+        .map_err(|e| ConfigError::Invalid(Problem::figment(&e, user_text.as_deref())))?;
+    let level = if first_time {
+        log::Level::Warn
+    } else {
+        log::Level::Debug
+    };
+    enforce_artwork_timeout_floor(&mut config, level);
+    // These name what the file holds, so only a file that loads gets them.
+    if first_time && path.exists() {
+        warn_deprecated_template_config(path);
+        warn_deprecated_player_matching(path, &bundled.player);
+    }
     if let Some(legacy_details) = legacy_template_detail_override {
         config.template.details = legacy_details;
     }
@@ -620,7 +673,7 @@ pub(crate) fn load_config_from_file(path: &Path) -> Result<Config, ConfigError> 
     config.user_web_player = load_user_web_player_configs(path)?;
     config.rebuild_merged_player();
     config.rebuild_merged_web_player();
-    config.precompile_patterns();
+    config.compile_patterns(level);
     Ok(config)
 }
 
@@ -633,7 +686,7 @@ pub(crate) fn parse_config_str(user_toml: &str) -> Result<Config, ConfigError> {
         )))
         .merge(Toml::string(user_toml));
     let mut config: Config = figment.extract().map_err(ConfigError::from)?;
-    enforce_artwork_timeout_floor(&mut config);
+    enforce_artwork_timeout_floor(&mut config, log::Level::Warn);
     config.bundled_player = config.player.clone();
     config.bundled_web_player = config.web_player.clone();
     config.rebuild_merged_player();
@@ -642,23 +695,26 @@ pub(crate) fn parse_config_str(user_toml: &str) -> Result<Config, ConfigError> {
     Ok(config)
 }
 
-fn enforce_artwork_timeout_floor(config: &mut Config) {
+fn enforce_artwork_timeout_floor(config: &mut Config, level: log::Level) {
     if config.interval == 0 {
-        log::warn!(
+        log::log!(
+            level,
             "interval = 0 is invalid; using {} ms",
             schema::DEFAULT_INTERVAL
         );
         config.interval = schema::DEFAULT_INTERVAL;
     }
     if config.fallback_poll_interval == 0 {
-        log::warn!(
+        log::log!(
+            level,
             "fallback_poll_interval = 0 is invalid; using {} ms",
             schema::DEFAULT_FALLBACK_POLL_INTERVAL
         );
         config.fallback_poll_interval = schema::DEFAULT_FALLBACK_POLL_INTERVAL;
     }
     if config.cover.artwork_timeout_ms < schema::MIN_ARTWORK_TIMEOUT_MS {
-        log::warn!(
+        log::log!(
+            level,
             "cover.artwork_timeout_ms = {} is below the {} ms minimum; using {}",
             config.cover.artwork_timeout_ms,
             schema::MIN_ARTWORK_TIMEOUT_MS,
@@ -843,24 +899,49 @@ fn collect_user_player_patterns(path: &Path) -> Result<HashSet<String>, ConfigEr
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    fn temp_config_dir() -> PathBuf {
+    pub(crate) struct TempDir(PathBuf);
+
+    impl std::ops::Deref for TempDir {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A config.toml holding `text`, in a folder of its own.
+    pub(crate) fn temp_config(text: &str) -> (TempDir, PathBuf) {
+        let dir = temp_config_dir();
+        let path = dir.join("config.toml");
+        fs::write(&path, text).unwrap();
+        (dir, path)
+    }
+
+    fn temp_config_dir() -> TempDir {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("time went backwards")
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "mprisence-config-test-{}-{}",
-            std::process::id(),
-            unique
+            "mprisence-config-test-{}-{unique}-{n}",
+            std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("failed to create temp config dir");
-        dir
+        TempDir(dir)
     }
 
     #[test]
@@ -892,8 +973,6 @@ mod tests {
             manager.get_player_config("default", "default").show_icon,
             "reload should pick up the updated config content"
         );
-
-        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
@@ -908,8 +987,6 @@ mod tests {
         );
         assert!(!config.cover.provider.catbox.use_litter);
         assert_eq!(config.cover.provider.catbox.litter_hours, 24);
-
-        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
@@ -974,8 +1051,6 @@ ttl_hours = 72
         let resolution = config.resolve_player_config("VLC Media Player", "vlc");
         assert_eq!(resolution.matches.last().unwrap().config_key, "vlc");
         assert!(!resolution.matches.last().unwrap().legacy);
-
-        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
@@ -993,8 +1068,6 @@ ttl_hours = 72
         assert_eq!(resolved.app_id, "1124968989538402334");
         assert_eq!(resolved.name.as_deref(), Some("VLC Media Player"));
         assert!(resolved.show_icon);
-
-        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
@@ -1165,8 +1238,6 @@ ignore = true
 
         let config = load_config_from_file(&config_path).expect("config should load");
         assert_eq!(config.template.details.as_ref(), "legacy override");
-
-        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
@@ -1182,8 +1253,6 @@ ignore = true
 
         let config = load_config_from_file(&config_path).expect("config should load");
         assert_eq!(config.template.details.as_ref(), "new override");
-
-        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
@@ -1211,8 +1280,6 @@ icon = "user-icon"
         assert_eq!(resolved.app_id, "USER_APP");
         assert_eq!(resolved.icon, "user-icon");
         assert!(resolved.allow_streaming);
-
-        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
@@ -1251,6 +1318,90 @@ icon = "user-icon"
         ] {
             let resolved = config.get_player_config_with_url("firefox", "firefox", Some(url));
             assert_eq!(resolved.ignore, expect_ignore, "url {url}");
+        }
+    }
+
+    fn load_user(user: &str) -> (TempDir, PathBuf, Config) {
+        let (dir, path) = temp_config(user);
+        let config = load_config_from_file(&path).unwrap();
+        (dir, path, config)
+    }
+
+    fn site(config: &Config, url: &str) -> Option<String> {
+        config.matched_web_player_for_url(Some(url)).map(|m| m.0)
+    }
+
+    #[test]
+    fn a_user_address_replaces_the_bundled_one() {
+        for (key, url) in [
+            ("youtube_music", "https://music.youtube.com/watch"),
+            ("apple_music", "https://music.apple.com/album"),
+            ("bandcamp", "https://bandcamp.com/track"),
+            ("deezer", "https://deezer.com/track"),
+            ("soundcloud", "https://soundcloud.com/a"),
+        ] {
+            for field in [
+                "match_patterns = [\"own.example\"]",
+                "match_pattern = \"own.example\"",
+            ] {
+                let (_, _, config) = load_user(&format!("[web_player.{key}]\n{field}\n"));
+                assert_eq!(site(&config, "https://own.example/x").as_deref(), Some(key));
+                assert_ne!(site(&config, url).as_deref(), Some(key), "{key} {field}");
+                assert_eq!(
+                    config.effective_web_player_configs()[key].match_patterns,
+                    ["own.example"]
+                );
+            }
+            let (_dir, path, config) =
+                load_user(&format!("[web_player.{key}]\nmatch_patterns = []\n"));
+            assert_ne!(site(&config, url).as_deref(), Some(key), "{key} []");
+            assert!(config.effective_web_player_configs()[key]
+                .match_patterns
+                .is_empty());
+            let settings = crate::config::settings::get_settings(&path)
+                .unwrap()
+                .settings;
+            let entry = settings
+                .iter()
+                .find(|s| s.path == ["web_player", key, "match_patterns"])
+                .unwrap();
+            assert!(entry.modified);
+            assert_eq!(entry.effective, Some(serde_json::json!([])));
+        }
+    }
+
+    #[test]
+    fn an_empty_player_list_matches_nothing() {
+        let (_, _, config) =
+            load_user("[player.vlc]\nmatch_patterns = []\n[player.mine]\nname = \"M\"\n");
+        assert!(config.effective_player_patterns()["vlc"].is_empty());
+        for (identity, bus) in [("vlc", "vlc"), ("VLC media player", "vlc")] {
+            let matches = config.resolve_player_config(identity, bus).matches;
+            assert!(
+                matches.iter().all(|m| m.config_key != "vlc"),
+                "{identity} {bus}"
+            );
+        }
+        assert_eq!(config.effective_player_patterns()["mine"], ["mine"]);
+        assert_eq!(
+            config.resolve_player_config("mine", "mine").matches[0].config_key,
+            "mine"
+        );
+    }
+
+    #[test]
+    fn player_patterns_replace_too_and_add_up_within_one_layer() {
+        let (_, _, config) = load_user("[player.vlc]\nmatch_pattern = \"own_vlc\"\n");
+        assert_eq!(config.effective_player_patterns()["vlc"], ["own_vlc"]);
+
+        for user in [
+            "[web_player.deezer]\nmatch_pattern = \"a.example\"\nmatch_patterns = [\"b.example\"]\n",
+            "[web_player.Deezer]\nmatch_pattern = \"a.example\"\n[web_player.deezer]\nmatch_patterns = [\"b.example\"]\n",
+        ] {
+            let (_, _, config) = load_user(user);
+            for url in ["https://a.example/", "https://b.example/"] {
+                assert_eq!(site(&config, url).as_deref(), Some("deezer"), "{user}");
+            }
         }
     }
 }

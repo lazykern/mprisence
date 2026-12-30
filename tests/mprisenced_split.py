@@ -22,6 +22,9 @@ PROPERTIES = "org.freedesktop.DBus.Properties"
 PLAYER = "org.mpris.MediaPlayer2.Player"
 ROOT = "org.mpris.MediaPlayer2"
 _GLIB_ML = None
+# A closed connection still has messages queued on the GLib loop, and dbus-python
+# crashes if its Python object is gone when they are dispatched.
+_CLOSED_PLAYERS = []
 
 
 def _run_on_glib(fn):
@@ -80,6 +83,7 @@ class FakePlayer(dbus.service.Object):
             self.conn.close()
 
         _run_on_glib(teardown)
+        _CLOSED_PLAYERS.append(self)
 
     @dbus.service.method(PROPERTIES, in_signature="ss", out_signature="v")
     def Get(self, interface, name):
@@ -323,6 +327,51 @@ def test_exec_and_lookup(cli_bin, daemon_bin):
         assert rb.returncode != 0 and "mprisenced" in rb.stderr, rb.stderr
 
 
+def test_only_one_service_runs(cli_bin, daemon_bin):
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        for sub in ("cfg", "rt", "cache", "fake_bin"):
+            (root / sub).mkdir(mode=0o700)
+        make_no_systemctl(root / "fake_bin")
+        env = dict(
+            os.environ,
+            PATH=f"{root / 'fake_bin'}:/usr/bin:/bin",
+            XDG_CONFIG_HOME=str(root / "cfg"),
+            XDG_RUNTIME_DIR=str(root / "rt"),
+            XDG_CACHE_HOME=str(root / "cache"),
+        )
+        # Stands in for 1.11.1: that name, no arguments and no bus name.
+        old = root / "mprisence"
+        old.symlink_to(shutil.which("cat"))
+        started = []
+
+        def start(exe, **more):
+            started.append(subprocess.Popen([str(exe)], env=env, **more))
+            return started[-1]
+
+        try:
+            old_proc = start(old, stdin=subprocess.PIPE)
+            time.sleep(2.5)
+            first = start(daemon_bin)
+            assert old_proc.wait(timeout=10) == -signal.SIGTERM
+            assert start(daemon_bin).wait(timeout=10) == 0, "a second service must stop"
+            assert start(cli_bin).wait(timeout=10) == 0, "also when started as mprisence"
+            assert first.poll() is None, "the first service must keep running"
+
+            # One that is on its way out makes room for the next.
+            last = start(daemon_bin)
+            time.sleep(0.5)
+            first.send_signal(signal.SIGTERM)
+            first.wait(timeout=5)
+            time.sleep(3)
+            assert last.poll() is None, "the next service must take over"
+        finally:
+            for proc in started:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+
+
 def test_autostart_migration(cli_bin, daemon_bin):
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
@@ -439,6 +488,8 @@ def main():
     try:
         test_exec_and_lookup(cli_bin, daemon_bin)
         print("PASS: exec, symlink, PATH, missing, self-symlink, mprisenced flags")
+        test_only_one_service_runs(cli_bin, daemon_bin)
+        print("PASS: replaces an older service and never runs twice")
         test_autostart_migration(cli_bin, daemon_bin)
         print("PASS: autostart managed/legacy/hand-edited migration")
         test_web_host_stays_in_mprisence(cli_bin)

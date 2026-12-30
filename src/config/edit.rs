@@ -1,12 +1,14 @@
+use crate::config::undo;
 use crate::utils::normalize_player_identity;
 use std::{
     collections::HashSet,
     fs::{self, File, OpenOptions, TryLockError},
     io::Write,
+    ops::Range,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use toml_edit::{Array, DocumentMut, Item, Table, TableLike};
+use toml_edit::{Array, DocumentMut, Item, Key, Table, TableLike};
 use url::Url;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,13 +18,16 @@ pub enum SourceKind {
 }
 
 impl SourceKind {
-    fn table_name(self) -> &'static str {
+    pub(crate) fn table_name(self) -> &'static str {
         match self {
             SourceKind::Player => "player",
             SourceKind::Website => "web_player",
         }
     }
 }
+
+/// How an error starts when the change itself is what the config cannot take.
+pub(crate) const REJECTED: &str = "Updated config.toml failed validation";
 
 pub fn config_path() -> PathBuf {
     dirs::config_dir()
@@ -71,6 +76,7 @@ pub fn set_source_ignore(
         }
         Ok(())
     })
+    .map(|_| ())
 }
 
 pub fn add_source_entry(
@@ -121,7 +127,8 @@ pub fn add_source_entry_with_details(
             bundled_keys,
         )?;
         Ok(())
-    })?;
+    })
+    .map(|_| ())?;
     Ok(chosen)
 }
 
@@ -166,12 +173,13 @@ pub fn insert_source_entry(
     Ok(slug)
 }
 
+/// Returns the name of the entry it changed.
 pub fn allow_and_show_entry(
     doc: &mut DocumentMut,
     kind: SourceKind,
     entry_key: &str,
     allowed_rule: Option<&str>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     if let Some(rule) = allowed_rule {
         let mut arr = match doc.get("allowed_players").and_then(Item::as_array) {
             Some(existing) => existing.clone(),
@@ -193,15 +201,15 @@ pub fn allow_and_show_entry(
         .iter()
         .find(|(k, _)| normalize_player_identity(k) == normalize_player_identity(entry_key))
         .map(|(k, _)| k.to_string());
-    let key = existing_key.as_deref().unwrap_or(entry_key);
-    let entry = ensure_table_like_mut(section, key)?;
+    let key = existing_key.unwrap_or_else(|| entry_key.to_string());
+    let entry = ensure_table_like_mut(section, &key)?;
     let item = toml_edit::value(false);
     if let Some(existing) = entry.get_mut("ignore") {
         replace_value_keeping_decor(existing, item);
     } else {
         entry.insert("ignore", item);
     }
-    Ok(())
+    Ok(key)
 }
 
 pub fn slugify_key(name: &str, existing: &HashSet<String>, kind: SourceKind) -> String {
@@ -298,30 +306,300 @@ fn ensure_table_like_mut<'a>(
         .ok_or_else(|| format!("Entry '{key}' in config.toml is not a table."))
 }
 
-pub fn remove_source_entry(path: &Path, kind: SourceKind, key: &str) -> Result<(), String> {
+/// Returns what `undo::undo` needs to put the entry back.
+pub fn remove_source_entry(
+    path: &Path,
+    kind: SourceKind,
+    key: &str,
+) -> Result<Option<String>, String> {
     let target_norm = normalize_player_identity(key);
-    edit_config_atomic(path, |doc| {
-        if let Some(section) = doc.get_mut(kind.table_name()).and_then(Item::as_table_mut) {
+    let mut removed = vec![kind.table_name().to_string(), target_norm.clone()];
+    let (before, after) = edit_config_atomic(path, |doc| {
+        if let Some(section) = doc.get(kind.table_name()).and_then(Item::as_table_like) {
             let existing_key = section
                 .iter()
                 .find(|(k, _)| normalize_player_identity(k) == target_norm)
                 .map(|(k, _)| k.to_string());
             if let Some(existing_key) = existing_key {
-                section.remove(&existing_key);
-            }
-            if section.is_empty() {
-                doc.as_table_mut().remove(kind.table_name());
+                removed[1] = existing_key;
+                let target = removed.clone();
+                remove_keeping_comments(doc, &target, Removal::Entry)?;
             }
         }
         Ok(())
+    })?;
+    Ok(undo::record(&before, &after, &[removed]))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Removal {
+    /// A reset takes the lines of the keys and table headers, and nothing else.
+    Setting,
+    /// A removed entry also takes the comments inside it.
+    Entry,
+    /// An emptied table loses its header line only.
+    Header,
+}
+
+/// Removes `path` and any table it leaves empty by cutting their lines out of the text, so
+/// every other line stays as the user wrote it.
+pub(crate) fn remove_keeping_comments(
+    doc: &mut DocumentMut,
+    path: &[String],
+    removal: Removal,
+) -> Result<String, String> {
+    let taken = cut(doc, path, removal)?;
+    if taken.is_empty() {
+        return Ok(taken);
+    }
+    for depth in (1..path.len()).rev() {
+        let parent = &path[..depth];
+        let Some(item) = lookup(doc.as_item(), parent) else {
+            continue;
+        };
+        let Some(table) = item.as_table_like() else {
+            break;
+        };
+        // A header over nothing but subtables is what setting a key in an implicit table adds.
+        let bare = removal == Removal::Setting
+            && depth + 1 == path.len()
+            && item
+                .as_table()
+                .is_some_and(|t| !t.is_dotted() && !has_comment(t))
+            && table
+                .iter()
+                .all(|(_, child)| child.as_table().is_some_and(|t| !t.is_dotted()));
+        if !table.is_empty() && !bare {
+            break;
+        }
+        cut(doc, parent, Removal::Header)?;
+    }
+    Ok(taken)
+}
+
+fn has_comment(table: &Table) -> bool {
+    table
+        .decor()
+        .suffix()
+        .and_then(|suffix| suffix.as_str())
+        .is_some_and(|suffix| suffix.contains('#'))
+}
+
+fn lookup<'a>(root: &'a Item, path: &[String]) -> Option<&'a Item> {
+    path.iter()
+        .try_fold(root, |item, key| item.as_table_like()?.get(key))
+}
+
+/// The table at `parents`, and whether an inline table is on the way there.
+fn descend<'a>(
+    mut table: &'a dyn TableLike,
+    parents: &[String],
+) -> Option<(&'a dyn TableLike, bool)> {
+    let mut inline = false;
+    for key in parents {
+        let item = table.get(key)?;
+        inline |= item.is_inline_table();
+        table = item.as_table_like()?;
+    }
+    Some((table, inline))
+}
+
+/// Takes `match_pattern` out of a table whose `match_patterns` is about to be written: the key
+/// is renamed when it is alone, and otherwise dropped. Its comments stay either way.
+pub(crate) fn fold_single_pattern(doc: &mut DocumentMut, path: &[String]) -> Result<(), String> {
+    let text = doc.to_string();
+    let parsed = toml_edit::Document::parse(text.as_str()).map_err(|e| syntax_error(&text, e))?;
+    let (name, parents) = path.split_last().ok_or("Empty setting path.")?;
+    let Some((table, inline)) = descend(parsed.as_table(), parents) else {
+        return Ok(());
+    };
+    let Some((key, item)) = table.get_key_value(name) else {
+        return Ok(());
+    };
+    let (Some(key), Some(value)) = (key.span(), item.span()) else {
+        return Ok(());
+    };
+    let mut rest = text.clone();
+    if !table.contains_key("match_patterns") {
+        rest.replace_range(key, "match_patterns");
+    } else {
+        let after = &text[value.end..line_end(&text, value.end)];
+        if inline || !after.trim_start().starts_with('#') {
+            return remove_keeping_comments(doc, path, Removal::Setting).map(|_| ());
+        }
+        let line = line_start(&text, key.start);
+        let indent = text[line..].len() - text[line..].trim_start().len();
+        let comment = value.end + after.len() - after.trim_start().len();
+        rest.replace_range(line + indent..comment, "");
+    }
+    *doc = rest
+        .parse()
+        .map_err(|e: toml_edit::TomlError| syntax_error(&rest, e))?;
+    Ok(())
+}
+
+/// Cuts one item, without looking at its parents, and returns the cut text. A table that still
+/// has subtables keeps them when only its own header is meant.
+fn cut(doc: &mut DocumentMut, path: &[String], removal: Removal) -> Result<String, String> {
+    let text = doc.to_string();
+    let parsed = toml_edit::Document::parse(text.as_str()).map_err(|e| syntax_error(&text, e))?;
+    let (name, parents) = path.split_last().ok_or("Empty setting path.")?;
+    let Some((table, inline)) = descend(parsed.as_table(), parents) else {
+        return Ok(String::new());
+    };
+    let Some((key, item)) = table.get_key_value(name) else {
+        return Ok(String::new());
+    };
+    let mut lines = Vec::new();
+    if inline {
+        lines.extend(inline_span(table, name));
+    } else if let Some(table) = item.as_table().filter(|_| removal == Removal::Header) {
+        header_lines(&text, table, &mut lines);
+    } else {
+        item_lines(&text, key, item, removal, &mut lines);
+    }
+    if lines.is_empty() {
+        return Ok(String::new());
+    }
+    lines.sort_by_key(|range| range.start);
+    let taken = lines.iter().map(|range| &text[range.clone()]).collect();
+    let mut rest = text.clone();
+    for range in lines.into_iter().rev() {
+        rest.replace_range(range, "");
+    }
+    *doc = rest
+        .parse()
+        .map_err(|e: toml_edit::TomlError| syntax_error(&rest, e))?;
+    Ok(taken)
+}
+
+fn line_start(text: &str, at: usize) -> usize {
+    text[..at].rfind('\n').map_or(0, |i| i + 1)
+}
+
+fn line_end(text: &str, at: usize) -> usize {
+    text[at..].find('\n').map_or(text.len(), |i| at + i + 1)
+}
+
+/// The end of the comments that close an entry. Comments that run into the next header
+/// belong to that one.
+fn past_comments(text: &str, from: usize) -> usize {
+    let mut end = from;
+    for line in text[from..].split_inclusive('\n') {
+        match line.trim_start().chars().next() {
+            Some('#') => end += line.len(),
+            Some('[') => return from,
+            _ => break,
+        }
+    }
+    end
+}
+
+/// The header line of a table, with the blank line that set it apart.
+fn header_lines(text: &str, table: &Table, lines: &mut Vec<Range<usize>>) {
+    if table.is_implicit() || table.is_dotted() {
+        return;
+    }
+    let Some(span) = table.span() else {
+        return;
+    };
+    let mut start = line_start(text, span.start);
+    if start > 0 {
+        let previous = line_start(text, start - 1);
+        if text[previous..start].trim().is_empty() {
+            start = previous;
+        }
+    }
+    lines.push(start..line_end(text, span.start));
+}
+
+fn item_lines(text: &str, key: &Key, item: &Item, removal: Removal, lines: &mut Vec<Range<usize>>) {
+    if let Some(table) = item.as_table() {
+        let first = lines.len();
+        header_lines(text, table, lines);
+        let mut own_end = None;
+        for (name, child) in table.iter() {
+            let Some((key, _)) = table.get_key_value(name) else {
+                continue;
+            };
+            let before = lines.len();
+            item_lines(text, key, child, removal, lines);
+            if child.is_value() || child.as_table().is_some_and(Table::is_dotted) {
+                own_end = own_end.max(lines[before..].iter().map(|range| range.end).max());
+            }
+        }
+        // One range from the header to its last own key takes the comments between them.
+        if removal == Removal::Entry && !table.is_dotted() && !table.is_implicit() {
+            if let Some(header) = lines.get(first).cloned() {
+                let end = past_comments(text, own_end.unwrap_or(header.end));
+                lines[first] = header.start..end;
+                let mut index = 0;
+                lines.retain(|range| {
+                    index += 1;
+                    index <= first + 1 || range.start < header.end || range.end > end
+                });
+            }
+        }
+    } else if let (Some(key), Some(value)) = (key.span(), item.span()) {
+        lines.push(line_start(text, key.start)..line_end(text, value.end));
+    }
+}
+
+/// A key of an inline table with the comma that joins it to its neighbour.
+fn inline_span(table: &dyn TableLike, name: &str) -> Option<Range<usize>> {
+    let spans: Vec<(&str, Range<usize>)> = table
+        .iter()
+        .filter_map(|(key, value)| {
+            let start = table.key(key)?.span()?.start;
+            Some((key, start..value.span()?.end))
+        })
+        .collect();
+    let at = spans.iter().position(|(key, _)| *key == name)?;
+    let own = &spans[at].1;
+    Some(match (at.checked_sub(1), spans.get(at + 1)) {
+        (Some(previous), _) => spans[previous].1.end..own.end,
+        (None, Some((_, next))) => own.start..next.start,
+        (None, None) => own.clone(),
     })
 }
 
+/// Returns the file as it was and as it is now.
 pub fn edit_config_atomic(
     path: &Path,
     mutate: impl FnOnce(&mut DocumentMut) -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<(String, String), String> {
+    edit_config_atomic_inner(path, |content| edit_document(content, mutate), |_| {})
+}
+
+/// Like `edit_config_atomic`, for an edit that writes the text itself.
+pub(crate) fn edit_text_atomic(
+    path: &Path,
+    mutate: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<(String, String), String> {
     edit_config_atomic_inner(path, mutate, |_| {})
+}
+
+/// `toml_edit` writes plain `\n` and no byte order mark, so both are put back.
+pub(crate) fn edit_document(
+    content: &str,
+    mutate: impl FnOnce(&mut DocumentMut) -> Result<(), String>,
+) -> Result<String, String> {
+    let mut doc = content
+        .parse::<DocumentMut>()
+        .map_err(|e| syntax_error(content, e))?;
+    mutate(&mut doc)?;
+    let mut text = doc.to_string();
+    if content.contains("\r\n") {
+        text = text.replace("\r\n", "\n").replace('\n', "\r\n");
+    }
+    if content.starts_with('\u{feff}') {
+        text.insert(0, '\u{feff}');
+    }
+    Ok(text)
+}
+
+pub(crate) fn syntax_error(content: &str, e: toml_edit::TomlError) -> String {
+    super::Problem::syntax(content, e.message(), e.span()).file_message()
 }
 
 pub(crate) fn acquire_config_lock(target: &Path) -> Result<Option<File>, String> {
@@ -361,9 +639,9 @@ pub(crate) fn acquire_config_lock(target: &Path) -> Result<Option<File>, String>
 
 fn edit_config_atomic_inner(
     path: &Path,
-    mutate: impl FnOnce(&mut DocumentMut) -> Result<(), String>,
+    mutate: impl FnOnce(&str) -> Result<String, String>,
     on_open: impl FnOnce(&Path),
-) -> Result<(), String> {
+) -> Result<(String, String), String> {
     let target = if fs::symlink_metadata(path).is_ok() {
         fs::canonicalize(path).map_err(|e| format!("Could not resolve config.toml link: {e}"))?
     } else {
@@ -372,37 +650,24 @@ fn edit_config_atomic_inner(
 
     let _lock = acquire_config_lock(&target)?;
 
-    let (mut doc, perms) = if target.exists() {
+    let (content, perms) = if target.exists() {
         let meta = fs::metadata(&target).map_err(|e| format!("Could not read config.toml: {e}"))?;
         if meta.permissions().readonly() {
             return Err("config.toml is read-only and cannot be changed.".to_string());
         }
         let content =
             fs::read_to_string(&target).map_err(|e| format!("Could not read config.toml: {e}"))?;
-        let doc = content.parse::<DocumentMut>().map_err(|e| {
-            let line = e.span().map(|s| {
-                content[..s.start.min(content.len())]
-                    .bytes()
-                    .filter(|&b| b == b'\n')
-                    .count()
-                    + 1
-            });
-            match line {
-                Some(l) => format!(
-                    "config.toml has a syntax error on line {l}: {}",
-                    e.message()
-                ),
-                None => format!("config.toml has a syntax error: {e}"),
-            }
-        })?;
+        content
+            .parse::<DocumentMut>()
+            .map_err(|e| syntax_error(&content, e))?;
         super::load_config_from_file(&target)
             .map_err(|e| format!("config.toml is broken and cannot be changed: {e}"))?;
-        (doc, Some(meta.permissions()))
+        (content, Some(meta.permissions()))
     } else {
-        (DocumentMut::new(), None)
+        (String::new(), None)
     };
 
-    mutate(&mut doc)?;
+    let written = mutate(&content)?;
 
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     if !parent.exists() {
@@ -437,14 +702,13 @@ fn edit_config_atomic_inner(
             .open(&tmp)
             .map_err(|e| format!("Could not write config.toml (is the folder read-only?): {e}"))?;
         on_open(&tmp);
-        file.write_all(doc.to_string().as_bytes())
+        file.write_all(written.as_bytes())
             .map_err(|e| format!("Could not write config.toml: {e}"))?;
         file.sync_all()
             .map_err(|e| format!("Could not flush config.toml: {e}"))?;
         drop(file);
 
-        super::load_config_from_file(&tmp)
-            .map_err(|e| format!("Updated config.toml failed validation: {e}"))?;
+        super::load_candidate_config(&tmp).map_err(|e| format!("{REJECTED}: {e}"))?;
         if let Some(perms) = perms {
             fs::set_permissions(&tmp, perms)
                 .map_err(|e| format!("Could not keep config.toml permissions: {e}"))?;
@@ -455,7 +719,7 @@ fn edit_config_atomic_inner(
     if write_res.is_err() {
         let _ = fs::remove_file(&tmp);
     }
-    write_res
+    write_res.map(|()| (content, written))
 }
 
 #[cfg(test)]
@@ -581,9 +845,11 @@ mod tests {
         let mut seen_new = None;
         edit_config_atomic_inner(
             &new_cfg,
-            |doc| {
-                doc["interval"] = toml_edit::value(2000);
-                Ok(())
+            |text| {
+                edit_document(text, |doc| {
+                    doc["interval"] = toml_edit::value(2000);
+                    Ok(())
+                })
             },
             |tmp| seen_new = Some(fs::metadata(tmp).unwrap().permissions().mode() & 0o777),
         )
@@ -598,9 +864,11 @@ mod tests {
         let mut seen_existing = None;
         edit_config_atomic_inner(
             &new_cfg,
-            |doc| {
-                doc["interval"] = toml_edit::value(3000);
-                Ok(())
+            |text| {
+                edit_document(text, |doc| {
+                    doc["interval"] = toml_edit::value(3000);
+                    Ok(())
+                })
             },
             |tmp| seen_existing = Some(fs::metadata(tmp).unwrap().permissions().mode() & 0o777),
         )

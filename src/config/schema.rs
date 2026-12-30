@@ -340,7 +340,7 @@ impl Config {
         for key in keys {
             let mut layer = self.bundled_player.get(&key).cloned().unwrap_or_default();
             if let Some(user_layer) = self.user_player.get(&key) {
-                layer.merge_from(user_layer.clone());
+                layer.layer_over(user_layer.clone());
             }
             self.merged_player.insert(key, layer);
         }
@@ -563,6 +563,14 @@ impl Config {
         if !self.web_player_enabled {
             return None;
         }
+        self.web_player_entry_for_url(url)
+    }
+
+    /// The `[web_player.*]` entry for a URL, whether or not websites are detected.
+    pub(crate) fn web_player_entry_for_url(
+        &self,
+        url: Option<&str>,
+    ) -> Option<(String, WebPlayerConfig)> {
         let raw_url = url?;
         if raw_url.is_empty() {
             return None;
@@ -643,7 +651,7 @@ impl Config {
                 .cloned()
                 .unwrap_or_default();
             if let Some(user_layer) = self.user_web_player.get(&key) {
-                layer.merge_from(user_layer.clone());
+                layer.layer_over(user_layer.clone());
             }
             merged.insert(key, layer);
         }
@@ -654,6 +662,19 @@ impl Config {
     /// avoids per-call `Regex::new()` overhead. Must be called after
     /// `rebuild_merged_web_player()` and every config reload.
     pub fn precompile_patterns(&mut self) {
+        self.compile_patterns(log::Level::Debug);
+    }
+
+    /// `level` is how loudly to report a pattern that does not compile.
+    pub(crate) fn compile_patterns(&mut self, level: log::Level) {
+        for rule in &self.allowed_players {
+            let (_, body) = parse_match_target(rule);
+            let body = body
+                .strip_prefix("player:")
+                .or_else(|| body.strip_prefix("web_player:"))
+                .unwrap_or(body);
+            Self::compile_single_pattern(body, level);
+        }
         self.compiled_player_patterns.clear();
         self.compiled_web_player_patterns.clear();
 
@@ -663,12 +684,12 @@ impl Config {
                 continue;
             }
             let patterns = layer.effective_patterns();
-            let compiled = if patterns.is_empty() {
-                vec![Self::compile_player_pattern(key, true)]
+            let compiled = if layer.matches_by_key() {
+                vec![Self::compile_player_pattern(key, true, level)]
             } else {
                 patterns
                     .iter()
-                    .map(|pattern| Self::compile_player_pattern(pattern, false))
+                    .map(|pattern| Self::compile_player_pattern(pattern, false, level))
                     .collect()
             };
             self.compiled_player_patterns.insert(key.clone(), compiled);
@@ -685,7 +706,7 @@ impl Config {
             }
             let compiled: Vec<CompiledPattern> = patterns
                 .iter()
-                .map(|p| Self::compile_single_pattern(p))
+                .map(|p| Self::compile_single_pattern(p, level))
                 .collect();
             self.compiled_web_player_patterns
                 .insert(key.clone(), compiled);
@@ -722,14 +743,18 @@ impl Config {
         }
     }
 
-    fn compile_single_pattern(pattern: &str) -> CompiledPattern {
+    fn compile_single_pattern(pattern: &str, level: log::Level) -> CompiledPattern {
         Self::try_compile_pattern(pattern).unwrap_or_else(|err| {
-            log::warn!("Invalid pattern '{}': {}", pattern, err);
+            log::log!(level, "Invalid pattern '{}': {}", pattern, err);
             CompiledPattern::Exact(pattern.to_string())
         })
     }
 
-    fn compile_player_pattern(pattern: &str, legacy: bool) -> CompiledPlayerPattern {
+    fn compile_player_pattern(
+        pattern: &str,
+        legacy: bool,
+        level: log::Level,
+    ) -> CompiledPlayerPattern {
         let (target, body) = parse_match_target(pattern);
         let target = target.unwrap_or(PlayerMatchTarget::Any);
         let normalized = if is_regex_pattern(body) {
@@ -740,7 +765,7 @@ impl Config {
         CompiledPlayerPattern {
             target,
             raw: pattern.to_string(),
-            matcher: Self::compile_single_pattern(&normalized),
+            matcher: Self::compile_single_pattern(&normalized, level),
             legacy,
         }
     }
@@ -853,11 +878,14 @@ impl Config {
             .iter()
             .filter(|(key, _)| key.as_str() != "default")
             .map(|(key, layer)| {
-                let patterns = layer.effective_patterns();
-                let patterns = if patterns.is_empty() {
+                let patterns = if layer.matches_by_key() {
                     vec![key.clone()]
                 } else {
-                    patterns.into_iter().map(str::to_string).collect()
+                    layer
+                        .effective_patterns()
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect()
                 };
                 (key.clone(), patterns)
             })
@@ -913,20 +941,15 @@ impl Config {
                 .compiled_player_patterns
                 .get(key)
                 .cloned()
-                .unwrap_or_else(|| {
-                    let effective = self
-                        .merged_player
-                        .get(key)
-                        .map(PlayerConfigLayer::effective_patterns)
-                        .unwrap_or_default();
-                    if effective.is_empty() {
-                        vec![Config::compile_player_pattern(key, true)]
-                    } else {
-                        effective
-                            .iter()
-                            .map(|pattern| Config::compile_player_pattern(pattern, false))
-                            .collect()
-                    }
+                .unwrap_or_else(|| match self.merged_player.get(key) {
+                    Some(layer) if !layer.matches_by_key() => layer
+                        .effective_patterns()
+                        .iter()
+                        .map(|pattern| {
+                            Config::compile_player_pattern(pattern, false, log::Level::Debug)
+                        })
+                        .collect(),
+                    _ => vec![Config::compile_player_pattern(key, true, log::Level::Debug)],
                 });
 
             let best = patterns
@@ -987,7 +1010,7 @@ pub(crate) fn matches_normalized_pattern(pattern: &str, candidate: &str) -> bool
     } else {
         normalize_player_identity(pattern)
     };
-    Config::compile_single_pattern(&normalized).matches(candidate)
+    Config::compile_single_pattern(&normalized, log::Level::Debug).matches(candidate)
 }
 
 fn match_compiled_player_pattern(
@@ -2008,6 +2031,11 @@ pub struct PlayerConfigLayer {
 }
 
 impl PlayerConfigLayer {
+    /// Only an entry that sets neither pattern key matches by its table key.
+    fn matches_by_key(&self) -> bool {
+        self.match_pattern.is_none() && self.match_patterns.is_none()
+    }
+
     pub fn effective_patterns(&self) -> Vec<&str> {
         let mut patterns = Vec::new();
         if let Some(pattern) = self.match_pattern.as_deref().filter(|p| !p.is_empty()) {
@@ -2051,6 +2079,16 @@ impl PlayerConfigLayer {
         base
     }
 
+    /// Applies a higher layer. Either pattern key there replaces both of this one's.
+    pub(crate) fn layer_over(&mut self, upper: PlayerConfigLayer) {
+        if !upper.matches_by_key() {
+            self.match_pattern = None;
+            self.match_patterns = None;
+        }
+        self.merge_from(upper);
+    }
+
+    /// Combines two tables of the same layer.
     pub fn merge_from(&mut self, other: PlayerConfigLayer) {
         self.match_pattern = other.match_pattern.or(self.match_pattern.take());
         self.match_patterns = other.match_patterns.or(self.match_patterns.take());
@@ -2126,6 +2164,13 @@ fn default_player_status_display_type() -> StatusDisplayType {
     DEFAULT_PLAYER_STATUS_DISPLAY_TYPE
 }
 
+impl PlayerConfig {
+    /// Whether this player keeps the track at `url` off Discord.
+    pub fn blocks_streaming(&self, url: Option<&str>) -> bool {
+        !self.allow_streaming && url.is_some_and(crate::utils::is_streaming_url)
+    }
+}
+
 impl Default for PlayerConfig {
     fn default() -> PlayerConfig {
         PlayerConfig {
@@ -2190,6 +2235,8 @@ impl WebPlayerConfigLayer {
     pub(crate) fn default_base(&self) -> Self {
         Self {
             ignore: None,
+            match_pattern: None,
+            match_patterns: None,
             ..self.clone()
         }
     }
@@ -2213,6 +2260,16 @@ impl WebPlayerConfigLayer {
         out
     }
 
+    /// Applies a higher layer. Either pattern key there replaces both of this one's.
+    pub(crate) fn layer_over(&mut self, upper: WebPlayerConfigLayer) {
+        if upper.match_pattern.is_some() || upper.match_patterns.is_some() {
+            self.match_pattern = None;
+            self.match_patterns = None;
+        }
+        self.merge_from(upper);
+    }
+
+    /// Combines two tables of the same layer.
     pub fn merge_from(&mut self, other: WebPlayerConfigLayer) {
         self.match_pattern = other.match_pattern.or(self.match_pattern.take());
         self.match_patterns = other.match_patterns.or(self.match_patterns.take());
@@ -2227,8 +2284,8 @@ impl WebPlayerConfigLayer {
     }
 
     fn apply_into_web_player(&self, mut base: WebPlayerConfig) -> WebPlayerConfig {
-        let patterns = self.effective_patterns();
-        if !patterns.is_empty() {
+        if self.match_pattern.is_some() || self.match_patterns.is_some() {
+            let patterns = self.effective_patterns();
             base.match_patterns = patterns.into_iter().map(|s| s.to_string()).collect();
         }
         if let Some(value) = &self.title_suffix {
@@ -3151,7 +3208,7 @@ fn find_matching_web_player_entry(
                     let list: Vec<CompiledPattern> = layer
                         .effective_patterns()
                         .iter()
-                        .map(|p| Config::compile_single_pattern(p))
+                        .map(|p| Config::compile_single_pattern(p, log::Level::Debug))
                         .collect();
                     std::borrow::Cow::Owned(list)
                 }

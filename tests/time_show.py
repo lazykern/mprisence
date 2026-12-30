@@ -318,7 +318,7 @@ def run_time_show_tests(exe):
                 events,
                 lambda a: a.get("details") == "No Position Song" and "timestamps" not in a,
                 "no-position track without timestamps when show=false",
-                timeout=4.0,
+                timeout=25.0,
             )
             assert "timestamps" not in no_pos_hidden, no_pos_hidden
             print("PASS: no-position track omits timestamps when show=false")

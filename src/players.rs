@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use mpris::PlaybackStatus;
 use serde::Serialize;
 
+use crate::config::undo;
 use crate::{
     autostart,
     config::{
@@ -11,12 +12,17 @@ use crate::{
             edit_config_atomic, insert_source_entry, load_config_fresh, parse_website_host,
             set_source_ignore, SourceKind,
         },
-        schema::{Config, SourceRoute},
+        schema::{
+            is_regex_pattern, is_wildcard_pattern, matches_normalized_pattern, parse_match_target,
+            Config, PlayerMatchTarget, SourceRoute,
+        },
         settings::{validate_app_id, validate_icon, validate_name},
     },
+    metadata::MetadataSource,
     player::{
-        is_proxy_bus_name,
+        is_mprisence_web_bridge_bus, is_proxy_bus_name,
         listing::{discover_players, ListedPlayer},
+        BRIDGE_CONFIG_KEY,
     },
     service,
     utils::normalize_player_identity,
@@ -24,6 +30,11 @@ use crate::{
 
 pub const BLOCKED_ALLOWED_PLAYERS: &str = "Blocked by allowed_players in config.toml.";
 pub const BLOCKED_WEB_DISABLED: &str = "Turned off by web_player_enabled = false in config.toml.";
+pub(crate) const BLOCKED_STREAMING: &str =
+    "Online music is turned off by allow_streaming = false in config.toml.";
+pub(crate) const PER_TAB_NAME: &str =
+    "That name belongs to one browser tab and changes with the next one. Add the website instead.";
+const BRIDGE_ENTRY_NAME: &str = "Browser extension";
 
 #[derive(Serialize)]
 pub struct StatusInfo {
@@ -64,6 +75,9 @@ pub struct AllowAndShowResult {
     pub id: String,
     pub added_rule: Option<String>,
     pub message: String,
+    /// What `config::undo::undo` takes.
+    #[serde(skip)]
+    pub undo: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -80,6 +94,8 @@ pub struct PlayerItem {
     pub seen_since_start: Option<bool>,
     pub blocked_reason: Option<&'static str>,
     pub blocked_option: Option<&'static str>,
+    /// Why a ticked, playing player is not on Discord.
+    pub not_shown_reason: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub built_in: Option<bool>,
 }
@@ -96,12 +112,19 @@ pub fn get_status() -> StatusInfo {
 
 fn count_player_key_hits(entries: &[ListedPlayer]) -> HashMap<String, usize> {
     let mut hits: HashMap<String, usize> = HashMap::new();
+    let mut bridge_keys = HashSet::new();
     for entry in entries
         .iter()
         .filter(|e| !e.is_duplicate && !e.is_suppressed)
     {
         if entry.route == SourceRoute::Native {
             if let Some(last) = entry.player_matches.last() {
+                // Every tab of the browser extension is the same source.
+                if is_mprisence_web_bridge_bus(&entry.player_bus_name)
+                    && !bridge_keys.insert(&last.config_key)
+                {
+                    continue;
+                }
                 *hits.entry(last.config_key.clone()).or_default() += 1;
             }
         }
@@ -160,6 +183,9 @@ fn entry_source_id(
     entry: &ListedPlayer,
     player_key_hits: &HashMap<String, usize>,
 ) -> String {
+    if is_undetected_website(cfg, entry) {
+        return website_of(cfg, entry).id;
+    }
     match entry.route {
         SourceRoute::WebPlayer => {
             let Some(key) = web_key_for_entry(cfg, entry) else {
@@ -193,6 +219,47 @@ fn entry_source_id(
     }
 }
 
+/// A browser extension source that stays off Discord while websites are not detected.
+/// Its bus name changes with every tab, so it is listed as the website it plays.
+fn is_undetected_website(cfg: &Config, entry: &ListedPlayer) -> bool {
+    !cfg.web_player_enabled
+        && is_mprisence_web_bridge_bus(&entry.player_bus_name)
+        && entry
+            .player_matches
+            .iter()
+            .all(|m| is_shared_player_key(cfg, &m.config_key, &HashMap::new()))
+        && (!entry.allowed
+            || entry.config.ignore
+            || entry.config.blocks_streaming(entry.url.as_deref()))
+}
+
+struct Website {
+    id: String,
+    key: Option<String>,
+    name: String,
+}
+
+fn website_of(cfg: &Config, entry: &ListedPlayer) -> Website {
+    let url = entry.url.as_deref();
+    if let Some((key, web)) = cfg
+        .web_player_entry_for_url(url)
+        .filter(|(key, _)| !is_shared_web_key(cfg, key))
+    {
+        return Website {
+            id: format!("web:{key}"),
+            name: web.name.unwrap_or_else(|| key.clone()),
+            key: Some(key),
+        };
+    }
+    let host = url.and_then(|u| parse_website_host(u).ok());
+    let title = entry.title.clone().filter(|t| !t.trim().is_empty());
+    Website {
+        id: format!("new-web:{}", host.as_deref().unwrap_or("unknown")),
+        key: None,
+        name: host.or(title).unwrap_or_else(|| "Website".to_string()),
+    }
+}
+
 fn entry_has_details(entry: &ListedPlayer) -> bool {
     entry.title.as_deref().is_some_and(|t| !t.trim().is_empty())
         || entry
@@ -218,13 +285,26 @@ pub fn list_players(cfg: &Config, entries: &[ListedPlayer]) -> Vec<PlayerItem> {
     let mut active_web_keys = HashSet::new();
 
     for entry in active {
-        let (blocked_reason, blocked_option) = if !entry.allowed {
+        let undetected = is_undetected_website(cfg, entry);
+        let (blocked_reason, blocked_option) = if undetected {
+            (Some(BLOCKED_WEB_DISABLED), Some("web_player_enabled"))
+        } else if !entry.allowed {
             (Some(BLOCKED_ALLOWED_PLAYERS), Some("allowed_players"))
+        } else if entry.route != SourceRoute::UnmatchedWeb
+            && entry.config.blocks_streaming(entry.url.as_deref())
+        {
+            (Some(BLOCKED_STREAMING), Some("allow_streaming"))
         } else {
             (None, None)
         };
-        let shown = !entry.config.ignore && entry.allowed;
-        let title = entry.title.clone().filter(|t| !t.trim().is_empty());
+        let shown = !undetected && !entry.config.ignore && entry.allowed;
+        let tagged_title = entry.title.clone().filter(|t| !t.trim().is_empty());
+        let title = tagged_title.or_else(|| {
+            entry
+                .url
+                .as_deref()
+                .and_then(MetadataSource::local_file_name)
+        });
         let state = match entry.status {
             Some(PlaybackStatus::Playing) => Some("playing"),
             Some(PlaybackStatus::Paused) => Some("paused"),
@@ -232,9 +312,14 @@ pub fn list_players(cfg: &Config, entries: &[ListedPlayer]) -> Vec<PlayerItem> {
             None => None,
         };
 
-        let no_details = !entry_has_details(entry);
+        let no_details = title.is_none() && !entry_has_details(entry);
 
         let (id, kind, name) = match entry.route {
+            _ if undetected => {
+                let site = website_of(cfg, entry);
+                active_web_keys.extend(site.key);
+                (site.id, "website", site.name)
+            }
             SourceRoute::WebPlayer => {
                 let Some(key) = web_key_for_entry(cfg, entry) else {
                     continue;
@@ -260,11 +345,13 @@ pub fn list_players(cfg: &Config, entries: &[ListedPlayer]) -> Vec<PlayerItem> {
                 (format!("new-web:{host}"), "website", host)
             }
             SourceRoute::Native => {
-                let name = entry
-                    .config
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| entry.identity.clone());
+                let name = entry.config.name.clone().unwrap_or_else(|| {
+                    if is_mprisence_web_bridge_bus(&entry.player_bus_name) {
+                        website_of(cfg, entry).name
+                    } else {
+                        entry.identity.clone()
+                    }
+                });
                 let id = entry_source_id(cfg, entry, &player_key_hits);
                 if let Some(key) = id.strip_prefix("player:") {
                     active_player_keys.insert(key.to_string());
@@ -286,12 +373,12 @@ pub fn list_players(cfg: &Config, entries: &[ListedPlayer]) -> Vec<PlayerItem> {
                 seen_since_start: None,
                 blocked_reason,
                 blocked_option,
+                not_shown_reason: None,
                 built_in: None,
             });
         }
     }
 
-    let scoped_only = allowed_players_only_scoped_keys(cfg);
     for key in cfg.user_player.keys() {
         if key == "default"
             || active_player_keys.contains(key)
@@ -303,8 +390,7 @@ pub fn list_players(cfg: &Config, entries: &[ListedPlayer]) -> Vec<PlayerItem> {
         let name = resolved
             .and_then(|c| c.name.clone())
             .unwrap_or_else(|| key.clone());
-        let allowed =
-            !scoped_only || cfg.is_source_allowed(key, key, std::slice::from_ref(key), None);
+        let allowed = closed_player_allowed(cfg, key);
         let (blocked_reason, blocked_option) = if !allowed {
             (Some(BLOCKED_ALLOWED_PLAYERS), Some("allowed_players"))
         } else {
@@ -322,6 +408,7 @@ pub fn list_players(cfg: &Config, entries: &[ListedPlayer]) -> Vec<PlayerItem> {
             seen_since_start: None,
             blocked_reason,
             blocked_option,
+            not_shown_reason: None,
             built_in: None,
         });
     }
@@ -334,7 +421,7 @@ pub fn list_players(cfg: &Config, entries: &[ListedPlayer]) -> Vec<PlayerItem> {
         let name = resolved
             .and_then(|c| c.name.clone())
             .unwrap_or_else(|| key.clone());
-        let allowed = !scoped_only || cfg.is_source_allowed("", "", &[], Some(key));
+        let allowed = closed_website_allowed(cfg, key);
         let (blocked_reason, blocked_option) = if !cfg.web_player_enabled {
             (Some(BLOCKED_WEB_DISABLED), Some("web_player_enabled"))
         } else if !allowed {
@@ -354,6 +441,7 @@ pub fn list_players(cfg: &Config, entries: &[ListedPlayer]) -> Vec<PlayerItem> {
             seen_since_start: None,
             blocked_reason,
             blocked_option,
+            not_shown_reason: None,
             built_in: None,
         });
     }
@@ -394,7 +482,6 @@ pub fn list_players_with_builtins_and_seen(
             }
         }
     }
-    let scoped_only = allowed_players_only_scoped_keys(cfg);
     let player_configs = cfg.effective_player_configs();
     let web_configs = cfg.effective_web_player_configs();
 
@@ -414,7 +501,7 @@ pub fn list_players_with_builtins_and_seen(
                     r.and_then(|c| c.name.clone())
                         .unwrap_or_else(|| key.clone()),
                     r.is_some_and(|c| c.ignore),
-                    !scoped_only || cfg.is_source_allowed("", "", &[], Some(&key)),
+                    closed_website_allowed(cfg, &key),
                 )
             } else {
                 let r = player_configs.get(&key);
@@ -422,8 +509,7 @@ pub fn list_players_with_builtins_and_seen(
                     r.and_then(|c| c.name.clone())
                         .unwrap_or_else(|| key.clone()),
                     r.is_some_and(|c| c.ignore),
-                    !scoped_only
-                        || cfg.is_source_allowed(&key, &key, std::slice::from_ref(&key), None),
+                    closed_player_allowed(cfg, &key),
                 )
             };
             let (blocked_reason, blocked_option) = if is_web && !cfg.web_player_enabled {
@@ -445,6 +531,7 @@ pub fn list_players_with_builtins_and_seen(
                 seen_since_start: None,
                 blocked_reason,
                 blocked_option,
+                not_shown_reason: None,
                 built_in: Some(true),
             });
         }
@@ -469,7 +556,19 @@ pub fn list_players_with_builtins_and_seen(
     items
 }
 
-pub fn remove_entry(kind: &str, key: &str) -> Result<(), String> {
+/// Puts each reason, keyed by id, on the rows the user expects to see on Discord.
+pub(crate) fn set_not_shown_reasons(
+    items: &mut [PlayerItem],
+    reasons: &HashMap<String, &'static str>,
+) {
+    for item in items {
+        if item.shown && item.state == Some("playing") && item.blocked_option.is_none() {
+            item.not_shown_reason = reasons.get(&item.id).copied();
+        }
+    }
+}
+
+pub fn remove_entry(kind: &str, key: &str) -> Result<Option<String>, String> {
     let source_kind = match kind {
         "player" => SourceKind::Player,
         "website" => SourceKind::Website,
@@ -564,13 +663,19 @@ pub fn set_player_enabled_with_key(input: &str, enabled: bool) -> Result<SetShow
     }
 
     if let Some(pattern) = resolved_id.strip_prefix("new-player:") {
+        refuse_per_tab_name(&cfg, pattern)?;
         let (identity, bus) = split_player_pattern(pattern);
         let live_match = live
             .iter()
             .find(|e| new_player_id(&e.identity, &e.player_bus_name) == resolved_id);
         let real_id = live_match.map_or(identity, |e| e.identity.as_str());
         let real_bus = live_match.map_or(bus, |e| e.player_bus_name.as_str());
-        let res = cfg.resolve_player_config(real_id, real_bus);
+        let bridge = is_mprisence_web_bridge_bus(real_bus);
+        let res = if bridge {
+            cfg.resolve_player_config(BRIDGE_CONFIG_KEY, BRIDGE_CONFIG_KEY)
+        } else {
+            cfg.resolve_player_config(real_id, real_bus)
+        };
         let hits = count_player_key_hits(&live);
 
         if let Some(last) = res
@@ -599,12 +704,7 @@ pub fn set_player_enabled_with_key(input: &str, enabled: bool) -> Result<SetShow
                 message: format!("{pattern} is already hidden."),
             });
         }
-        let name = live_match.map(|e| e.identity.clone()).unwrap_or_else(|| {
-            pattern
-                .split_once(':')
-                .map_or(pattern, |(_, v)| v)
-                .to_string()
-        });
+        let name = new_entry_name(live_match, pattern);
         let bundled: HashSet<String> = cfg.bundled_player.keys().cloned().collect();
         let slug = add_source_entry(
             &path,
@@ -723,9 +823,13 @@ pub fn allow_and_show_player(input: &str) -> Result<AllowAndShowResult, String> 
                 format!("web_player:{norm}")
             }
         });
-        edit_config_atomic(&path, |doc| {
-            allow_and_show_entry(doc, kind, &norm, rule.as_deref())
+        let mut changed = norm.clone();
+        let (before, after) = edit_config_atomic(&path, |doc| {
+            changed = allow_and_show_entry(doc, kind, &norm, rule.as_deref())?;
+            Ok(())
         })?;
+        let entry = [kind.table_name(), changed.as_str(), "ignore"];
+        let written = allow_paths(&entry, rule.is_some());
         let prefix = if kind == SourceKind::Player {
             "player"
         } else {
@@ -740,27 +844,24 @@ pub fn allow_and_show_player(input: &str) -> Result<AllowAndShowResult, String> 
             key: norm,
             added_rule: rule,
             message,
+            undo: undo::record(&before, &after, &written),
         });
     }
 
     if let Some(pattern) = resolved_id.strip_prefix("new-player:") {
+        refuse_per_tab_name(&cfg, pattern)?;
         let (identity, bus) = split_player_pattern(pattern);
         let live_match = live
             .iter()
             .find(|e| new_player_id(&e.identity, &e.player_bus_name) == resolved_id);
         let real_id = live_match.map_or(identity, |e| e.identity.as_str());
         let real_bus = live_match.map_or(bus, |e| e.player_bus_name.as_str());
-        let name = live_match.map(|e| e.identity.clone()).unwrap_or_else(|| {
-            pattern
-                .split_once(':')
-                .map_or(pattern, |(_, v)| v)
-                .to_string()
-        });
+        let name = new_entry_name(live_match, pattern);
         let bundled: HashSet<String> = cfg.bundled_player.keys().cloned().collect();
         let needs_rule = !cfg.is_source_allowed(real_id, real_bus, &[], None);
         let mut slug = String::new();
         let mut added_rule = None;
-        edit_config_atomic(&path, |doc| {
+        let (before, after) = edit_config_atomic(&path, |doc| {
             let s = insert_source_entry(
                 doc,
                 SourceKind::Player,
@@ -782,11 +883,14 @@ pub fn allow_and_show_player(input: &str) -> Result<AllowAndShowResult, String> 
             Some(r) => format!("Allowed ({r}) and enabled {slug}."),
             None => done_word(true, &slug),
         };
+        let entry = [SourceKind::Player.table_name(), slug.as_str()];
+        let written = allow_paths(&entry, added_rule.is_some());
         return Ok(AllowAndShowResult {
             id: format!("player:{slug}"),
             key: slug,
             added_rule,
             message,
+            undo: undo::record(&before, &after, &written),
         });
     }
 
@@ -800,7 +904,7 @@ pub fn allow_and_show_player(input: &str) -> Result<AllowAndShowResult, String> 
             !cfg.allowed_players.is_empty() && !cfg.is_source_allowed("", "", &[], None);
         let mut slug = String::new();
         let mut added_rule = None;
-        edit_config_atomic(&path, |doc| {
+        let (before, after) = edit_config_atomic(&path, |doc| {
             let s = insert_source_entry(
                 doc,
                 SourceKind::Website,
@@ -822,15 +926,25 @@ pub fn allow_and_show_player(input: &str) -> Result<AllowAndShowResult, String> 
             Some(r) => format!("Allowed ({r}) and enabled {slug}."),
             None => done_word(true, &slug),
         };
+        let entry = [SourceKind::Website.table_name(), slug.as_str()];
+        let written = allow_paths(&entry, added_rule.is_some());
         return Ok(AllowAndShowResult {
             id: format!("web:{slug}"),
             key: slug,
             added_rule,
             message,
+            undo: undo::record(&before, &after, &written),
         });
     }
 
     Err(format!("Could not find player or website '{target_id}'."))
+}
+
+/// What `allow_and_show` wrote, so undo can tell whether it was changed since.
+fn allow_paths(entry: &[&str], added_rule: bool) -> Vec<Vec<String>> {
+    let entry = entry.iter().map(|k| k.to_string()).collect();
+    let rule = added_rule.then(|| vec!["allowed_players".to_string()]);
+    std::iter::once(entry).chain(rule).collect()
 }
 
 pub fn add_source(
@@ -906,6 +1020,7 @@ pub fn add_source_with_details(
         if target.is_empty() {
             return Err("Enter a player name.".to_string());
         }
+        refuse_per_tab_name(&cfg, target)?;
         let norm = normalize_player_identity(target);
         let no_hits = HashMap::new();
         let existing = cfg
@@ -989,6 +1104,34 @@ pub fn add_source_with_details(
     Err("Specify --player or --website.".to_string())
 }
 
+fn refuse_per_tab_name(cfg: &Config, pattern: &str) -> Result<(), String> {
+    let (_, name) = parse_match_target(pattern.trim());
+    let name = normalize_player_identity(name);
+    let name = name
+        .strip_prefix("org.mpris.mediaplayer2.")
+        .unwrap_or(&name);
+    let per_tab = name.starts_with(&format!("{BRIDGE_CONFIG_KEY}."))
+        && !is_wildcard_pattern(name)
+        && !is_regex_pattern(name);
+    match (per_tab, cfg.web_player_enabled) {
+        (false, _) => Ok(()),
+        (true, false) => Err(BLOCKED_WEB_DISABLED.to_string()),
+        (true, true) => Err(PER_TAB_NAME.to_string()),
+    }
+}
+
+fn new_entry_name(live: Option<&ListedPlayer>, pattern: &str) -> String {
+    match live {
+        Some(e) if is_mprisence_web_bridge_bus(&e.player_bus_name) => BRIDGE_ENTRY_NAME.to_string(),
+        Some(e) => e.identity.clone(),
+        None if pattern.ends_with(BRIDGE_CONFIG_KEY) => BRIDGE_ENTRY_NAME.to_string(),
+        None => pattern
+            .split_once(':')
+            .map_or(pattern, |(_, v)| v)
+            .to_string(),
+    }
+}
+
 fn done_word(enabled: bool, label: &str) -> String {
     if enabled {
         format!("Enabled {label}.")
@@ -1001,6 +1144,108 @@ fn allowed_players_only_scoped_keys(cfg: &Config) -> bool {
     cfg.allowed_players
         .iter()
         .all(|p| p.starts_with("player:") || p.starts_with("web_player:"))
+}
+
+/// What a browser may call itself or its bus.
+const BROWSERS: &[&str] = &[
+    "firefox",
+    "mozilla_firefox",
+    "librewolf",
+    "floorp",
+    "waterfox",
+    "zen",
+    "chromium",
+    "helium",
+    "chrome",
+    "google-chrome",
+    "google_chrome",
+    "brave",
+    "vivaldi",
+    "edge",
+    "microsoft-edge",
+    "microsoft_edge",
+    "opera",
+    "plasma-browser-integration",
+];
+
+/// Whether `allowed_players` lets through a website that is not open, in any browser it
+/// could play in or as a tab the browser extension publishes under the site's name.
+fn closed_website_allowed(cfg: &Config, key: &str) -> bool {
+    let allowed = |identity: &str, bus: &str, resolved_as: &str| {
+        let keys: Vec<String> = cfg
+            .resolve_player_config(resolved_as, resolved_as)
+            .matches
+            .into_iter()
+            .map(|m| m.config_key)
+            .collect();
+        cfg.is_source_allowed(identity, bus, &keys, Some(key))
+    };
+    let site = cfg
+        .effective_web_player_configs()
+        .get(key)
+        .and_then(|c| c.name.clone())
+        .unwrap_or_else(|| key.to_string());
+    let tab = format!("{BRIDGE_CONFIG_KEY}.web.{key}.p0");
+    BROWSERS
+        .iter()
+        .any(|browser| allowed(browser, browser, browser))
+        || allowed(&site, &tab, BRIDGE_CONFIG_KEY)
+}
+
+/// Whether `allowed_players` lets through a player that is not open, going by its key and
+/// match patterns. A player is not called blocked when those leave its names unknown:
+/// a rule and one of its patterns are both wildcards or regular expressions, or a rule
+/// asks for an `identity:` or `bus:` name that none of its patterns gives.
+fn closed_player_allowed(cfg: &Config, key: &str) -> bool {
+    let keys = [key.to_string()];
+    if cfg.is_source_allowed("", "", &keys, None) {
+        return true;
+    }
+    let mut unknown_names = false;
+    let mut named = Vec::new();
+    let patterns = cfg
+        .merged_player
+        .get(key)
+        .map(|layer| layer.effective_patterns())
+        .unwrap_or_default();
+    for pattern in std::iter::once(key).chain(patterns) {
+        let (target, name) = parse_match_target(pattern);
+        if is_wildcard_pattern(name) || is_regex_pattern(name) {
+            // A name can be tried against the pattern, two patterns cannot be compared.
+            for rule in &cfg.allowed_players {
+                let (_, rule) = parse_match_target(rule);
+                if rule.starts_with("player:") || rule.starts_with("web_player:") {
+                    continue;
+                }
+                if is_wildcard_pattern(rule) || is_regex_pattern(rule) {
+                    unknown_names = true;
+                } else if matches_normalized_pattern(name, &normalize_player_identity(rule)) {
+                    return true;
+                }
+            }
+            continue;
+        }
+        named.extend(target);
+        let identity = if target == Some(PlayerMatchTarget::Bus) {
+            ""
+        } else {
+            name
+        };
+        let bus = if target == Some(PlayerMatchTarget::Identity) {
+            ""
+        } else {
+            name
+        };
+        if cfg.is_source_allowed(identity, bus, &keys, None) {
+            return true;
+        }
+    }
+    unknown_names |= cfg.allowed_players.iter().any(|rule| {
+        parse_match_target(rule)
+            .0
+            .is_some_and(|t| !named.contains(&t))
+    });
+    unknown_names && !allowed_players_only_scoped_keys(cfg)
 }
 
 fn ensure_player_allowed(cfg: &Config, live: &[ListedPlayer], key: &str) -> Result<(), String> {
@@ -1017,9 +1262,7 @@ fn ensure_player_allowed(cfg: &Config, live: &[ListedPlayer], key: &str) -> Resu
             Err(BLOCKED_ALLOWED_PLAYERS.to_string())
         };
     }
-    if allowed_players_only_scoped_keys(cfg)
-        && !cfg.is_source_allowed(key, key, &[key.to_string()], None)
-    {
+    if !closed_player_allowed(cfg, key) {
         return Err(BLOCKED_ALLOWED_PLAYERS.to_string());
     }
     Ok(())
@@ -1047,7 +1290,7 @@ fn ensure_web_allowed(
                 Err(BLOCKED_ALLOWED_PLAYERS.to_string())
             };
         }
-        if allowed_players_only_scoped_keys(cfg) && !cfg.is_source_allowed("", "", &[], Some(k)) {
+        if !closed_website_allowed(cfg, k) {
             return Err(BLOCKED_ALLOWED_PLAYERS.to_string());
         }
     }
@@ -1137,7 +1380,9 @@ fn native_item_id(
 }
 
 fn new_player_id(identity: &str, bus_name: &str) -> String {
-    if is_proxy_bus_name(bus_name) {
+    if is_mprisence_web_bridge_bus(bus_name) {
+        format!("new-player:bus:{BRIDGE_CONFIG_KEY}")
+    } else if is_proxy_bus_name(bus_name) {
         format!(
             "new-player:identity:{}",
             normalize_player_identity(identity)
@@ -1202,6 +1447,246 @@ fn resolve_target_id(cfg: &Config, live: &[ListedPlayer], input: &str) -> Result
 #[cfg(test)]
 mod tests {
     use super::is_shared_pattern;
+    use crate::config::tests::temp_config;
+
+    #[test]
+    fn a_closed_player_is_blocked_by_what_its_settings_say() {
+        let mut cfg = crate::config::load_default_config().unwrap();
+        cfg.precompile_patterns();
+        let mut blocked = |allowed: &str, id: &str| {
+            cfg.allowed_players = vec![allowed.to_string()];
+            super::list_players_with_builtins(&cfg, &[])
+                .into_iter()
+                .find(|item| item.id == id)
+                .unwrap()
+                .blocked_option
+                .is_some()
+        };
+
+        assert!(!blocked("vlc", "player:vlc"));
+        assert!(blocked("vlc", "player:amberol"));
+        assert!(!blocked("VLC Media Player", "player:vlc"));
+        // Amberol's settings do not say what it calls itself or its bus.
+        assert!(!blocked("identity:vlc*", "player:amberol"));
+        assert!(!blocked("bus:vlc", "player:amberol"));
+        assert!(!blocked("*amber*", "player:amberol"));
+        assert!(blocked("*amber*", "player:vlc"));
+        assert!(!blocked("re:^vlc_.*", "player:vlc"));
+        assert!(blocked("re:^vlc_.*", "player:amberol"));
+
+        // Its own pattern is a wildcard, so only another pattern could overlap it.
+        assert!(blocked("vlc", "player:youtube_music"));
+        assert!(blocked("player:vlc", "player:youtube_music"));
+        assert!(!blocked("my_youtube_music", "player:youtube_music"));
+        assert!(!blocked("*music*", "player:youtube_music"));
+
+        // A website is let through by its name or by a browser it could play in.
+        assert!(blocked("vlc", "web:soundcloud"));
+        assert!(blocked("player:vlc", "web:soundcloud"));
+        assert!(blocked("*mpv*", "web:soundcloud"));
+        assert!(!blocked("web_player:soundcloud", "web:soundcloud"));
+        assert!(!blocked("Mozilla Firefox", "web:soundcloud"));
+        assert!(!blocked("Helium", "web:soundcloud"));
+        assert!(!blocked("bus:chrom*", "web:soundcloud"));
+        assert!(!blocked("bus:mprisence_web.*", "web:soundcloud"));
+        assert!(!blocked("SoundCloud", "web:soundcloud"));
+
+        // `players list` leaves out the built-in ones and reads the added ones the same way.
+        cfg.allowed_players = vec!["vlc".to_string()];
+        cfg.user_web_player
+            .insert("nts".to_string(), Default::default());
+        let listed = super::list_players(&cfg, &[]);
+        assert_eq!(listed[0].blocked_option, Some("allowed_players"));
+        assert!(!listed[0].shown);
+    }
+
+    #[test]
+    fn a_closed_website_agrees_with_the_same_site_open_in_a_browser() {
+        for (allowed, entry, expected) in [
+            ("player:firefox", None, false),
+            ("player:firefox", Some("firefox"), true),
+            ("player:my_browser", None, false),
+            ("player:my_browser", Some("my_browser"), true),
+            ("Mozilla Firefox", None, true),
+            ("bus:firefox", None, true),
+            ("vlc", None, false),
+        ] {
+            let mut cfg = crate::config::load_default_config().unwrap();
+            cfg.allowed_players = vec![allowed.to_string()];
+            if let Some(entry) = entry {
+                let layer = crate::config::schema::PlayerConfigLayer {
+                    match_patterns: Some(vec!["firefox".to_string()]),
+                    ..Default::default()
+                };
+                cfg.user_player.insert(entry.to_string(), layer);
+                cfg.rebuild_merged_player();
+            }
+            cfg.precompile_patterns();
+            let (_, open) = crate::player::listing::resolve_player(
+                &cfg,
+                "Mozilla Firefox",
+                "firefox",
+                Some("https://soundcloud.com/a/b"),
+                None,
+            );
+            let closed = super::list_players_with_builtins(&cfg, &[])
+                .into_iter()
+                .find(|item| item.id == "web:soundcloud")
+                .unwrap();
+            assert_eq!(open, expected, "open {allowed} {entry:?}");
+            assert_eq!(
+                closed.blocked_option.is_none(),
+                expected,
+                "{allowed} {entry:?}"
+            );
+        }
+    }
+
+    fn bridge_tab(cfg: &super::Config, bus: &str, url: &str) -> super::ListedPlayer {
+        let title = Some("Off Song".to_string());
+        let (resolution, allowed) =
+            crate::player::listing::resolve_player(cfg, "Chromium", bus, Some(url), None);
+        super::ListedPlayer {
+            id: "chromium".to_string(),
+            player_bus_name: bus.to_string(),
+            identity: "Chromium".to_string(),
+            status: Some(super::PlaybackStatus::Playing),
+            title,
+            artists: None,
+            album: None,
+            length: None,
+            url: Some(url.to_string()),
+            web_player_match: None,
+            player_matches: resolution.player_matches,
+            route: resolution.route,
+            config: resolution.config,
+            allowed,
+            is_duplicate: false,
+            is_suppressed: false,
+        }
+    }
+
+    fn config(text: &str) -> super::Config {
+        let (_dir, path) = temp_config(text);
+        super::load_config_fresh(&path).unwrap()
+    }
+
+    const TAB: &str = "mprisence_web.generic.pc09ba7e225a51516";
+    const OTHER_TAB: &str = "mprisence_web.generic.p000000000000001";
+
+    #[test]
+    fn an_extension_tab_is_a_blocked_website_while_websites_are_off() {
+        let cfg = config("web_player_enabled = false\n");
+        let tabs = [
+            bridge_tab(&cfg, TAB, "https://www.radio.test/live"),
+            bridge_tab(&cfg, OTHER_TAB, "https://radio.test/other"),
+        ];
+        let items = super::list_players(&cfg, &tabs);
+        assert_eq!(items.len(), 1);
+        let row = &items[0];
+        assert_eq!(
+            (row.id.as_str(), row.name.as_str(), row.kind),
+            ("new-web:radio.test", "radio.test", "website")
+        );
+        assert_eq!(row.blocked_option, Some("web_player_enabled"));
+        assert!(!row.shown);
+        assert_eq!(
+            super::source_id_for_live(&cfg, "Chromium", TAB, tabs[0].url.as_deref(), None),
+            row.id
+        );
+    }
+
+    #[test]
+    fn a_known_site_keeps_its_one_row_while_websites_are_off() {
+        let cfg = config("web_player_enabled = false\n[web_player.soundcloud]\nignore = false\n");
+        let tab = bridge_tab(&cfg, TAB, "https://soundcloud.com/forss/flickermood");
+        let items = super::list_players(&cfg, &[tab]);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "web:soundcloud");
+        assert_eq!(items[0].name, "SoundCloud");
+        assert_eq!(items[0].blocked_option, Some("web_player_enabled"));
+        assert!(items[0].running);
+    }
+
+    #[test]
+    fn a_tab_that_reaches_discord_anyway_keeps_a_name_every_tab_matches() {
+        let cfg = config("web_player_enabled = false\n[player.default]\nignore_unmatched = false\nallow_streaming = true\n");
+        let tabs = [
+            bridge_tab(&cfg, TAB, "https://radio.test/live"),
+            bridge_tab(&cfg, OTHER_TAB, "https://radio.test/other"),
+        ];
+        let items = super::list_players(&cfg, &tabs);
+        assert_eq!(items[0].id, "new-player:bus:mprisence_web");
+        assert_eq!(items[0].name, "radio.test");
+        assert_eq!(items[0].blocked_option, None);
+        assert!(items[0].shown);
+    }
+
+    #[test]
+    fn an_entry_for_the_extension_covers_every_tab() {
+        let cfg = config(
+            "web_player_enabled = false\n[player.browser_extension]\nname = \"Browser extension\"\n\
+             match_patterns = [\"bus:mprisence_web\"]\nallow_streaming = true\n",
+        );
+        let tabs = [
+            bridge_tab(&cfg, TAB, "https://radio.test/live"),
+            bridge_tab(&cfg, OTHER_TAB, "https://other.test/"),
+        ];
+        let items = super::list_players(&cfg, &tabs);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "player:browser_extension");
+    }
+
+    #[test]
+    fn a_per_tab_bus_name_is_never_written() {
+        for off in [true, false] {
+            let cfg = config(&format!("web_player_enabled = {}\n", !off));
+            let expected = if off {
+                super::BLOCKED_WEB_DISABLED
+            } else {
+                super::PER_TAB_NAME
+            };
+            for name in [
+                TAB.to_string(),
+                format!("bus:{TAB}"),
+                format!("org.mpris.MediaPlayer2.{TAB}"),
+            ] {
+                assert_eq!(
+                    super::refuse_per_tab_name(&cfg, &name),
+                    Err(expected.to_string()),
+                    "{name}"
+                );
+            }
+            for name in ["bus:mprisence_web", "mprisence_web.youtube.*", "vlc"] {
+                assert_eq!(super::refuse_per_tab_name(&cfg, name), Ok(()), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn dead_per_tab_entries_still_load_and_can_be_removed() {
+        let entry = |key: &str, tab: &str| {
+            format!(
+                "[player.{key}]\nmatch_patterns = [\"bus:{tab}\"]\nname = \"Chromium\"\n\
+                 ignore = false\nallow_streaming = true\n"
+            )
+        };
+        let text = format!(
+            "web_player_enabled = false\n{}{}",
+            entry("chromium", TAB),
+            entry("chromium_2", OTHER_TAB)
+        );
+        let (_dir, path) = temp_config(&text);
+        let load = || super::load_config_fresh(&path).unwrap();
+        let cfg = load();
+        let items = super::list_players(&cfg, &[]);
+        assert!(items.iter().any(|i| i.id == "player:chromium_2"));
+        for key in ["chromium", "chromium_2"] {
+            crate::config::edit::remove_source_entry(&path, super::SourceKind::Player, key)
+                .unwrap();
+        }
+        assert!(load().user_player.is_empty());
+    }
 
     #[test]
     fn reports_no_details_and_seen_since_start() {
@@ -1261,6 +1746,68 @@ mod tests {
         assert_eq!(by_id["player:vlc"].seen_since_start, None);
         assert_eq!(by_id["player:my_unseen_app"].seen_since_start, Some(false));
         assert_eq!(by_id["player:my_seen_app"].seen_since_start, Some(true));
+    }
+
+    #[test]
+    fn a_reason_is_only_put_on_a_ticked_playing_row_without_a_block() {
+        let cfg = crate::config::load_default_config().unwrap();
+        let mut items = super::list_players_with_builtins(&cfg, &[]);
+        items.truncate(4);
+        let reasons: std::collections::HashMap<_, _> =
+            items.iter().map(|i| (i.id.clone(), "stalled")).collect();
+        for item in &mut items {
+            item.shown = true;
+            item.state = Some("playing");
+            item.blocked_option = None;
+        }
+        items[1].shown = false;
+        items[2].state = Some("paused");
+        items[3].blocked_option = Some("allow_streaming");
+        super::set_not_shown_reasons(&mut items, &reasons);
+        let set: Vec<_> = items.iter().map(|i| i.not_shown_reason).collect();
+        assert_eq!(set, [Some("stalled"), None, None, None]);
+    }
+
+    #[test]
+    fn streaming_is_reported_only_for_a_web_address_that_is_turned_off() {
+        use super::{ListedPlayer, SourceRoute};
+        use crate::config::load_default_config;
+        use crate::config::schema::PlayerConfig;
+
+        let cfg = load_default_config().unwrap();
+        let blocked = |allow_streaming: bool, url: &str| {
+            let entry = ListedPlayer {
+                id: "my_app".to_string(),
+                player_bus_name: "my_app".to_string(),
+                identity: "My App".to_string(),
+                status: None,
+                title: None,
+                artists: None,
+                album: None,
+                length: None,
+                url: Some(url.to_string()),
+                web_player_match: None,
+                player_matches: vec![],
+                route: SourceRoute::Native,
+                config: PlayerConfig {
+                    allow_streaming,
+                    ..PlayerConfig::default()
+                },
+                allowed: true,
+                is_duplicate: false,
+                is_suppressed: false,
+            };
+            super::list_players(&cfg, &[entry])
+                .into_iter()
+                .find(|item| item.running)
+                .unwrap()
+                .blocked_option
+        };
+
+        let web = "https://open.spotify.com/track/1";
+        assert_eq!(blocked(false, web), Some("allow_streaming"));
+        assert_eq!(blocked(true, web), None);
+        assert_eq!(blocked(false, "file:///music/a.flac"), None);
     }
 
     #[test]

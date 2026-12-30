@@ -2,8 +2,31 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The background service is now its own program, `mprisenced`. `mprisence` with
+  no arguments still starts it, and an existing user service keeps working.
+- Starting mprisence stops an older one that is still running, and a second one
+  exits, so Discord never gets two cards.
+- The packaged service restarts after a failure only.
+- The service reads each player once per check and waits for Discord's replies
+  instead of polling for them, so it wakes up less often than 1.11.1.
+- Your own `match_pattern` or `match_patterns` now replaces the built-in ones
+  instead of adding to them. If you added an address to YouTube Music, Apple
+  Music, Bandcamp or Deezer, add the old address to your list to keep it.
+- `match_patterns = []` now matches no address on a website and no name on a
+  player.
+- Changing or resetting `match_patterns` in the app or over D-Bus also covers a
+  `match_pattern` in the same entry.
+
 ### Added
 
+- Add `mprisence-desktop`, an optional app to turn players and websites on or
+  off, add new ones, edit the Discord card and change every setting, with an
+  optional tray icon
+  ([#87](https://github.com/lazykern/mprisence/issues/87),
+  [#88](https://github.com/lazykern/mprisence/issues/88)).
+- Add a D-Bus interface, `io.github.lazykern.mprisence1`, that the app uses.
 - Add `mprisence start`, `mprisence stop`, and `mprisence status [--json]` to
   manage the running process via the systemd user service when installed or a
   session bus name otherwise, without changing autostart.
@@ -12,11 +35,27 @@
   `mprisence players disable <id>`, and
   `mprisence players add <name> --player|--website` for managing sources and
   writing `config.toml` atomically while preserving comments, order, unknown
-  keys, and file permissions (first part of
-  [#87](https://github.com/lazykern/mprisence/issues/87) and
-  [#88](https://github.com/lazykern/mprisence/issues/88)).
+  keys, and file permissions.
 - Add `--login-only` to `mprisence autostart enable` and `disable` to change
   login start without starting or stopping the running process.
+
+### Fixed
+
+- A player that stops answering no longer delays the others.
+- Send an activity again when Discord ignores it or closes the connection.
+- Send each song change to Discord once instead of twice.
+- Show a changed card text on Discord at once instead of with the next song.
+- Errors about `config.toml` no longer quote the file, which could put an ImgBB
+  key or Catbox hash in the log.
+- Show the file name for a local file without a title.
+- A lower `cover.cache.ttl_hours` also applies to covers already saved.
+- Do not send the ImgBB key along with a redirect, and keep the key and the
+  Catbox hash out of the log when a host repeats them.
+- Leave "Verified" out of the artist name on SoundCloud.
+- Resetting a setting or removing an entry keeps your comments in `config.toml`.
+- Undo in the app after removing or allowing a player or website, or changing or
+  resetting a setting gives back your own lines and comments.
+- Writing `config.toml` keeps its `\r\n` line endings and byte order mark.
 
 ## [1.11.1] - 2026-12-29
 

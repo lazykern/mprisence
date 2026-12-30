@@ -1,5 +1,5 @@
 use crate::{
-    config::{self, get_config, ConfigManager},
+    config::{self, get_config, schema::Config, ConfigManager},
     cover::{self, CoverManager},
     dbus_api, discord,
     error::{self, MprisenceError},
@@ -22,11 +22,20 @@ use tokio::sync::{mpsc, Notify};
 
 pub async fn run_service() -> Result<(), error::Error> {
     info!("Starting mprisence");
+    player::stall::enable();
     config::initialize()?;
     let cfg_manager = config::get_config();
-    let dbus = service::claim_bus_name()
-        .await
-        .map(|conn| dbus_api::start_server(conn, cfg_manager.clone()));
+    let dbus = match service::claim_bus_name().await {
+        service::Claim::Owner(conn) => {
+            service::replace_old_daemons().await;
+            Some(dbus_api::start_server(conn, cfg_manager.clone()))
+        }
+        service::Claim::Taken => {
+            warn!("mprisence is already running, so this one stops");
+            return Ok(());
+        }
+        service::Claim::NoBus => None,
+    };
     let mut mprisence = Mprisence::new(dbus)?;
     mprisence.run().await?;
     Ok(())
@@ -46,8 +55,17 @@ pub struct Mprisence {
     discord_status_changed: Arc<Notify>,
     config_rx: config::ConfigChangeReceiver,
     config: Arc<ConfigManager>,
+    /// Copy of the loaded configuration, replaced on reload rather than
+    /// cloned on every pass.
+    loaded: Arc<Config>,
+    /// Source id of each live player, keyed by what it was derived from.
+    source_ids: HashMap<SourceKey, String>,
     dbus: Option<dbus_api::DbusHandle>,
+    pass_started: std::time::Instant,
 }
+
+/// Identity, bus name, URL and title.
+type SourceKey = (String, String, Option<String>, Option<String>);
 
 #[derive(Clone, Debug)]
 struct DedupSelection {
@@ -76,8 +94,11 @@ impl Mprisence {
             artwork_ready: Arc::new(Notify::new()),
             discord_status_changed: Arc::new(Notify::new()),
             config_rx: config.subscribe(),
+            loaded: Arc::new(config.snapshot()),
+            source_ids: HashMap::new(),
             config,
             dbus,
+            pass_started: std::time::Instant::now(),
         })
     }
 
@@ -93,19 +114,49 @@ impl Mprisence {
                 .values()
                 .filter_map(Presence::current_render_context)
                 .collect();
-            dbus.update_state(discord_connected, published, preview_contexts);
+            let mut not_shown: HashMap<String, &'static str> = self
+                .media_players
+                .values()
+                .filter_map(|presence| {
+                    let reason = presence.not_shown_reason()?;
+                    Some((presence.player_id().player_bus_name.to_string(), reason))
+                })
+                .collect();
+            for stalled in player::stall::stalled_players() {
+                if stalled.confirmed {
+                    not_shown.insert(
+                        player::canonical_player_bus_name(&stalled.bus_name),
+                        "unreadable_player",
+                    );
+                }
+            }
+            dbus.update_state(discord_connected, published, preview_contexts, not_shown);
         }
     }
 
     async fn handle_config_change(&mut self) -> Result<(), MprisenceError> {
         info!("Configuration change detected, updating components");
         self.config = get_config();
+        let loaded = Arc::new(self.config.snapshot());
+        let cover_changed = serde_json::to_value(&loaded.cover).ok()
+            != serde_json::to_value(&self.loaded.cover).ok();
+        self.loaded = loaded;
+        self.source_ids.clear();
 
         self.template_manager = Arc::new(template::TemplateManager::new(&self.config)?);
         self.cover_manager = Arc::new(CoverManager::new(&self.config)?);
         debug!("Template and cover managers updated successfully");
 
         for presence in self.media_players.values_mut() {
+            if presence.is_stalled() {
+                presence.update_managers(
+                    self.template_manager.clone(),
+                    self.cover_manager.clone(),
+                    self.config.clone(),
+                    cover_changed,
+                );
+                continue;
+            }
             let pid = presence.player_id();
             let url = presence.current_url();
             let title = presence.current_title();
@@ -135,11 +186,15 @@ impl Mprisence {
                     self.template_manager.clone(),
                     self.cover_manager.clone(),
                     self.config.clone(),
+                    cover_changed,
                 );
             }
         }
 
         self.media_players.retain(|_norm_id, presence| {
+            if presence.is_stalled() {
+                return true;
+            }
             let pid = presence.player_id();
             let url = presence.current_url();
             let title = presence.current_title();
@@ -176,6 +231,15 @@ impl Mprisence {
     }
 
     pub async fn update(&mut self) -> Result<(), MprisenceError> {
+        self.pass_started = std::time::Instant::now();
+        let result = self.update_pass().await;
+        for presence in self.media_players.values() {
+            presence.clear_snapshot();
+        }
+        result
+    }
+
+    async fn update_pass(&mut self) -> Result<(), MprisenceError> {
         trace!("Starting Discord presence update cycle");
 
         let discord_running = discord::is_discord_running();
@@ -192,33 +256,50 @@ impl Mprisence {
 
         trace!("Scanning for active media players");
 
-        let cfg = self.config.snapshot();
+        let cfg = self.loaded.clone();
         let selected =
             player::listing::select_active_players(&cfg).map_err(MprisenceError::Discovery)?;
         for warning in selected.warnings {
             warn!("Skipping MPRIS player after discovery failure: {}", warning);
         }
         if let Some(dbus) = &self.dbus {
-            let seen_ids: Vec<String> = selected
+            let mut source_ids = HashMap::new();
+            for p in selected
                 .shown
                 .values()
                 .flatten()
                 .chain(selected.hidden.iter())
                 .chain(selected.suppressed.iter())
-                .map(|p| {
-                    let bus = player::canonical_player_bus_name(p.bus_name());
-                    let md = p.get_metadata().ok();
-                    let url = md.as_ref().and_then(|m| m.url());
-                    let title = md.as_ref().and_then(|m| m.title());
-                    crate::players::source_id_for_live(&cfg, p.identity(), &bus, url, title)
-                })
-                .collect();
-            dbus.record_seen_players(seen_ids);
+            {
+                let md = p.get_metadata().ok();
+                let key: SourceKey = (
+                    p.identity().to_string(),
+                    player::canonical_player_bus_name(p.bus_name()),
+                    md.as_ref().and_then(|m| m.url()).map(str::to_string),
+                    md.as_ref().and_then(|m| m.title()).map(str::to_string),
+                );
+                let id = self.source_ids.remove(&key).unwrap_or_else(|| {
+                    crate::players::source_id_for_live(
+                        &cfg,
+                        &key.0,
+                        &key.1,
+                        key.2.as_deref(),
+                        key.3.as_deref(),
+                    )
+                });
+                source_ids.insert(key, id);
+            }
+            dbus.record_seen_players(source_ids.values().cloned());
+            self.source_ids = source_ids;
             let mut sig_parts: Vec<String> = selected
                 .shown
                 .values()
                 .flatten()
-                .map(|p| format!("s:{}", p.bus_name()))
+                .map(|p| {
+                    let status = p.get_playback_status().ok();
+                    let blocked = player::listing::is_streaming_blocked(&cfg, p);
+                    format!("s:{}:{status:?}:{blocked}", p.bus_name())
+                })
                 .chain(
                     selected
                         .hidden
@@ -231,10 +312,24 @@ impl Mprisence {
                         .iter()
                         .map(|p| format!("x:{}", p.bus_name())),
                 )
+                .chain(
+                    selected
+                        .stalled
+                        .iter()
+                        .map(|p| format!("z:{}:{}", p.bus_name, p.confirmed)),
+                )
                 .collect();
             sig_parts.sort_unstable();
             dbus.update_players_signature(sig_parts.join(","));
         }
+        // A player that has only just stopped answering may be busy, so it
+        // keeps its activity until a probe confirms otherwise.
+        let waiting: HashSet<String> = selected
+            .stalled
+            .iter()
+            .filter(|p| !p.confirmed)
+            .map(|p| p.unique_name.clone())
+            .collect();
         let candidates = selected.shown;
 
         // Phase 1.6: presence-key migration. When URL-merge changes the
@@ -247,6 +342,7 @@ impl Mprisence {
             let existing: HashMap<SmolStr, SmolStr> = self
                 .media_players
                 .iter()
+                .filter(|(_, p)| !waiting.contains(p.player_id().unique_name.as_str()))
                 .map(|(k, p)| (k.clone(), p.player_id().player_bus_name.clone()))
                 .collect();
 
@@ -413,6 +509,11 @@ impl Mprisence {
 
         // Phase 3: remove entries whose player has gone away or been reconfigured.
         self.media_players.retain(|norm_id, presence| {
+            if !current_norm_ids.contains(norm_id)
+                && waiting.contains(presence.player_id().unique_name.as_str())
+            {
+                return true;
+            }
             let (identity, player_bus_name) = {
                 let pid = presence.player_id();
                 (pid.identity.clone(), pid.player_bus_name.clone())
@@ -482,6 +583,15 @@ impl Mprisence {
         self.sync_dbus_state(discord::is_discord_running());
     }
 
+    /// When a presence has something to send that the last pass could not.
+    fn next_wake(&self) -> Option<std::time::Instant> {
+        self.media_players
+            .values()
+            .filter(|presence| !presence.is_stalled())
+            .filter_map(|presence| presence.next_wake(self.pass_started))
+            .min()
+    }
+
     async fn run_polling(&mut self) -> Result<(), MprisenceError> {
         let mut interval = tokio::time::interval(Duration::from_millis(self.config.interval()));
         let mut cache_cleanup_interval = tokio::time::interval(Duration::from_secs(6 * 60 * 60));
@@ -490,7 +600,13 @@ impl Mprisence {
         tokio::pin!(shutdown);
 
         loop {
+            let wake = self.next_wake();
             tokio::select! {
+                _ = wake_at(wake) => {
+                    if let Err(e) = self.update().await {
+                        error!("Failed to update presence: {}", e);
+                    }
+                }
                 _ = &mut shutdown => {
                     info!("Shutting down mprisence");
                     self.destroy_discord_clients();
@@ -521,13 +637,15 @@ impl Mprisence {
                             }
                             interval = tokio::time::interval(Duration::from_millis(self.config.interval()));
 
+                            let mut failed = None;
                             if let Err(e) = self.handle_config_change().await {
                                 error!("Failed to handle configuration change: {}", e);
+                                failed = Some(self.config.apply_error(&e.to_string()));
                             } else if let Err(e) = self.update().await {
                                 error!("Failed to refresh players after config reload: {}", e);
                             }
                             if let Some(dbus) = &self.dbus {
-                                dbus.update_config_error(None);
+                                dbus.update_config_error(failed);
                             }
                         },
                         config::ConfigChange::Error(e) => {
@@ -571,7 +689,13 @@ impl Mprisence {
         tokio::pin!(shutdown);
 
         loop {
+            let wake = self.next_wake();
             tokio::select! {
+                _ = wake_at(wake) => {
+                    if let Err(e) = self.update().await {
+                        error!("Failed to update presence: {}", e);
+                    }
+                }
                 _ = &mut shutdown => {
                     info!("Shutting down mprisence");
                     self.destroy_discord_clients();
@@ -621,14 +745,16 @@ impl Mprisence {
                             fallback_poll_interval = tokio::time::interval(
                                 Duration::from_millis(self.config.fallback_poll_interval()),
                             );
+                            let mut failed = None;
                             if let Err(e) = self.handle_config_change().await {
                                 error!("Failed to handle configuration change: {}", e);
+                                failed = Some(self.config.apply_error(&e.to_string()));
                             } else if let Err(e) = self.update().await {
                                 error!("Failed to refresh players after config reload: {}", e);
                             }
                             self.ensure_listeners(&event_tx);
                             if let Some(dbus) = &self.dbus {
-                                dbus.update_config_error(None);
+                                dbus.update_config_error(failed);
                             }
                         },
                         config::ConfigChange::Error(e) => {
@@ -674,7 +800,9 @@ impl Mprisence {
                     );
                     return;
                 }
-                match presence.handle_event(kind).await {
+                let handled = presence.handle_event(kind).await;
+                presence.clear_snapshot();
+                match handled {
                     Ok(outcome) => outcome,
                     Err(e) => {
                         warn!("handle_event failed for {}: {}", norm_id, e);
@@ -738,5 +866,12 @@ impl ShutdownHandle {
             return;
         }
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+async fn wake_at(at: Option<std::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at.into()).await,
+        None => std::future::pending().await,
     }
 }

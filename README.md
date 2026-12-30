@@ -146,8 +146,8 @@ mprisence autostart enable
 ```
 
 This reuses a packaged systemd user service when available. For source and
-`cargo install` builds, it creates a user service that points to the current
-binary. When no systemd user manager is available in a graphical session, it
+`cargo install` builds, it creates a user service that points to
+`mprisenced`. When no systemd user manager is available in a graphical session, it
 uses the freedesktop XDG Autostart specification instead. Standalone window
 managers may require a compatible XDG autostart runner.
 
@@ -179,7 +179,7 @@ mprisence status --json
 
 When a systemd user unit is installed, `start` and `stop` use
 `systemctl --user`. Otherwise they manage the process using its session bus
-name. If autostart is enabled, `mprisence stop` warns that mprisence will
+name, and also find a 1.11.1 or older mprisence, which has none. If autostart is enabled, `mprisence stop` warns that mprisence will
 start again at the next login.
 
 Inspect, show, hide, or add players and websites:
@@ -194,6 +194,28 @@ mprisence players add "Example" --website https://example.com
 
 JSON commands print `"format": 1` to stdout only, and errors print one plain
 sentence to stderr with a non-zero exit code.
+
+### 6. Desktop app (optional)
+
+`mprisence-desktop` is a window that shows what is being sent to Discord, turns
+players and websites on or off, and edits the text and cover of the Discord card.
+
+It is not in a published release or package yet, so build it from a clone of
+this repository. The app does not work with mprisence 1.11.1 or older, so
+install both from the same clone:
+
+```bash
+cargo install --path .
+cargo install --path desktop
+mprisence-desktop
+```
+
+It runs on Wayland and X11 and needs OpenGL, xkbcommon and fontconfig at run
+time. `cargo install` does not add an application menu entry.
+
+For a system tray icon, turn on "Show a tray icon" in Settings. GNOME needs the
+[AppIndicator extension](https://extensions.gnome.org/extension/615/appindicator-support/)
+to show it.
 
 ## Configuration
 
@@ -224,7 +246,9 @@ Reference files:
 
 Player preset keys are stable names. `match_patterns` selects the MPRIS
 sources they apply to. Unscoped patterns match either normalized identity or
-canonical bus name; `identity:` and `bus:` restrict the target:
+canonical bus name; `identity:` and `bus:` restrict the target. A `[player.*]`
+or `[web_player.*]` entry that sets `match_pattern` or `match_patterns` replaces
+the bundled patterns of that entry:
 
 ```toml
 [player.vlc]
@@ -420,7 +444,7 @@ cd extension && npm install && npm run build:firefox
 
 ### Release packages
 
-`./packaging/package.sh` builds the `.deb` and `.tar.gz` into `dist/` inside an Ubuntu 22.04 container, so it needs Docker.
+`./packaging/package.sh` builds the `.deb` and the `.tar.gz` archives into `dist/` inside an Ubuntu 22.04 container, so it needs Docker.
 
 ### Repository layout
 
@@ -428,6 +452,7 @@ cd extension && npm install && npm run build:firefox
 | --- | --- |
 | [`src/`](./src) | core daemon: MPRIS discovery, metadata, cover art, config, Discord presence |
 | [`src/web_bridge/`](./src/web_bridge) | native host mode for browser sources |
+| [`desktop/`](./desktop) | desktop app and tray icon |
 | [`extension/`](./extension) | browser extension for supported web players |
 | [`config/`](./config) | bundled defaults and example config |
 | [`tests/`](./tests) | integration and metadata tests |

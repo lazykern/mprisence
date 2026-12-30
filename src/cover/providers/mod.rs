@@ -11,7 +11,7 @@ pub mod catbox;
 pub mod imgbb;
 pub mod musicbrainz;
 
-const USER_AGENT: &str = concat!(
+pub(crate) const USER_AGENT: &str = concat!(
     env!("CARGO_PKG_NAME"),
     "/",
     env!("CARGO_PKG_VERSION"),
@@ -19,6 +19,19 @@ const USER_AGENT: &str = concat!(
     env!("CARGO_PKG_REPOSITORY"),
     " )"
 );
+
+/// A host can repeat the key or hash in its reply, which ends up in the log.
+fn redact(text: &str, secret: Option<&str>) -> String {
+    match secret.filter(|secret| !secret.is_empty()) {
+        Some(secret) => text.replace(secret, "<hidden>"),
+        None => text.to_string(),
+    }
+}
+
+/// Hidden before it is cut short, which could leave part of the secret.
+fn excerpt(text: &str, secret: Option<&str>) -> String {
+    redact(text, secret).chars().take(80).collect()
+}
 
 #[derive(Debug)]
 pub struct CoverResult {

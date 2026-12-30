@@ -110,6 +110,7 @@ class FakePlayer(dbus.service.Object):
         self._bus_suffix = bus_suffix
         self.identity = identity
         self.delay = delay
+        self.broken = False
         self.props = {
             "Identity": identity,
             "Volume": 1.0,
@@ -178,6 +179,8 @@ class FakePlayer(dbus.service.Object):
     def Get(self, interface, name):
         if self.delay and interface == ROOT and name == "Identity":
             time.sleep(self.delay)
+        if self.broken and name == "Metadata":
+            raise dbus.exceptions.DBusException("metadata is unreadable")
         return self.props[name]
 
     @dbus.service.method(PROPERTIES, in_signature="s", out_signature="a{sv}")
@@ -186,7 +189,10 @@ class FakePlayer(dbus.service.Object):
             time.sleep(self.delay)
         if interface == ROOT:
             return {"Identity": self.identity}
-        return dict(self.props)
+        props = dict(self.props)
+        if self.broken:
+            del props["Metadata"]
+        return props
 
 
 def read_frame(stream):
@@ -197,7 +203,7 @@ def read_frame(stream):
     return opcode, json.loads(stream.read(length))
 
 
-def serve_discord(listener, events, reply_mode=None):
+def serve_discord(listener, events, reply_mode=None, accepted=None):
     """Serve fake Discord IPC frames.
 
     If `reply_mode` is a dict with key `"refuse"` (a string reason or None),
@@ -209,6 +215,8 @@ def serve_discord(listener, events, reply_mode=None):
             conn, _ = listener.accept()
         except OSError:
             return
+        if accepted is not None:
+            accepted.append(conn)
 
         def handle(c):
             with c, c.makefile("rb") as s:
@@ -246,6 +254,34 @@ def serve_discord(listener, events, reply_mode=None):
                     pass
 
         threading.Thread(target=handle, args=(conn,), daemon=True).start()
+
+
+def serve_deaf_discord(listener, events, deaf_connections, connected):
+    """Accept the handshake, then refuse every write on the first `deaf_connections`."""
+    while True:
+        try:
+            conn, _ = listener.accept()
+        except OSError:
+            return
+        connected.append(time.monotonic())
+
+        def handle(c, deaf):
+            with c, c.makefile("rb") as s:
+                try:
+                    read_frame(s)
+                    if deaf:
+                        c.shutdown(socket.SHUT_RD)
+                    c.sendall(struct.pack("<II", 1, 2) + b"{}")
+                    while True:
+                        op, msg = read_frame(s)
+                        if op != 1:
+                            return
+                        if "activity" in msg.get("args", {}):
+                            events.put(msg["args"]["activity"])
+                except OSError:
+                    pass
+
+        threading.Thread(target=handle, args=(conn, len(connected) <= deaf_connections), daemon=True).start()
 
 
 def wait_for(fn, desc, timeout=10.0):
@@ -367,6 +403,66 @@ def test_killed_bus(daemon_bin):
         log = err_path.read_text()
         assert "Lost session bus connection" in log, f"missing disconnect warning in log:\n{log}"
     print("PASS: killed private bus leaves CPU flat (or exits) with single warning")
+
+
+def test_config_lines_once(cli_bin, daemon_bin):
+    """Reads that only answer a request say nothing about the file again."""
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        for sub in ("cfg/mprisence", "rt", "cache"):
+            (root / sub).mkdir(parents=True, mode=0o700)
+        cfg = root / "cfg/mprisence/config.toml"
+        text = (
+            'allowed_players = ["re:("]\n[cover.provider]\nprovider = []\n'
+            '[web_player.default]\nignore = true\n[web_player.broken]\nmatch_pattern = "re:["\n'
+        )
+        cfg.write_text(text)
+        env = dict(
+            os.environ,
+            XDG_CONFIG_HOME=str(root / "cfg"),
+            XDG_RUNTIME_DIR=str(root / "rt"),
+            XDG_CACHE_HOME=str(root / "cache"),
+            RUST_LOG="mprisence=info",
+        )
+        log = root / "daemon.log"
+        conn = dbus.bus.BusConnection(os.environ["DBUS_SESSION_BUS_ADDRESS"])
+
+        def said():
+            lines = log.read_text()
+            return tuple(lines.count(line) for line in ("Loading configuration", "is no longer supported", "Invalid pattern"))
+
+        def ask():
+            proxy = iface_proxy(conn)
+            for _ in range(3):
+                call_json(proxy, "GetSettings")
+                call_json(proxy, "GetPlayers")
+
+        with open(log, "w") as err:
+            daemon = _track_proc(subprocess.Popen([str(daemon_bin)], env=env, stdout=subprocess.DEVNULL, stderr=err))
+            try:
+                wait_for_bus(bus=conn)
+                ask()
+                assert said() == (1, 1, 2), log.read_text()
+                cfg.write_text(text + "# changed\n")
+                wait_for(lambda: "Reloading configuration" in log.read_text(), "reload")
+                time.sleep(1.0)
+                ask()
+                assert said() == (2, 2, 4), log.read_text()
+                iface_proxy(conn).SetSetting(dbus.Array(["interval"], signature="s"), "1500")
+                wait_for(lambda: log.read_text().count("Reloading configuration") == 2, "reload after a save")
+                time.sleep(1.0)
+                ask()
+                assert said() == (3, 3, 6), log.read_text()
+            finally:
+                _stop_proc(daemon)
+                conn.close()
+        for _ in range(2):
+            cli = subprocess.run([str(cli_bin), "players", "list"], env=env, capture_output=True, text=True, timeout=20)
+            assert cli.stderr.count("is no longer supported") == 1, cli.stderr
+            assert cli.stderr.count("Invalid pattern") == 2, cli.stderr
+        cli = subprocess.run([str(cli_bin), "players", "disable", "vlc"], env=env, capture_output=True, text=True, timeout=20)
+        assert cli.returncode == 0 and cli.stderr.count("is no longer supported") >= 1, cli.stderr
+    print("PASS: config warnings once per change of the file and once per command")
 
 
 def main():
@@ -849,6 +945,44 @@ def main():
                 assert shown_res["key"] == "custom_app" and shown_res["id"] == "player:custom_app"
                 assert {it["id"]: it for it in call_json(p, "GetPlayers")["players"]}["player:custom_app"]["shown"] is False
 
+                # A web address is reported as blocked until streaming is allowed
+                stream = FakePlayer("streamapp", "Stream App", mainloop=glib_ml)
+                glib_conns.append(stream.conn)
+                md = dict(stream.props["Metadata"])
+                md["xesam:url"] = dbus.String("https://open.spotify.com/track/1")
+                stream.props["Metadata"] = dbus.Dictionary(md, signature="sv")
+                call_json(p, "AddPlayer", "Stream App", "player", "streamapp")
+                flag = dbus.Array(["player", "stream_app", "allow_streaming"], signature="s")
+                call_json(p, "SetSetting", flag, "false")
+
+                def stream_row():
+                    return {it["id"]: it for it in call_json(p, "GetPlayers")["players"]}["player:stream_app"]
+
+                row = stream_row()
+                assert row["running"] is True and row["blocked_option"] == "allow_streaming", row
+                assert row["blocked_reason"], row
+                call_json(p, "SetSetting", flag, "true")
+                row = stream_row()
+                assert row["blocked_option"] is None and row["blocked_reason"] is None, row
+                call_json(p, "SetSetting", flag, "false")
+                time.sleep(6.0)
+                while not changed.empty():
+                    changed.get_nowait()
+                md["xesam:url"] = dbus.String("file:///music/streamapp.flac")
+                stream.props["Metadata"] = dbus.Dictionary(md, signature="sv")
+                told = []
+                deadline = time.monotonic() + 8.0
+                while time.monotonic() < deadline and "players" not in told:
+                    try:
+                        told.append(changed.get(timeout=0.05))
+                    except queue.Empty:
+                        pass
+                assert "players" in told, f"no players signal when the block ended: {told}"
+                assert stream_row()["blocked_option"] is None, stream_row()
+                stream.close()
+                call_json(p, "RemoveEntry", "player", "stream_app")
+                print("PASS: streaming block reported while the track is a web address")
+
                 # Adding existing player changes nothing and reports which entry it is
                 before_dup = cfg_path.read_text()
                 dup = call_json(p, "AddPlayer", "Custom App Again", "player", "customapp")
@@ -928,8 +1062,26 @@ def main():
                 expect_dbus_err(p, "RemoveEntry", "player", "vlc")
                 expect_dbus_err(p, "RemoveEntry", "player", "default")
                 expect_dbus_err(p, "RemoveEntry", "player", "missing")
-                call_json(p, "RemoveEntry", "player", "custom_app")
+                before_remove = cfg_path.read_text()
+                removed = call_json(p, "RemoveEntry", "player", "custom_app")
                 assert "[player.custom_app]" not in cfg_path.read_text()
+                assert "SECRET" not in json.dumps(removed).upper(), removed
+                no_changes = dbus.Array([], signature="(ass)")
+                call_json(p, "UndoWrite", removed["undo"], no_changes)
+                assert cfg_path.read_text() == before_remove
+                expect_dbus_err(p, "UndoWrite", removed["undo"], no_changes)
+                expect_dbus_err(p, "UndoWrite", "not a token", no_changes)
+                assert cfg_path.read_text() == before_remove
+                call_json(p, "RemoveEntry", "player", "custom_app")
+                path = dbus.Array(["interval"], signature="s")
+                written = call_json(p, "SetSetting", path, "4444")
+                call_json(p, "UndoWrite", written["undo"], dbus.Array([(path, "3333")], signature="(ass)"))
+                assert "interval = 3333 # keep inline" in cfg_path.read_text()
+                secret = dbus.Array(["cover", "provider", "imgbb", "api_key"], signature="s")
+                was = cfg_path.read_text()
+                assert "undo" not in call_json(p, "SetSetting", secret, '"SECRET_new"')
+                assert "undo" not in call_json(p, "ResetSetting", secret)
+                cfg_path.write_text(was)
                 call_json(p, "ResetSetting", dbus.Array(["allowed_players"], signature="s"))
                 print("PASS: SetPlayerShown, AddPlayerWithDetails, SetSettings, inline comments, AllowAndShowPlayer, RemoveEntry")
 
@@ -965,6 +1117,20 @@ def main():
                 print("PASS: concurrent D-Bus and CLI edits")
 
                 # 9. Broken config and read-only config
+                good = cfg_path.read_text()
+                cfg_path.write_text(
+                    "event_driven = true\n[template]\ndetails = \"{{#if title}}\"\n"
+                )
+                st_line = wait_for(
+                    lambda: (s := call_json(p, "GetState")) if call_json(p, "GetState")["config_error"] else None,
+                    "config_error on a text line mistake",
+                    timeout=6.0,
+                )
+                assert "details" in st_line["config_error"], st_line
+                assert st_line["config_error_line"] == 3, st_line
+                cfg_path.write_text(good)
+                wait_for(lambda: call_json(p, "GetState")["config_error"] is None, "text line mistake cleared", timeout=6.0)
+
                 cfg_path.write_text("event_driven = true\nbroken = [toml\n")
                 st_err = wait_for(
                     lambda: (s := call_json(p, "GetState")) if call_json(p, "GetState")["config_error"] else None,
@@ -1034,7 +1200,77 @@ def main():
                 cfg_path.chmod(0o644)
                 print("PASS: broken config fallback+line, backup/restore/undo with symlink, read-only config")
 
-                # 10. Caller that never reads replies + large messages + bursts + Discord disconnect
+                # 10. No reply or log line repeats text from a config with a mistake
+                mark = "MARKSECRET9f2c"
+                imgbb = "[cover.provider.imgbb]\n"
+                catbox = "[cover.provider.catbox]\n"
+                mistakes = [
+                    imgbb + f'api_key = "{mark}\n',
+                    imgbb + f"api_key = '{mark}\n",
+                    imgbb + f'api_key = {mark}"\n',
+                    imgbb + f'api_key = "{mark}" {mark}\n',
+                    catbox + f"user_hash = {mark}\n",
+                    imgbb + f'api_key = """{mark}\nexpiration = 0\n',
+                    imgbb + f'expiration = "\napi_key = "{mark}"\n',
+                    imgbb + f"{mark}\n",
+                    imgbb + f"{mark} = 1\n{mark} = 2\n",
+                    f"[{mark}\n",
+                    imgbb + "api_key = 918273645\n",
+                    imgbb + f'api_key = ["{mark}"]\n',
+                    f"[cover.provider.imgbb.api_key]\n{mark} = 1\n",
+                    catbox + "user_hash = 918273645\n",
+                    catbox + f'user_hash = ["{mark}"]\n',
+                    catbox + f'user_hash = {{ {mark} = "{mark}" }}\n',
+                    f'interval = "{mark}"\n',
+                    f'[player.{mark}]\nshow_icon = "{mark}"\n',
+                    f'[web_player.{mark}]\nignore = "{mark}"\n',
+                    f"[interval]\n{mark} = 1\n",
+                ]
+                secrets = (mark, "918273645")
+                no_undo = dbus.Array([], signature="(ass)")
+                interval = dbus.Array(["interval"], signature="s")
+                good = "event_driven = true\n"
+
+                def reply_of(method, *args):
+                    try:
+                        return str(getattr(p, method)(*args))
+                    except dbus.exceptions.DBusException as e:
+                        return str(e)
+
+                for text in mistakes:
+                    cfg_path.write_text(good)
+                    wait_for(lambda: call_json(p, "GetState")["config_error"] is None, "good config", timeout=6.0)
+                    token = call_json(p, "SetSetting", interval, "3000")["undo"]
+                    cfg_path.write_text(text)
+                    wait_for(lambda: call_json(p, "GetState")["config_error"], f"config_error for {text!r}", timeout=6.0)
+                    for method, *args in (
+                        ("GetState",),
+                        ("GetSettings",),
+                        ("GetPlayers",),
+                        ("SetSetting", interval, "4000"),
+                        ("SetSettings", dbus.Array([(interval, "4000")], signature="(ass)")),
+                        ("ResetSetting", interval),
+                        ("UndoWrite", token, no_undo),
+                        ("SetPlayerShown", "player:vlc", False),
+                        ("AllowAndShowPlayer", "player:vlc"),
+                        ("AddPlayer", "NewApp", "player", "newapp"),
+                        ("AddPlayerWithDetails", "NewApp", "player", "newapp", "", ""),
+                        ("RemoveEntry", "player", "newapp"),
+                        ("PreviewText", dbus.Array(["{{title}}"], signature="s")),
+                        ("BackupConfig",),
+                        ("RestoreDefaults",),
+                        ("UndoRestoreDefaults",),
+                    ):
+                        reply = reply_of(method, *args)
+                        assert not any(x in reply for x in secrets), f"{method} repeats text from {text!r}: {reply}"
+                cfg_path.write_text(good)
+                wait_for(lambda: call_json(p, "GetState")["config_error"] is None, "good config", timeout=6.0)
+                stderr_file.flush()
+                log = (root / "daemon.log").read_text()
+                assert not any(x in log for x in secrets), [l for l in log.splitlines() if any(x in l for x in secrets)][:5]
+                print("PASS: no D-Bus reply or log line repeats text from a config with a mistake")
+
+                # 11. Caller that never reads replies + large messages + bursts + Discord disconnect
                 raw_conn = dbus.bus.BusConnection(os.environ["DBUS_SESSION_BUS_ADDRESS"])
                 for _ in range(5):
                     m = dbus.lowlevel.MethodCallMessage(BUS_NAME, OBJ_PATH, IFACE, "GetState")
@@ -1112,7 +1348,7 @@ def main():
                 if slow_player:
                     slow_player.close()
 
-            # 11. Bus name already taken -> daemon still runs and reaches Discord
+            # 11. Bus name already taken -> this daemon stops and sends nothing
             holder = dbus.bus.BusConnection(bus_addr)
             _name = dbus.service.BusName(BUS_NAME, holder)
             events2 = queue.Queue()
@@ -1125,19 +1361,22 @@ def main():
             err2_file = open(root / "daemon2.log", "w+")
             d2 = _track_proc(subprocess.Popen([str(daemon_bin)], env=env, stdout=subprocess.DEVNULL, stderr=err2_file, text=True))
             try:
-                wait_for(lambda: not events2.empty(), "Discord push with bus name taken", timeout=8.0)
+                assert d2.wait(timeout=8) == 0
+                assert events2.empty(), "a second service must not reach Discord"
             finally:
                 _stop_proc(d2)
                 err2_file.flush()
                 err2_file.close()
                 err2 = (root / "daemon2.log").read_text()
-                assert "already taken" in err2, err2
+                assert "already running" in err2, err2
                 sock2.close()
                 sock_path.unlink(missing_ok=True)
                 p2.close()
                 del _name
                 holder.close()
-            print("PASS: bus name already taken fallback")
+            print("PASS: stops when the bus name is taken")
+
+            test_config_lines_once(cli_bin, daemon_bin)
 
             # 12. Hand-written interval = 0 and fallback_poll_interval = 0 do not panic
             for toml_text in (
@@ -1152,6 +1391,119 @@ def main():
                 finally:
                     _stop_proc(dp)
             print("PASS: interval=0 and fallback_poll_interval=0 do not panic")
+
+            # 13. A ticked, playing player that is not on Discord says why
+            cfg_path.write_text(
+                "event_driven = true\nfallback_poll_interval = 500\n[cover.provider]\nprovider = []\n"
+            )
+            sock_path.unlink(missing_ok=True)
+            stale = socket.socket(socket.AF_UNIX)
+            stale.bind(str(sock_path))
+            stale.close()
+            why = FakePlayer("strawberry", "Strawberry", mainloop=glib_ml)
+            glib_conns.append(why.conn)
+            d3 = _track_proc(subprocess.Popen([str(daemon_bin)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+            sock3 = None
+            try:
+                wait_for_bus(bus=call_bus)
+                p3 = iface_proxy(call_bus)
+
+                def expect_reason(reason):
+                    told = []
+
+                    def matches():
+                        while not changed.empty():
+                            told.append(changed.get_nowait())
+                        rows = {it["id"]: it for it in call_json(p3, "GetPlayers")["players"]}
+                        row = rows["player:strawberry"]
+                        return row["running"] and row["not_shown_reason"] == reason and "players" in told
+
+                    wait_for(matches, f"not_shown_reason={reason} with a players signal", timeout=20.0)
+
+                accepted = []
+
+                def listen_again():
+                    sock_path.unlink()
+                    server = socket.socket(socket.AF_UNIX)
+                    server.bind(str(sock_path))
+                    server.listen()
+                    threading.Thread(target=serve_discord, args=(server, queue.Queue(), None, accepted), daemon=True).start()
+                    return server
+
+                expect_reason("discord_connection")
+                while not changed.empty():
+                    changed.get_nowait()
+                sock3 = listen_again()
+                expect_reason(None)
+
+                # Discord dies after a push and leaves its socket file behind
+                sock3.shutdown(socket.SHUT_RDWR)
+                sock3.close()
+                for connection in accepted:
+                    connection.shutdown(socket.SHUT_RDWR)
+                while not changed.empty():
+                    changed.get_nowait()
+                why.set_track("After The Crash", "/t/crash")
+                expect_reason("discord_connection")
+                assert call_json(p3, "GetState")["activities"] == []
+                while not changed.empty():
+                    changed.get_nowait()
+                sock3 = listen_again()
+                expect_reason(None)
+                wait_for(lambda: call_json(p3, "GetState")["activities"], "activity after Discord returns", timeout=20.0)
+
+                why.broken = True
+                _stop_proc(d3)
+                while not changed.empty():
+                    changed.get_nowait()
+                d3 = _track_proc(subprocess.Popen([str(daemon_bin)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                wait_for_bus(bus=call_bus)
+                p3 = iface_proxy(call_bus)
+                expect_reason("unreadable_player")
+                why.broken = False
+                expect_reason(None)
+
+                why.props["Position"] = dbus.Int64(200_000_000)
+                why.set_track("Ended Song", "/t/ended")
+                expect_reason("stalled")
+                why.props["Position"] = dbus.Int64(5_000_000)
+                why.set_track("Next Song", "/t/next")
+                expect_reason(None)
+            finally:
+                _stop_proc(d3)
+                if sock3 is not None:
+                    sock3.close()
+                sock_path.unlink(missing_ok=True)
+                why.close()
+            print("PASS: not_shown_reason for connection, unreadable player and stall")
+
+            # 14. A first push that fails to write is retried, at the reconnect pace
+            for deaf_connections in (1, 1000):
+                server = socket.socket(socket.AF_UNIX)
+                server.bind(str(sock_path))
+                server.listen()
+                connected = []
+                pushed = queue.Queue()
+                threading.Thread(
+                    target=serve_deaf_discord, args=(server, pushed, deaf_connections, connected), daemon=True
+                ).start()
+                retried = FakePlayer("strawberry", "Strawberry", mainloop=glib_ml)
+                glib_conns.append(retried.conn)
+                d4 = _track_proc(subprocess.Popen([str(daemon_bin)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                try:
+                    if deaf_connections == 1:
+                        activity = pushed.get(timeout=25.0)
+                        assert activity["details"] == "DBus Test Song", activity
+                    else:
+                        wait_for(lambda: len(connected) >= 3, "two reconnects", timeout=35.0)
+                        gaps = [later - earlier for earlier, later in zip(connected, connected[1:])]
+                        assert min(gaps) >= 9.0, f"reconnecting too fast: {gaps}"
+                finally:
+                    _stop_proc(d4)
+                    server.close()
+                    sock_path.unlink(missing_ok=True)
+                    retried.close()
+            print("PASS: failed first push is retried without hammering Discord")
     finally:
         if call_bus is not None:
             call_bus.close()

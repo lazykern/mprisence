@@ -1,6 +1,11 @@
 use std::{
-    env, fs,
-    os::unix::process::CommandExt,
+    env,
+    ffi::{OsStr, OsString},
+    fs,
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::{ffi::OsStrExt, fs::MetadataExt, process::CommandExt},
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
@@ -23,6 +28,10 @@ const DAEMON_NAME: &str = "mprisenced";
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_STEP: Duration = Duration::from_millis(50);
+/// The service of 1.11.1 and earlier, which has no bus name.
+const OLD_DAEMON_NAME: &str = "mprisence";
+/// A new `mprisence` looks like the old service until it has become `mprisenced`.
+const SETTLE_TIME: Duration = Duration::from_secs(2);
 
 fn is_valid_daemon_candidate(candidate: &Path, real_current: &Path) -> bool {
     if !candidate.is_file() {
@@ -71,12 +80,30 @@ pub fn exec_daemon() -> Result<(), String> {
     Err(format!("Could not start {}: {err}", daemon.display()))
 }
 
-pub async fn claim_bus_name() -> Option<Arc<SyncConnection>> {
+/// Whether this process may be the service.
+pub enum Claim {
+    Owner(Arc<SyncConnection>),
+    /// Another service has the name and is not on its way out.
+    Taken,
+    /// There is no bus to claim the name on.
+    NoBus,
+}
+
+impl Claim {
+    pub fn owner(self) -> Option<Arc<SyncConnection>> {
+        match self {
+            Self::Owner(conn) => Some(conn),
+            Self::Taken | Self::NoBus => None,
+        }
+    }
+}
+
+pub async fn claim_bus_name() -> Claim {
     let mut channel = match Channel::get_private(BusType::Session) {
         Ok(ch) => ch,
         Err(err) => {
             warn!("Failed to connect to session bus to claim {BUS_NAME}: {err}");
-            return None;
+            return Claim::NoBus;
         }
     };
     channel.set_watch_enabled(true);
@@ -97,19 +124,22 @@ pub async fn claim_bus_name() -> Option<Arc<SyncConnection>> {
             warn!("Lost session bus connection: {err}");
         }
     });
-    match conn.request_name(BUS_NAME, false, false, true).await {
-        Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => Some(conn),
-        Ok(_) => {
-            warn!("D-Bus name {BUS_NAME} is already taken by another instance");
-            res_handle.abort();
-            None
+    let deadline = Instant::now() + SETTLE_TIME;
+    let claim = loop {
+        match conn.request_name(BUS_NAME, false, false, true).await {
+            Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => {
+                return Claim::Owner(conn)
+            }
+            Ok(_) if Instant::now() >= deadline => break Claim::Taken,
+            Ok(_) => tokio::time::sleep(POLL_STEP).await,
+            Err(err) => {
+                warn!("Failed to claim D-Bus name {BUS_NAME}: {err}");
+                break Claim::NoBus;
+            }
         }
-        Err(err) => {
-            warn!("Failed to claim D-Bus name {BUS_NAME}: {err}");
-            res_handle.abort();
-            None
-        }
-    }
+    };
+    res_handle.abort();
+    claim
 }
 
 pub fn daemon_pid() -> Option<u32> {
@@ -129,12 +159,187 @@ pub fn daemon_pid() -> Option<u32> {
     Some(pid)
 }
 
+/// What a process must share with this one to be our old service.
+struct Ours {
+    uid: u32,
+    bus: OsString,
+    pid_namespace: PathBuf,
+}
+
+impl Ours {
+    fn current() -> Option<Self> {
+        Some(Self {
+            uid: fs::metadata("/proc/self").ok()?.uid(),
+            bus: env::var_os("DBUS_SESSION_BUS_ADDRESS")?,
+            pid_namespace: fs::read_link("/proc/self/ns/pid").ok()?,
+        })
+    }
+}
+
+/// `process` is a `/proc/PID` folder. Anything that cannot be read is not a match.
+fn is_old_daemon(process: &Path, ours: &Ours) -> bool {
+    let matches = || -> Option<bool> {
+        let cmdline = fs::read(process.join("cmdline")).ok()?;
+        // Only the service runs without arguments.
+        let argv0 = cmdline.strip_suffix(b"\0").filter(|a| !a.contains(&0))?;
+        let exe = fs::read_link(process.join("exe")).ok()?;
+        let exe = exe.as_os_str().as_bytes();
+        let exe = Path::new(OsStr::from_bytes(
+            exe.strip_suffix(b" (deleted)").unwrap_or(exe),
+        ));
+        let exe_name = exe.file_name()?;
+        let named = exe_name == OLD_DAEMON_NAME
+            || Path::new(OsStr::from_bytes(argv0)).file_name()? == OLD_DAEMON_NAME;
+        if !named || exe_name == DAEMON_NAME {
+            return Some(false);
+        }
+        let environ = fs::read(process.join("environ")).ok()?;
+        let bus = environ
+            .split(|b| *b == 0)
+            .find_map(|entry| entry.strip_prefix(b"DBUS_SESSION_BUS_ADDRESS="))?;
+        Some(
+            bus == ours.bus.as_bytes()
+                && fs::metadata(process).ok()?.uid() == ours.uid
+                && fs::read_link(process.join("ns/pid")).ok()? == ours.pid_namespace,
+        )
+    };
+    matches() == Some(true)
+}
+
+fn proc_dir(pid: u32) -> PathBuf {
+    PathBuf::from(format!("/proc/{pid}"))
+}
+
+fn old_daemons() -> Vec<u32> {
+    let (Some(ours), Ok(processes)) = (Ours::current(), fs::read_dir("/proc")) else {
+        return Vec::new();
+    };
+    processes
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .filter(|&pid| pid != std::process::id() && is_old_daemon(&proc_dir(pid), &ours))
+        .collect()
+}
+
+fn age(pid: u32) -> Option<Duration> {
+    let stat = fs::read_to_string(proc_dir(pid).join("stat")).ok()?;
+    let started: f64 = stat
+        .rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()?;
+    let uptime = fs::read_to_string("/proc/uptime").ok()?;
+    let uptime: f64 = uptime.split_whitespace().next()?.parse().ok()?;
+    // SAFETY: sysconf reads a constant of the system.
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
+    Duration::try_from_secs_f64((uptime - started / ticks).max(0.0)).ok()
+}
+
+/// The old services that are still one after `SETTLE_TIME`.
+fn settled_old_daemons() -> Vec<u32> {
+    let found = old_daemons();
+    let young = found
+        .iter()
+        .filter_map(|&pid| SETTLE_TIME.checked_sub(age(pid)?))
+        .max();
+    match young {
+        Some(wait) => {
+            thread::sleep(wait);
+            old_daemons()
+        }
+        None => found,
+    }
+}
+
+/// A handle that still means the same process after its number is reused.
+fn pidfd_open(pid: u32) -> Option<OwnedFd> {
+    // SAFETY: the call takes a number and flags and returns a new descriptor.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+    // SAFETY: a descriptor that is not negative is open and owned by nobody else.
+    (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as i32) })
+}
+
+fn has_exited(process: &OwnedFd) -> bool {
+    let mut poll = libc::pollfd {
+        fd: process.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid entry, and no waiting.
+    unsafe { libc::poll(&mut poll, 1, 0) > 0 }
+}
+
+/// Returns whether there was an old service to stop.
+pub(crate) fn stop_old_daemons() -> Result<bool, String> {
+    let found = settled_old_daemons();
+    let Some(ours) = Ours::current() else {
+        return Ok(false);
+    };
+    let mut signalled = Vec::new();
+    for pid in found {
+        let cannot = || format!("Could not stop the older mprisence (process {pid}).");
+        let Some(process) = pidfd_open(pid) else {
+            if is_old_daemon(&proc_dir(pid), &ours) {
+                return Err(cannot());
+            }
+            continue;
+        };
+        // Asked again with the handle held, so the signal reaches what was checked.
+        if !is_old_daemon(&proc_dir(pid), &ours) {
+            continue;
+        }
+        // SAFETY: an open pidfd, a signal number and no extra data.
+        let sent = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                process.as_raw_fd(),
+                libc::SIGTERM,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        };
+        if sent != 0 && !has_exited(&process) {
+            return Err(cannot());
+        }
+        signalled.push((pid, process));
+    }
+    let deadline = Instant::now() + STOP_TIMEOUT;
+    while let Some((pid, _)) = signalled.iter().find(|(_, p)| !has_exited(p)) {
+        if Instant::now() >= deadline {
+            return Err(format!("The older mprisence (process {pid}) did not stop."));
+        }
+        thread::sleep(POLL_STEP);
+    }
+    Ok(!signalled.is_empty())
+}
+
+/// Two services would show two cards. A 1.11.1 does not know about the bus name, so it is
+/// the new one that has to act.
+pub(crate) async fn replace_old_daemons() {
+    match tokio::task::spawn_blocking(stop_old_daemons).await {
+        Ok(Ok(true)) => log::info!("Stopped an older mprisence that was still running"),
+        Ok(Ok(false)) => {}
+        Ok(Err(err)) => warn!("{err}"),
+        Err(err) => warn!("Could not look for an older mprisence: {err}"),
+    }
+}
+
 pub fn is_running() -> bool {
-    daemon_pid().is_some() || autostart::status().systemd.active == Some(true)
+    daemon_pid().is_some() || runs_without_a_name()
+}
+
+/// For a caller that found no owner of the bus name.
+pub fn runs_without_a_name() -> bool {
+    autostart::systemd_active() == Some(true) || !old_daemons().is_empty()
 }
 
 pub fn start() -> Result<String, String> {
-    let st = autostart::status();
+    let mut st = autostart::status();
+    if daemon_pid().is_none() && !settled_old_daemons().is_empty() {
+        stop()?;
+        st = autostart::status();
+    }
     if st.systemd.active == Some(true) || daemon_pid().is_some() {
         return Ok("mprisence is already running".to_string());
     }
@@ -196,23 +401,159 @@ pub fn stop() -> Result<String, String> {
         stopped_any = true;
     }
 
+    if stopped_any {
+        let deadline = Instant::now() + STOP_TIMEOUT;
+        while daemon_pid().is_some() || (use_systemd && autostart::systemd_active() == Some(true)) {
+            if Instant::now() >= deadline {
+                return Err("mprisence did not stop in time".to_string());
+            }
+            thread::sleep(POLL_STEP);
+        }
+    }
+
+    // Last, so that a process of the unit is stopped by systemd and not restarted.
+    stopped_any |= stop_old_daemons()?;
+
     if !stopped_any {
         return Ok("mprisence is not running".to_string());
     }
 
-    let deadline = Instant::now() + STOP_TIMEOUT;
-    while Instant::now() < deadline {
-        let bus_gone = daemon_pid().is_none();
-        let unit_gone = !use_systemd || autostart::systemd_active() != Some(true);
-        if bus_gone && unit_gone {
-            return Ok(if st.enabled() {
-                "mprisence stopped (autostart is on, so it will start again at your next login; use `mprisence autostart disable` to turn it off)".to_string()
-            } else {
-                "mprisence stopped".to_string()
-            });
+    Ok(if st.enabled() {
+        "mprisence stopped (autostart is on, so it will start again at your next login; use `mprisence autostart disable` to turn it off)".to_string()
+    } else {
+        "mprisence stopped".to_string()
+    })
+}
+
+#[cfg(test)]
+mod old_daemon_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const BUS: &str = "unix:path=/run/user/1000/bus";
+
+    struct Process(PathBuf);
+
+    impl Drop for Process {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
         }
-        thread::sleep(POLL_STEP);
     }
 
-    Err("mprisence did not stop in time".to_string())
+    impl Process {
+        fn new(exe: &str, cmdline: &str, bus: &str) -> Self {
+            static MADE: AtomicUsize = AtomicUsize::new(0);
+            let n = MADE.fetch_add(1, Ordering::Relaxed);
+            let dir = env::temp_dir().join(format!("mprisence-proc-{}-{n}", std::process::id()));
+            fs::create_dir_all(dir.join("ns")).unwrap();
+            symlink(exe, dir.join("exe")).unwrap();
+            symlink("pid:[1]", dir.join("ns/pid")).unwrap();
+            fs::write(dir.join("cmdline"), cmdline).unwrap();
+            fs::write(
+                dir.join("environ"),
+                format!("HOME=/h\0DBUS_SESSION_BUS_ADDRESS={bus}\0"),
+            )
+            .unwrap();
+            Self(dir)
+        }
+
+        fn matches(&self) -> bool {
+            is_old_daemon(&self.0, &ours())
+        }
+    }
+
+    fn ours() -> Ours {
+        Ours {
+            uid: fs::metadata("/proc/self").unwrap().uid(),
+            bus: BUS.into(),
+            pid_namespace: "pid:[1]".into(),
+        }
+    }
+
+    fn old() -> Process {
+        Process::new("/usr/bin/mprisence", "/usr/bin/mprisence\0", BUS)
+    }
+
+    #[test]
+    fn the_old_service_is_known_by_its_file_or_its_first_argument() {
+        for (exe, cmdline) in [
+            ("/usr/bin/mprisence", "mprisence\0"),
+            ("/usr/bin/mprisence (deleted)", "/usr/bin/mprisence\0"),
+            ("/store/.mprisence-wrapped", "/usr/bin/mprisence\0"),
+            ("/usr/bin/mprisence", "presence\0"),
+        ] {
+            assert!(
+                Process::new(exe, cmdline, BUS).matches(),
+                "{exe} {cmdline:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_programs_are_left_alone() {
+        for (exe, cmdline) in [
+            ("/usr/bin/mprisenced", "/usr/bin/mprisence\0"),
+            ("/usr/bin/mprisenced", "/usr/bin/mprisenced\0"),
+            ("/usr/bin/mprisence-desktop", "mprisence-desktop\0"),
+            ("/usr/bin/bash", "bash\0"),
+        ] {
+            assert!(
+                !Process::new(exe, cmdline, BUS).matches(),
+                "{exe} {cmdline:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_command_or_the_browser_host_is_not_the_service() {
+        for args in [
+            "players\0list\0",
+            "status\0",
+            "web\0host\0",
+            "chrome-extension://abc/\0",
+            "/h/io.github.lazykern.mprisence.web.json\0mprisence@lazykern.github.io\0",
+            "\0",
+        ] {
+            let cmdline = format!("/usr/bin/mprisence\0{args}");
+            assert!(
+                !Process::new("/usr/bin/mprisence", &cmdline, BUS).matches(),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_service_on_another_bus_is_not_ours() {
+        for bus in [
+            "unix:path=/tmp/other",
+            "unix:path=/run/user/1000/bus,guid=1",
+        ] {
+            assert!(!Process::new("/usr/bin/mprisence", "mprisence\0", bus).matches());
+        }
+        let unset = old();
+        fs::write(unset.0.join("environ"), "HOME=/h\0").unwrap();
+        assert!(!unset.matches());
+    }
+
+    #[test]
+    fn another_user_or_container_is_not_ours() {
+        let process = old();
+        let mut other = ours();
+        other.uid += 1;
+        assert!(!is_old_daemon(&process.0, &other));
+        let mut other = ours();
+        other.pid_namespace = "pid:[2]".into();
+        assert!(!is_old_daemon(&process.0, &other));
+    }
+
+    #[test]
+    fn what_cannot_be_read_is_not_a_match() {
+        assert!(old().matches());
+        for part in ["cmdline", "exe", "environ", "ns/pid"] {
+            let process = old();
+            fs::remove_file(process.0.join(part)).unwrap();
+            assert!(!process.matches(), "{part}");
+        }
+    }
 }

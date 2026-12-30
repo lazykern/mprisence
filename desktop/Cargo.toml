@@ -1,0 +1,42 @@
+[package]
+name = "mprisence-desktop"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Desktop window and system tray for mprisence"
+
+[[bin]]
+name = "mprisence-desktop"
+path = "src/main.rs"
+
+[dependencies]
+mprisence = { path = "..", default-features = false }
+resvg = { version = "0.51.0", default-features = false }
+eframe = { version = "0.38.1", default-features = false, features = [
+    "glow",
+    "accesskit",
+    "clipboard",
+    "system_fonts",
+    "wayland",
+    "x11",
+] }
+egui = { version = "0.38.1", default-features = false, features = ["default_fonts"] }
+dbus = "0.9.12"
+dbus-crossroads = "0.5.3"
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+log = "0.4.34"
+env_logger = "0.11.11"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0"
+unicode-bidi = "0.3.18"
+url = "2.5.8"
+base64 = "0.23.1"
+raw-window-handle = "0.6"
+wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+
+[dev-dependencies]
+egui_kittest = { version = "0.38.1", features = ["eframe"] }
+tokio = { version = "1.53.1", features = ["rt-multi-thread"] }
+toml = "1.1.6"

@@ -1,7 +1,39 @@
 #!/bin/sh
 set -e
 
-echo "Stopping and disabling mprisence service..."
-systemctl --user disable --now mprisence.service >/dev/null 2>&1 || :
+user_systemctl() {
+    user=$1
+    runtime=$2
+    shift 2
+    runuser -u "$user" -- env XDG_RUNTIME_DIR="$runtime" systemctl --user "$@" 2>/dev/null
+}
+
+for_each_user_manager() {
+    [ -d /run/systemd/system ] || return 0
+    for runtime in /run/user/*; do
+        [ -S "$runtime/systemd/private" ] || continue
+        user=$(id -nu "${runtime##*/}" 2>/dev/null) || continue
+        "$1" "$user" "$runtime" || :
+    done
+}
+
+disable_packaged_unit() {
+    path=$(user_systemctl "$1" "$2" show mprisence.service --property FragmentPath --value) || return 0
+    case $path in
+        /usr/lib/systemd/user/mprisence.service | /lib/systemd/user/mprisence.service) ;;
+        *) return 0 ;;
+    esac
+    user_systemctl "$1" "$2" is-enabled --quiet mprisence.service ||
+        user_systemctl "$1" "$2" is-active --quiet mprisence.service ||
+        return 0
+    if user_systemctl "$1" "$2" disable --now mprisence.service; then
+        echo "Stopped and disabled mprisence for $1."
+    fi
+}
+
+if [ "$1" = remove ]; then
+    for_each_user_manager disable_packaged_unit
+    echo "Anyone else who enabled mprisence can run: systemctl --user disable mprisence.service"
+fi
 
 exit 0
