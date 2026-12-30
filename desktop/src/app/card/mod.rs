@@ -286,6 +286,12 @@ impl CardEditor {
         }
     }
 
+    pub(super) fn renamed(&mut self, from: &str, to: &str) {
+        if let Some(panel) = self.open.as_mut().filter(|p| p.player_id == from) {
+            panel.player_id = to.to_string();
+        }
+    }
+
     pub fn follow(&mut self, player_id: &str, player_name: &str) {
         self.leave_line();
         self.every = None;

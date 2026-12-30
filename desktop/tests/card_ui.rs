@@ -570,6 +570,26 @@ fn typing_while_a_close_save_waits_is_not_lost() {
 }
 
 #[test]
+fn a_panel_follows_its_player_to_the_new_id() {
+    let mut snap = playing();
+    for act in &mut snap.state.as_mut().unwrap().activities {
+        if act.player_id == "player:vlc" {
+            act.player_id = "new-player:bus:vlc".into();
+        }
+    }
+    let file = format!("{FILE}[player.vlc]\nignore = false\n");
+    let mut page = Page::with(snap, &file, Part::Name);
+    page.harness
+        .get_by_role_and_label(Role::Button, "Turn on VLC");
+    let view = page.harness.state_mut();
+    view.player_renamed("new-player:bus:vlc", "player:vlc");
+    view.snapshot.state = playing().state;
+    page.settle();
+    assert!(page.harness.query_by_label("Turn on VLC").is_none());
+    page.field("Name");
+}
+
+#[test]
 fn pieces_add_move_and_remove() {
     let mut page = Page::new(FILE, Part::First);
     page.button("Pieces");

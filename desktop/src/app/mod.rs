@@ -168,7 +168,10 @@ impl DesktopApp {
                         }
                     }
                 }
-                BackendEvent::PlayerUpdated { id, error } => {
+                BackendEvent::PlayerUpdated { id, now, error } => {
+                    if let Some(now) = now {
+                        self.view.player_renamed(&id, &now);
+                    }
                     self.view.snapshot.busy_players.retain(|b| b != &id);
                     if error.is_some() {
                         self.view.snapshot.status_message = error;
