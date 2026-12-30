@@ -5,7 +5,7 @@ use egui::{Align, CornerRadius, Id, Layout, Sense, Ui, Vec2};
 use super::backend::PictureCheck;
 use super::sources::Source;
 use super::{widgets, Action, PlayersPage};
-use crate::app::rows::{label_width, Rows};
+use crate::app::rows::{label_width, Rows, NOT_SAVED};
 use crate::controls::{self, Field, Mark};
 use crate::cover::{is_web_url, CoverCache};
 use crate::store::Change;
@@ -132,6 +132,9 @@ pub fn name(ui: &mut Ui, rows: &mut Rows, source: &Source, path: &[String], labe
             } else {
                 submit(rows, vec![Change::set(path, typed)], "Name saved");
             }
+        }
+        if unsaved && !rows.readonly() && rows.forms.is_held(path) {
+            controls::hint(ui, NOT_SAVED, &p);
         }
         if let Some(error) = rows.forms.errors.get(path) {
             controls::error_line(ui, error, &p);

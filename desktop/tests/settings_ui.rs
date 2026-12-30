@@ -623,7 +623,11 @@ fn a_value_typed_before_the_file_broke_stays_and_waits_to_be_saved() {
     leave_and_return(&mut harness);
     file_is_mended(&mut harness);
     assert_eq!(shows(&harness, EVERY), "13");
-    harness.get_by_label("Not saved yet. Press Enter to save.");
+    let hint = harness
+        .get_by_label("Not saved yet. Press Enter to save.")
+        .rect();
+    let field = harness.get_by_role_and_label(Role::TextInput, EVERY).rect();
+    eprintln!("GEOM hint {hint:?} field {field:?}");
     harness
         .get_by_role_and_label(Role::TextInput, EVERY)
         .focus();

@@ -1077,10 +1077,13 @@ fn a_typed_name_and_picture_link_stay_over_a_mended_file() {
     let mut page = page(&seeded("player", "vlc"));
     page.button("Old name settings");
     page.type_into("Name", "Typed");
+    let not_saved = "Not saved yet. Press Enter to save.";
+    assert!(page.harness.query_by_label(not_saved).is_none());
     page.button("Change the player icon");
     page.type_into("Picture link", "https://example.com/typed.png");
     page.enter();
     break_and_mend(&mut page);
+    page.harness.get_by_label(not_saved);
     page.answer(Reply::Picture {
         url: "https://example.com/typed.png".into(),
         result: Ok(PictureCheck {

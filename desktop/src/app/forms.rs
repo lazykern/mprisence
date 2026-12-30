@@ -94,6 +94,8 @@ pub struct Forms {
     typed: BTreeMap<Path, Value>,
     /// Drafts whose write was refused, with the value and file they met.
     refused: BTreeMap<Path, (Option<Value>, Stamp)>,
+    /// Drafts kept over a mended file, as they were then.
+    held: BTreeMap<Path, String>,
     file: String,
     was_readonly: bool,
     was_running: Option<bool>,
@@ -104,6 +106,15 @@ impl Forms {
     pub fn typed(&mut self, settings: &Settings, path: &[String]) {
         let over = self.value(settings, path);
         self.typed.insert(path.to_vec(), over);
+        self.held.remove(path);
+    }
+
+    /// Whether this is text that only the person can save, over a mended file.
+    pub fn is_held(&self, path: &[String]) -> bool {
+        self.held
+            .get(path)
+            .is_some_and(|text| self.drafts.get(path) == Some(text))
+            && !self.errors.contains_key(path)
     }
 
     pub fn may_save(&self, path: &[String]) -> bool {
@@ -126,6 +137,7 @@ impl Forms {
             self.errors.retain(|path, _| app(path));
             self.typed.clear();
             self.refused.clear();
+            self.held = self.drafts.clone();
             return true;
         }
         let Some(settings) = snapshot.settings.as_ref() else {
@@ -152,6 +164,9 @@ impl Forms {
         for path in touched {
             self.refused.remove(&path);
             self.errors.remove(&path);
+            if let Some(text) = self.drafts.get(&path) {
+                self.held.insert(path, text.clone());
+            }
         }
         for path in stale {
             self.typed.remove(&path);
@@ -215,6 +230,7 @@ impl Forms {
                 self.typed.remove(&c.path);
                 self.refused.remove(&c.path);
                 self.errors.remove(&c.path);
+                self.held.remove(&c.path);
                 Some((c.path.clone(), self.drafts.get(&c.path)?.clone()))
             })
             .collect();
