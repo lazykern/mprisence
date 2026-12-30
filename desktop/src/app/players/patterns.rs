@@ -54,6 +54,15 @@ impl Editor {
         }
     }
 
+    /// The setting whose typed pattern closing the window would lose.
+    pub(super) fn unsaved(&self) -> Option<&[String]> {
+        let changed = match &self.raw {
+            Some((_, was)) => *was != self.parts,
+            None => !self.parts.text.trim().is_empty(),
+        };
+        changed.then_some(self.path.as_slice())
+    }
+
     fn for_allowed(path: &[String], index: Option<usize>, raw: Option<&str>) -> Self {
         let mut editor = Self::new(path, index, None, false);
         if let Some(raw) = raw {
@@ -528,6 +537,10 @@ pub struct AllowedHelp {
 }
 
 impl AllowedHelp {
+    pub(in crate::app) fn unsaved(&self) -> Option<&[String]> {
+        self.editor.as_ref()?.unsaved()
+    }
+
     pub fn close(&mut self) {
         self.editor = None;
     }

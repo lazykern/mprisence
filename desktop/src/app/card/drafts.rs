@@ -246,6 +246,8 @@ impl View {
         if link {
             names.push(Part::Icon.title());
         }
+        let open = self.players.unsaved().chain(self.forms.allowed.unsaved());
+        names.extend(open.filter_map(|path| Some(crate::catalog::lookup(path)?.label)));
         names
     }
 

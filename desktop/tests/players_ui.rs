@@ -134,6 +134,21 @@ impl Page {
         self.harness.run();
     }
 
+    /// Asks the window to close, and what the page sends back.
+    fn ask_to_close(&mut self) -> Vec<egui::ViewportCommand> {
+        let root = egui::ViewportId::ROOT;
+        let events = &mut self.harness.input_mut().viewports;
+        events.entry(root).or_default().events = vec![egui::ViewportEvent::Close];
+        self.harness.step();
+        let sent = self.harness.output().viewport_output[&root]
+            .commands
+            .clone();
+        let events = &mut self.harness.input_mut().viewports;
+        events.entry(root).or_default().events.clear();
+        self.harness.run();
+        sent
+    }
+
     fn asked(&self) -> Vec<Action> {
         self.actions
             .borrow()
@@ -385,6 +400,36 @@ fn change_every_option(section: &str, name: &str) {
         page.button("Reset Page title");
         page.wrote(&at("title_suffix"), None);
     }
+}
+
+#[test]
+fn closing_asks_about_text_in_an_open_row() {
+    let text = "[web_player.old]\nname = \"Old name\"\nmatch_patterns = [\"old.example\"]\n";
+    let mut page = page(text);
+    page.button("Old name settings");
+    page.button("Change the page title");
+    assert!(!page
+        .ask_to_close()
+        .contains(&egui::ViewportCommand::CancelClose));
+    page.type_into("End of the page title", "Typed");
+    let shown = |page: &Page, label| page.harness.query_all_by_label(label).count();
+    let rows = shown(&page, "Page title");
+    assert!(page
+        .ask_to_close()
+        .contains(&egui::ViewportCommand::CancelClose));
+    assert_eq!(shown(&page, "Page title"), rows + 1);
+    page.button("Keep the window open");
+
+    page.button("Cancel End of the page title");
+    page.button("Add an address");
+    page.type_into("Text to compare", "other.example");
+    let rows = shown(&page, "Web addresses");
+    assert!(page
+        .ask_to_close()
+        .contains(&egui::ViewportCommand::CancelClose));
+    assert_eq!(shown(&page, "Web addresses"), rows + 1);
+    page.button("Discard and close");
+    assert_eq!(std::fs::read_to_string(&page.file).unwrap(), text);
 }
 
 #[test]

@@ -75,6 +75,13 @@ impl PlayersPage {
         };
     }
 
+    /// The settings with typed text in an open editor.
+    pub(in crate::app) fn unsaved(&self) -> impl Iterator<Item = &[String]> {
+        let field = self.field.as_ref().and_then(fields::Editor::unsaved);
+        let pattern = self.editor.as_ref().and_then(patterns::Editor::unsaved);
+        field.into_iter().chain(pattern)
+    }
+
     pub fn close_editors(&mut self) {
         self.field = None;
         self.editor = None;
