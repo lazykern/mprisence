@@ -7,6 +7,7 @@ use dbus::arg::{RefArg, Variant};
 use dbus::blocking::Connection;
 use dbus::message::{MatchRule, MessageType};
 
+use crate::ipc;
 use crate::model::{ColorScheme, TrayStatus};
 use crate::single_instance::TRAY_BUS_NAME;
 
@@ -27,7 +28,7 @@ pub enum PortalEvent {
     TrayRunning(bool),
 }
 
-pub fn is_gnome_desktop() -> bool {
+fn is_gnome_desktop() -> bool {
     let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
     let session = std::env::var("DESKTOP_SESSION").unwrap_or_default();
     desktop.to_ascii_lowercase().contains("gnome") || session.to_ascii_lowercase().contains("gnome")
@@ -71,7 +72,7 @@ fn parse_color_scheme(arg: &dyn RefArg) -> Option<ColorScheme> {
     }
 }
 
-pub fn read_tray_status(conn: &Connection, is_gnome: bool) -> TrayStatus {
+fn read_tray_status(conn: &Connection, is_gnome: bool) -> TrayStatus {
     let proxy = conn.with_proxy(SNW_DEST, SNW_PATH, Duration::from_secs(2));
     let res: Result<(Variant<Box<dyn RefArg>>,), _> = proxy.method_call(
         "org.freedesktop.DBus.Properties",
@@ -187,12 +188,7 @@ impl PortalWatcher {
                     true
                 });
 
-                let owner_rule = MatchRule::new()
-                    .with_type(MessageType::Signal)
-                    .with_sender("org.freedesktop.DBus")
-                    .with_interface("org.freedesktop.DBus")
-                    .with_member("NameOwnerChanged")
-                    .with_path("/org/freedesktop/DBus");
+                let owner_rule = ipc::name_owner_changed();
                 let tx_owner = tx.clone();
                 let wake_owner = on_event.clone();
                 let _ = conn.add_match(owner_rule, move |_: (), c, msg| {

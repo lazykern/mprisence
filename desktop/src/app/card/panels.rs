@@ -82,7 +82,7 @@ impl PictureEdit {
 }
 
 /// Where the settings of one player or website are.
-pub(super) fn section_of(player_id: &str) -> Option<(&'static str, &str)> {
+fn section_of(player_id: &str) -> Option<(&'static str, &str)> {
     match player_id.split_once(':')? {
         ("player", key) => Some(("player", key)),
         ("web", key) => Some(("web_player", key)),
@@ -215,8 +215,7 @@ impl Editor<'_> {
         }
         if editing {
             self.picture_form(ui, &value);
-        } else if value.is_empty() {
-        } else {
+        } else if !value.is_empty() {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = SPACE_8;
                 if is_web_url(&value) {
@@ -255,7 +254,7 @@ impl Editor<'_> {
         });
     }
 
-    pub(super) fn write_picture(&mut self, path: &[String], link: Option<String>) {
+    fn write_picture(&mut self, path: &[String], link: Option<String>) {
         let Some(settings) = self.rows.snapshot.settings.as_ref() else {
             return;
         };

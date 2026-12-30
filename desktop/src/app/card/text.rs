@@ -102,10 +102,6 @@ fn missing_param(reason: &str) -> Option<&str> {
 }
 
 impl super::CardEditor {
-    pub(super) fn whole(rows_value: &serde_json::Value) -> String {
-        rows_value.as_str().unwrap_or_default().to_string()
-    }
-
     /// The draft of this target, or what the file holds for it.
     pub(super) fn text_of(&self, whole: &str, target: &Target) -> String {
         self.drafts
@@ -243,7 +239,10 @@ impl Editor<'_> {
 
     pub(super) fn whole(&self, line: Line) -> String {
         self.settings()
-            .map(|s| super::CardEditor::whole(&self.rows.forms.value(s, &line.path())))
+            .and_then(|s| {
+                let value = self.rows.forms.value(s, &line.path());
+                value.as_str().map(str::to_owned)
+            })
             .unwrap_or_default()
     }
 
@@ -503,7 +502,7 @@ impl Editor<'_> {
     }
 
     /// Ready-made, Pieces and Code.
-    pub(super) fn line_steps(&mut self, ui: &mut Ui, target: &Target, removable: bool) {
+    fn line_steps(&mut self, ui: &mut Ui, target: &Target, removable: bool) {
         let p = self.p();
         let whole = self.whole(target.0);
         let text = self.card.text_of(&whole, target);
@@ -713,23 +712,13 @@ impl Editor<'_> {
         let ink = if enabled { p.ink } else { p.dim };
         let narrow = ui.ctx().content_rect().width() <= 560.0;
         let label_width: f32 = if narrow { 122.0 } else { 160.0 };
-        let put = |x: f32, room: f32, text: &str, color| {
-            let mut job = LayoutJob::simple_singleline(
-                reorder_for_display(text).into_owned(),
-                theme::font_regular(14.0),
-                color,
-            );
-            job.wrap.max_width = room;
-            job.wrap.max_rows = 1;
-            job.wrap.break_anywhere = true;
-            let galley = ui.fonts_mut(|f| f.layout_job(job));
-            let at = egui::pos2(x, rect.center().y - galley.size().y / 2.0);
-            ui.painter().galley(at, galley, color);
-        };
         let left = rect.left() + 26.0;
-        put(left, label_width - 4.0, label, ink);
+        let middle = rect.center().y;
+        let at = egui::pos2(left, middle);
+        cut_line(ui, at, label_width - 4.0, label, 14.0, ink);
         let from = left + label_width + 10.0;
-        put(from, (rect.right() - from).max(0.0), sample, p.dim);
+        let room = (rect.right() - from).max(0.0);
+        cut_line(ui, egui::pos2(from, middle), room, sample, 14.0, p.dim);
         if response.has_focus() {
             theme::draw_focus_ring(ui, rect, 4.0, &p);
         }
@@ -1010,26 +999,31 @@ fn row(ui: &mut Ui, label: &str, now: &str, name: &str, enabled: bool, p: &Palet
         ui.painter().rect_filled(bar, 4.0, p.hov);
     }
     let split = rect.left() + width * 0.45;
-    let put = |x: f32, room: f32, text: &str, color| {
-        let mut job = LayoutJob::simple_singleline(
-            reorder_for_display(text).into_owned(),
-            theme::font_regular(13.0),
-            color,
-        );
-        job.wrap.max_width = room;
-        job.wrap.max_rows = 1;
-        job.wrap.break_anywhere = true;
-        let galley = ui.fonts_mut(|f| f.layout_job(job));
-        let at = egui::pos2(x, rect.center().y - galley.size().y / 2.0);
-        ui.painter().galley(at, galley, color);
-    };
     let ink = if enabled { p.ink } else { p.dim };
-    put(rect.left(), split - rect.left() - SPACE_8, label, ink);
-    put(split, rect.right() - split, now, p.dim);
+    let middle = rect.center().y;
+    let at = egui::pos2(rect.left(), middle);
+    cut_line(ui, at, split - rect.left() - SPACE_8, label, 13.0, ink);
+    let at = egui::pos2(split, middle);
+    cut_line(ui, at, rect.right() - split, now, 13.0, p.dim);
     if response.has_focus() {
         theme::draw_focus_ring(ui, bar, 4.0, p);
     }
     response.on_hover_text(name).clicked()
+}
+
+/// One line of text from `at`, centred on it and cut off at `room`.
+fn cut_line(ui: &Ui, at: egui::Pos2, room: f32, text: &str, size: f32, color: egui::Color32) {
+    let mut job = LayoutJob::simple_singleline(
+        reorder_for_display(text).into_owned(),
+        theme::font_regular(size),
+        color,
+    );
+    job.wrap.max_width = room;
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let at = egui::pos2(at.x, at.y - galley.size().y / 2.0);
+    ui.painter().galley(at, galley, color);
 }
 
 /// Colours the brackets and marks the mistake.

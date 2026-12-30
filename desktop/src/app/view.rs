@@ -341,7 +341,7 @@ impl View {
                     let enabled = self.snapshot.transition.is_none()
                         && !self.snapshot.is_broken_stopped()
                         && self.snapshot.connection != ServiceConnection::Connecting;
-                    let label = self.snapshot.power_label();
+                    let label = crate::model::power_label(self.snapshot.transition);
                     let resp = theme::switch(ui, on, enabled, "Show on Discord", p);
                     self.mark("switch", resp.rect);
                     if resp.changed() {

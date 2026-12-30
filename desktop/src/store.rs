@@ -10,7 +10,7 @@ use mprisence::config::settings;
 use mprisence::players;
 use serde_json::Value;
 
-use crate::ipc::{call_text, name_has_owner, CallError, LIST_TIMEOUT, WRITE_TIMEOUT};
+use crate::ipc::{call_text, name_has_owner, read_reply, CallError, LIST_TIMEOUT, WRITE_TIMEOUT};
 use crate::model::{SettingValue, SettingsReply};
 
 pub fn key(dotted: &str) -> Vec<String> {
@@ -192,11 +192,6 @@ fn service(conn: Option<&Connection>) -> Result<Option<&Connection>, String> {
     }
 }
 
-fn parse_added(json: Result<String, CallError>) -> Result<Added, String> {
-    let json = json.map_err(|e| e.message())?;
-    serde_json::from_str(&json).map_err(|e| e.to_string())
-}
-
 pub fn add_source(
     conn: Option<&Connection>,
     name: &str,
@@ -205,7 +200,7 @@ pub fn add_source(
 ) -> Result<Added, String> {
     if let Some(conn) = service(conn)? {
         let kind = if website { "website" } else { "player" };
-        return parse_added(call_text(
+        return read_reply(call_text(
             conn,
             "AddPlayer",
             (name, kind, target),
@@ -239,7 +234,8 @@ pub fn remove_source(
 pub fn turn_on(conn: Option<&Connection>, id: &str) -> Result<String, String> {
     match service(conn)? {
         Some(conn) => {
-            parse_added(call_text(conn, "SetPlayerShown", (id, true), WRITE_TIMEOUT)).map(|r| r.id)
+            read_reply::<Added>(call_text(conn, "SetPlayerShown", (id, true), WRITE_TIMEOUT))
+                .map(|r| r.id)
         }
         None => players::set_player_enabled_with_key(id, true).map(|r| r.id),
     }

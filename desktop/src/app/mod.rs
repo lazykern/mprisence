@@ -343,7 +343,6 @@ impl eframe::App for DesktopApp {
             }
         }
 
-        // Repaint once a second ONLY while a progress bar is visible and playing.
         if self.view.snapshot.has_ticking_progress() {
             let elapsed = now.saturating_duration_since(self.last_tick);
             if elapsed >= Duration::from_secs(1) {

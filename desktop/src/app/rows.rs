@@ -34,6 +34,8 @@ fn number_limits(setting: &Setting) -> Option<(u64, u64, Option<u64>)> {
     }
 }
 
+pub(in crate::app) const NOT_SAVED: &str = "Not saved yet. Press Enter to save.";
+
 pub struct Rows<'a> {
     pub forms: &'a mut Forms,
     pub snapshot: &'a AppSnapshot,
@@ -179,6 +181,10 @@ impl Rows<'_> {
         let tray_note = setting.kind == Kind::Tray
             && self.snapshot.tray_on()
             && self.snapshot.tray != TrayStatus::Available;
+        let unsaved = !self.readonly() && self.held_differs(setting, path);
+        if unsaved {
+            lines.push(NOT_SAVED.into());
+        }
         if lines.is_empty() && error.is_none() && !tray_note {
             return;
         }
@@ -208,6 +214,20 @@ impl Rows<'_> {
                 }
             });
         });
+    }
+
+    /// A number or a name held over a mended file that the file does not have.
+    fn held_differs(&self, setting: &Setting, path: &[String]) -> bool {
+        let Some(settings) = self.snapshot.settings.as_ref() else {
+            return false;
+        };
+        let value = self.forms.value(settings, path);
+        let stored = match number_limits(setting) {
+            Some((scale, ..)) => value.as_u64().map(|v| format_number(v, scale)),
+            None if setting.key.ends_with(".name") => value.as_str().map(str::to_string),
+            None => return false,
+        };
+        self.forms.is_held(path) && self.forms.drafts.get(path) != stored.as_ref()
     }
 
     pub fn check(

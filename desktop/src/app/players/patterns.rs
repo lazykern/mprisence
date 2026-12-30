@@ -104,18 +104,18 @@ pub fn host_of(text: &str) -> String {
 #[derive(Debug, Default)]
 pub struct Tests {
     results: BTreeMap<(&'static str, String), Option<Result<PatternTest, String>>>,
-    open: Vec<(String, bool)>,
+    open: Vec<String>,
 }
 
 impl Tests {
     /// What matched is only true of what was open then.
     pub fn watch(&mut self, rows: &Rows) {
-        let open: Vec<(String, bool)> = rows
+        let open: Vec<String> = rows
             .snapshot
             .players
             .iter()
             .filter(|p| p.running)
-            .map(|p| (p.id.clone(), p.running))
+            .map(|p| p.id.clone())
             .collect();
         if open != self.open {
             self.open = open;
@@ -166,8 +166,7 @@ fn kind_of(website: bool) -> &'static str {
 fn matches_line(ui: &mut Ui, rows: &Rows, test: &PatternTest, website: bool) {
     let p = rows.p;
     if test.matches.is_empty() {
-        let word = if website { "website" } else { "player" };
-        controls::hint(ui, &format!("No open {word} matches."), &p);
+        controls::hint(ui, &format!("No open {} matches.", kind_of(website)), &p);
         return;
     }
     let names: Vec<&str> = test
@@ -188,7 +187,7 @@ fn matches_line(ui: &mut Ui, rows: &Rows, test: &PatternTest, website: bool) {
 /// Names that are open now and can be taken as they are.
 fn ready(rows: &Rows, website: bool, target: Target) -> Vec<String> {
     let mut out = Vec::new();
-    if matches!(target, Target::Player | Target::Website) {
+    if saved_entry(target) {
         return out;
     }
     for source in sources(rows.snapshot).iter().filter(|s| s.running) {

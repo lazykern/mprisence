@@ -85,7 +85,15 @@ fn parse<T: DeserializeOwned>(json: &str) -> Result<T, CallError> {
     serde_json::from_str(json).map_err(|e| CallError::Unreadable(e.to_string()))
 }
 
-pub fn call_get_state(conn: &Connection) -> Result<ServiceState, CallError> {
+/// The reply to a call, or why there is none in words for the screen.
+pub(crate) fn read_reply<T: DeserializeOwned>(
+    json: Result<String, CallError>,
+) -> Result<T, String> {
+    let json = json.map_err(|e| e.message())?;
+    serde_json::from_str(&json).map_err(|e| e.to_string())
+}
+
+fn call_get_state(conn: &Connection) -> Result<ServiceState, CallError> {
     let state: ServiceState = parse(&call_text(conn, "GetState", (), STATE_TIMEOUT)?)?;
     if state.format != 1 {
         return Err(CallError::Unreadable(format!("format {}", state.format)));
@@ -93,7 +101,7 @@ pub fn call_get_state(conn: &Connection) -> Result<ServiceState, CallError> {
     Ok(state)
 }
 
-pub fn call_get_players(conn: &Connection) -> Result<Vec<PlayerRow>, CallError> {
+fn call_get_players(conn: &Connection) -> Result<Vec<PlayerRow>, CallError> {
     let reply: PlayersReply = parse(&call_text(conn, "GetPlayers", (), LIST_TIMEOUT)?)?;
     Ok(reply.players)
 }
@@ -109,9 +117,7 @@ pub fn call_set_player_shown(
         id: String,
     }
     let json = call_text(conn, "SetPlayerShown", (id, shown), WRITE_TIMEOUT)?;
-    serde_json::from_str::<Reply>(&json)
-        .map(|reply| reply.id)
-        .map_err(|e| CallError::Unreadable(e.to_string()))
+    parse::<Reply>(&json).map(|reply| reply.id)
 }
 
 pub(crate) fn name_has_owner(conn: &Connection) -> Result<bool, CallError> {
@@ -429,7 +435,7 @@ fn parent_of(pid: u32) -> Option<u32> {
         .ok()
 }
 
-pub fn restart_service() -> Result<String, String> {
+fn restart_service() -> Result<String, String> {
     service::stop()?;
     start_service()
 }
@@ -499,7 +505,7 @@ pub enum BackendCommand {
     Players(PlayersRequest),
 }
 
-pub fn merge_refreshes(queued: Vec<BackendCommand>) -> (Vec<BackendCommand>, bool) {
+fn merge_refreshes(queued: Vec<BackendCommand>) -> (Vec<BackendCommand>, bool) {
     let total = queued.len();
     let rest: Vec<_> = queued
         .into_iter()
@@ -522,6 +528,15 @@ const PLAYER_PREFIX: &str = "org.mpris.MediaPlayer2.";
 /// no `Changed("players")` and the app watches the bus for them itself.
 pub fn is_player_name(name: &str) -> bool {
     name.starts_with(PLAYER_PREFIX)
+}
+
+pub(crate) fn name_owner_changed() -> MatchRule<'static> {
+    MatchRule::new()
+        .with_type(MessageType::Signal)
+        .with_sender("org.freedesktop.DBus")
+        .with_interface("org.freedesktop.DBus")
+        .with_member("NameOwnerChanged")
+        .with_path("/org/freedesktop/DBus")
 }
 
 /// The other half of that watch: a player changing what a list row shows.
@@ -567,7 +582,7 @@ impl Worker {
     }
 
     fn refresh(&mut self) -> Option<Duration> {
-        let fetched = match &self.conn {
+        let mut fetched = match &self.conn {
             Some(c) => fetch(
                 c,
                 &service::runs_without_a_name,
@@ -580,7 +595,6 @@ impl Worker {
                 ..Default::default()
             },
         };
-        let mut fetched = fetched;
         let retry_in = fetched.retry_in;
         self.discord_closed.store(
             fetched.state.as_ref().is_some_and(|s| !s.discord_connected),
@@ -786,12 +800,7 @@ impl BackendClient {
                     true
                 });
 
-                let owner_rule = MatchRule::new()
-                    .with_type(MessageType::Signal)
-                    .with_sender("org.freedesktop.DBus")
-                    .with_interface("org.freedesktop.DBus")
-                    .with_member("NameOwnerChanged")
-                    .with_path("/org/freedesktop/DBus");
+                let owner_rule = name_owner_changed();
                 let tx_player = cmd_tx_sig.clone();
                 let closed = closed_seen.clone();
                 watch_player_changes(&conn, move || {

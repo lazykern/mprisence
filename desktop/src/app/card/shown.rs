@@ -155,7 +155,7 @@ impl View {
             .is_some_and(|s| s.activities.iter().any(|a| a.player_id == player))
     }
 
-    pub(in crate::app) fn example_shown(&self, player: &str) -> bool {
+    fn example_shown(&self, player: &str) -> bool {
         self.card.open.is_some() && !self.publishes(player)
     }
 

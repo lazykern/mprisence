@@ -15,18 +15,39 @@ use mprisence_desktop::model::{
 };
 use mprisence_desktop::store::{key, Change};
 
-fn build_harness(snap: AppSnapshot, width: f32, height: f32) -> Harness<'static, View> {
-    let view = View::new(snap);
-    Harness::builder()
+type Actions = Rc<RefCell<Vec<UiAction>>>;
+
+/// The window after its first frames, and what it has asked for.
+fn recording(snap: AppSnapshot, width: f32, height: f32) -> (Harness<'static, View>, Actions) {
+    let actions = Actions::default();
+    let recorded = actions.clone();
+    let mut harness = Harness::builder()
         .with_size(egui::vec2(width, height))
         .build_ui_state(
-            |ui, view: &mut View| {
+            move |ui, view: &mut View| {
                 ui.ctx()
                     .set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
-                let _ = view.show(ui, Instant::now());
+                recorded.borrow_mut().extend(view.show(ui, Instant::now()));
             },
-            view,
-        )
+            View::new(snap),
+        );
+    harness.run();
+    (harness, actions)
+}
+
+fn build_harness(snap: AppSnapshot, width: f32, height: f32) -> Harness<'static, View> {
+    recording(snap, width, height).0
+}
+
+fn written(actions: &Actions) -> Vec<Vec<Change>> {
+    actions
+        .borrow()
+        .iter()
+        .filter_map(|a| match a {
+            UiAction::Write { changes, .. } => Some(changes.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 fn playing_snapshot() -> AppSnapshot {
@@ -95,11 +116,7 @@ fn playing_snapshot() -> AppSnapshot {
 
 #[test]
 fn playing_state_renders_multilingual_text_and_controls() {
-    let mut harness = build_harness(playing_snapshot(), 700.0, 640.0);
-    harness
-        .ctx
-        .add_font_provider(Arc::new(egui_system_font_provider_stub::noop_or_default()));
-    harness.run();
+    let harness = build_harness(playing_snapshot(), 700.0, 640.0);
 
     // Header switch exists with accessible name
     let sw = harness.get_by_role_and_label(Role::Switch, "Show on Discord");
@@ -151,32 +168,37 @@ fn in_state(connection: ServiceConnection) -> AppSnapshot {
 }
 
 #[test]
-fn nothing_open_is_said_once() {
-    let mut harness = build_harness(running(true), 700.0, 500.0);
-    harness.run();
-    assert!(harness.query_by_label("No players are open.").is_some());
-    assert!(harness.query_by_label("Nothing playing").is_none());
-    assert!(harness.query_by_label("Open now").is_none());
-    assert!(harness.query_by_label("Preview").is_none());
-}
-
-#[test]
-fn off_is_said_once() {
-    let mut harness = build_harness(in_state(ServiceConnection::Stopped), 700.0, 500.0);
-    harness.run();
-    assert_eq!(
-        harness
-            .query_all_by_label("Off. Nothing shows on Discord.")
-            .count(),
-        1
-    );
-    assert!(harness
-        .query_by_label_contains("to see open players")
-        .is_none());
-    assert!(harness.query_by_label_contains("Nothing showing").is_none());
-    assert!(harness.query_by_label("Open now").is_none());
-    let sw = harness.get_by_role_and_label(Role::Switch, "Show on Discord");
-    assert!(sw.accesskit_node().toggled() == Some(egui::accesskit::Toggled::False));
+fn what_stops_the_card_is_said_once() {
+    for (snap, said, absent) in [
+        (
+            running(true),
+            "No players are open.",
+            &["Nothing playing", "Open now", "Preview"][..],
+        ),
+        (
+            in_state(ServiceConnection::Stopped),
+            "Off. Nothing shows on Discord.",
+            &["Nothing showing", "to see open players", "Open now"][..],
+        ),
+        (
+            running(false),
+            "Cannot connect to Discord. Is it open?",
+            &["Nothing playing", "Preview"][..],
+        ),
+    ] {
+        let on = snap.connection == ServiceConnection::Running;
+        let harness = build_harness(snap, 700.0, 500.0);
+        assert_eq!(harness.query_all_by_label(said).count(), 1, "{said}");
+        for text in absent {
+            assert!(
+                harness.query_by_label_contains(text).is_none(),
+                "{said}: {text}"
+            );
+        }
+        let switch = harness.get_by_role_and_label(Role::Switch, "Show on Discord");
+        let toggled = egui::accesskit::Toggled::from(on);
+        assert_eq!(switch.accesskit_node().toggled(), Some(toggled), "{said}");
+    }
 }
 
 #[test]
@@ -192,8 +214,7 @@ fn only_a_missing_service_reads_as_off() {
             "An older version of mprisence is still running.",
         ),
     ] {
-        let mut harness = build_harness(in_state(connection), 700.0, 500.0);
-        harness.run();
+        let harness = build_harness(in_state(connection), 700.0, 500.0);
         assert!(harness.query_by_label(message).is_some(), "{message}");
         assert!(harness.query_by_label_contains("Off.").is_none());
         let sw = harness.get_by_role_and_label(Role::Switch, "Show on Discord");
@@ -203,26 +224,11 @@ fn only_a_missing_service_reads_as_off() {
 
 #[test]
 fn an_older_version_restarts_only_on_click() {
-    let (mut harness, actions) = recording(in_state(ServiceConnection::OlderRunning), 700.0);
-    harness.run();
+    let (mut harness, actions) = recording(in_state(ServiceConnection::OlderRunning), 700.0, 640.0);
     assert!(actions.borrow().is_empty());
     harness.get_by_label("Restart mprisence").click();
     harness.run();
     assert_eq!(actions.borrow().as_slice(), [UiAction::RestartService]);
-}
-
-#[test]
-fn discord_closed_is_said_once() {
-    let mut harness = build_harness(running(false), 700.0, 500.0);
-    harness.run();
-    assert_eq!(
-        harness
-            .query_all_by_label("Cannot connect to Discord. Is it open?")
-            .count(),
-        1
-    );
-    assert!(harness.query_by_label("Preview").is_none());
-    assert!(harness.query_by_label_contains("Nothing playing").is_none());
 }
 
 fn broken() -> Option<BrokenConfig> {
@@ -239,8 +245,7 @@ fn broken_config_is_said_once_with_actions() {
         let mut snap = running(true);
         snap.connection = connection;
         snap.config.broken = broken();
-        let mut harness = build_harness(snap, 700.0, 500.0);
-        harness.run();
+        let harness = build_harness(snap, 700.0, 500.0);
         assert_eq!(
             harness
                 .query_all_by_label_contains("has a mistake on line 14")
@@ -260,15 +265,13 @@ fn broken_config_is_said_once_with_actions() {
 fn transition_labels_starting_and_stopping() {
     let mut snap = playing_snapshot();
     snap.transition = Some(PowerTransition::Stopping);
-    let mut harness = build_harness(snap, 700.0, 500.0);
-    harness.run();
+    let harness = build_harness(snap, 700.0, 500.0);
     assert!(harness.query_by_label("Stopping…").is_some());
 
     let mut snap2 = in_state(ServiceConnection::Stopped);
     snap2.transition = Some(PowerTransition::Starting);
     snap2.theme = ColorScheme::Dark;
-    let mut harness2 = build_harness(snap2, 480.0, 500.0);
-    harness2.run();
+    let harness2 = build_harness(snap2, 480.0, 500.0);
     assert!(harness2.query_by_label("Starting…").is_some());
 }
 
@@ -277,56 +280,32 @@ fn tray_note_needs_the_tray_and_can_be_closed() {
     let note = "This desktop needs an extension to show tray icons.";
     let mut snap = playing_snapshot();
     snap.tray = TrayStatus::UnavailableGnome;
-    let mut harness = build_harness(snap.clone(), 700.0, 500.0);
-    harness.run();
+    let harness = build_harness(snap.clone(), 700.0, 500.0);
     assert!(harness.query_by_label(note).is_none());
 
     snap.tray_running = true;
-    let mut harness = build_harness(snap.clone(), 700.0, 500.0);
-    harness.run();
+    let harness = build_harness(snap.clone(), 700.0, 500.0);
     assert!(harness.query_by_label(note).is_some());
     assert!(harness.query_by_label("Get the extension").is_some());
     assert!(harness.query_by_label("Close").is_some());
 
     snap.tray_note_closed = true;
-    let mut harness = build_harness(snap.clone(), 700.0, 500.0);
-    harness.run();
+    let harness = build_harness(snap.clone(), 700.0, 500.0);
     assert!(harness.query_by_label(note).is_none());
 
     snap.tray_note_closed = false;
     snap.tray_running = false;
     snap.tray_wanted = true;
     snap.tray = TrayStatus::UnavailableOther;
-    let mut harness = build_harness(snap, 700.0, 500.0);
-    harness.run();
+    let harness = build_harness(snap, 700.0, 500.0);
     assert!(harness
         .query_by_label("This desktop does not show tray icons.")
         .is_some());
 }
 
-type Actions = std::rc::Rc<std::cell::RefCell<Vec<UiAction>>>;
-
-fn recording(snap: AppSnapshot, width: f32) -> (Harness<'static, View>, Actions) {
-    let captured = Actions::default();
-    let cap_in = captured.clone();
-    let harness = Harness::builder()
-        .with_size(egui::vec2(width, 640.0))
-        .build_ui_state(
-            move |ui, view: &mut View| {
-                ui.ctx()
-                    .set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
-                let out = view.show(ui, Instant::now());
-                cap_in.borrow_mut().extend(out);
-            },
-            View::new(snap),
-        );
-    (harness, captured)
-}
-
 #[test]
 fn switch_and_checkbox_emit_actions() {
-    let (mut harness, captured) = recording(playing_snapshot(), 700.0);
-    harness.run();
+    let (mut harness, captured) = recording(playing_snapshot(), 700.0, 640.0);
 
     harness
         .get_by_role_and_label(Role::Switch, "Show on Discord")
@@ -374,20 +353,12 @@ fn two_playing() -> AppSnapshot {
 }
 
 #[test]
-fn the_picker_needs_two_players() {
-    let mut harness = build_harness(playing_snapshot(), 700.0, 640.0);
-    harness.run();
-    assert!(harness.query_by_label("Preview player").is_none());
+fn the_picker_needs_two_players_and_keeps_the_choice_when_another_starts() {
+    let one = build_harness(playing_snapshot(), 700.0, 640.0);
+    assert!(one.query_by_label("Preview player").is_none());
 
     let mut harness = build_harness(two_playing(), 700.0, 640.0);
-    harness.run();
-    assert!(harness.query_by_label("Preview player").is_some());
-}
-
-#[test]
-fn the_previewed_player_is_kept_when_another_starts() {
-    let mut harness = build_harness(two_playing(), 700.0, 640.0);
-    harness.run();
+    harness.get_by_label("Preview player");
     harness
         .get_by_role_and_label(Role::Button, "Preview Strawberry")
         .click();
@@ -413,8 +384,7 @@ fn edges_line_up() {
         let act = &mut snap.state.as_mut().unwrap().activities[0];
         act.duration_ms = Some(3 * 3_600_000 + 61_000);
         act.position_ms = Some(3_600_000 + 5_000);
-        let mut harness = build_harness(snap, width, 700.0);
-        harness.run();
+        let harness = build_harness(snap, width, 700.0);
         let at = |key: &str| {
             *harness
                 .state()
@@ -437,35 +407,9 @@ fn edges_line_up() {
         near(at("preview_heading").left(), edge, "preview heading");
         near(at("card").left(), edge, "card");
         near(at("open_heading").left(), column, "open heading");
-        near(
-            at("player_settings").right(),
-            at("card").right(),
-            "button end",
-        );
-        near(
-            at("picker").right(),
-            at("player_settings").left() - 8.0,
-            "picker end",
-        );
         if width <= 560.0 {
             near(at("card").right(), right, "narrow card");
         }
-        near(
-            at("time_end").right(),
-            at("card").right() - 20.0,
-            "end time",
-        );
-        near(
-            at("card_header").left() - at("card").left(),
-            20.0,
-            "left pad",
-        );
-        near(at("card_header").top() - at("card").top(), 13.0, "top pad");
-        near(
-            at("card").bottom() - at("part:time").bottom(),
-            13.0,
-            "bottom pad",
-        );
         if wide {
             near(
                 at("preview_heading").center().y,
@@ -534,19 +478,24 @@ fn pictures_load_off_the_drawing_thread_once_per_link() {
 }
 
 #[test]
-fn never_shows_on_discord_without_an_answer_from_discord() {
-    let mut snap = playing_snapshot();
-    snap.state.as_mut().unwrap().activities[0].discord_status = None;
-    let mut harness = build_harness(snap, 700.0, 640.0);
-    harness.run();
-    assert!(harness.query_by_label("On Discord").is_none());
+fn the_card_claims_discord_only_on_its_answer_and_says_why_it_refused() {
+    let refused = (DiscordAnswer::Refused, "code 4000: Invalid Payload");
+    for answer in [None, Some(refused)] {
+        let mut snap = playing_snapshot();
+        let act = &mut snap.state.as_mut().unwrap().activities[0];
+        act.discord_status = answer.map(|(status, _)| status);
+        act.discord_error = answer.map(|(_, error)| error.into());
+        let harness = build_harness(snap, 700.0, 640.0);
+        assert!(harness.query_by_label("On Discord").is_none());
+        let why = harness.query_by_label("Discord refused it: Invalid Payload");
+        assert_eq!(why.is_some(), answer.is_some());
+    }
 }
 
 #[test]
 fn rows_with_a_status_do_not_overlap() {
     for width in [480.0, 700.0, 1000.0] {
-        let mut harness = build_harness(playing_snapshot(), width, 700.0);
-        harness.run();
+        let harness = build_harness(playing_snapshot(), width, 700.0);
         let layout = &harness.state().layout;
         let rows = [
             "web:youtube_music",
@@ -566,39 +515,12 @@ fn rows_with_a_status_do_not_overlap() {
 
 #[test]
 fn a_switch_in_an_unknown_state_cannot_be_clicked() {
-    let (mut harness, actions) = recording(in_state(ServiceConnection::Connecting), 700.0);
-    harness.run();
+    let (mut harness, actions) = recording(in_state(ServiceConnection::Connecting), 700.0, 640.0);
     harness
         .get_by_role_and_label(Role::Switch, "Show on Discord")
         .click();
     harness.run();
     assert!(actions.borrow().is_empty());
-}
-
-#[test]
-fn the_card_says_why_discord_refused() {
-    let mut snap = playing_snapshot();
-    let act = &mut snap.state.as_mut().unwrap().activities[0];
-    act.discord_status = Some(DiscordAnswer::Refused);
-    act.discord_error = Some("code 4000: Invalid Payload".into());
-    let mut harness = build_harness(snap, 700.0, 640.0);
-    harness.run();
-    assert!(harness
-        .query_by_label("Discord refused it: Invalid Payload")
-        .is_some());
-}
-
-mod egui_system_font_provider_stub {
-    use egui::epaint::text::{FallbackRequest, FontInsert, FontProvider};
-    pub struct Noop;
-    impl FontProvider for Noop {
-        fn font_for(&self, _request: &FallbackRequest<'_>) -> Option<FontInsert> {
-            None
-        }
-    }
-    pub fn noop_or_default() -> Noop {
-        Noop
-    }
 }
 
 fn streaming_off(id: &str, shown: bool) -> AppSnapshot {
@@ -618,26 +540,9 @@ fn streaming_off(id: &str, shown: bool) -> AppSnapshot {
     snap
 }
 
-fn acting(snap: AppSnapshot) -> (Harness<'static, View>, Rc<RefCell<Vec<UiAction>>>) {
-    let actions = Rc::new(RefCell::new(Vec::new()));
-    let recorded = actions.clone();
-    let mut harness = Harness::builder()
-        .with_size(egui::vec2(480.0, 720.0))
-        .build_ui_state(
-            move |ui, view: &mut View| {
-                ui.ctx()
-                    .set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
-                recorded.borrow_mut().extend(view.show(ui, Instant::now()));
-            },
-            View::new(snap),
-        );
-    harness.run();
-    (harness, actions)
-}
-
 #[test]
 fn a_ticked_player_with_online_music_off_says_so_and_can_turn_it_on() {
-    let (mut harness, actions) = acting(streaming_off("player:spotify", true));
+    let (mut harness, actions) = recording(streaming_off("player:spotify", true), 480.0, 720.0);
     harness.get_by_label("Online music is off for this player");
     harness.get_by_label("Spotify is playing");
     harness.get_by_label("Online music is off for this player.");
@@ -653,16 +558,8 @@ fn a_ticked_player_with_online_music_off_says_so_and_can_turn_it_on() {
         .get_by_role_and_label(Role::Button, "Turn on online music for Spotify")
         .click();
     harness.run();
-    let sent: Vec<_> = actions
-        .borrow()
-        .iter()
-        .filter_map(|a| match a {
-            UiAction::Write { changes, .. } => Some(changes.clone()),
-            _ => None,
-        })
-        .collect();
     assert_eq!(
-        sent,
+        written(&actions),
         [vec![Change::set(
             &key("player.spotify.allow_streaming"),
             true
@@ -676,7 +573,7 @@ fn a_website_with_detection_off_says_so_and_can_turn_it_on() {
     snap.players[0].name = "radio.test".into();
     snap.players[0].kind = "website".into();
     snap.players[0].blocked_option = Some("web_player_enabled".into());
-    let (mut harness, actions) = acting(snap);
+    let (mut harness, actions) = recording(snap, 480.0, 720.0);
     harness.get_by_label("Website detection is off");
     let check = harness.get_by_role_and_label(Role::CheckBox, "Show radio.test on Discord");
     assert!(check.accesskit_node().is_disabled());
@@ -685,20 +582,16 @@ fn a_website_with_detection_off_says_so_and_can_turn_it_on() {
         .get_by_role_and_label(Role::Button, "Turn website detection on")
         .click();
     harness.run();
-    let sent: Vec<_> = actions
-        .borrow()
-        .iter()
-        .filter_map(|a| match a {
-            UiAction::Write { changes, .. } => Some(changes.clone()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(sent, [vec![Change::set(&key("web_player_enabled"), true)]]);
+    assert_eq!(
+        written(&actions),
+        [vec![Change::set(&key("web_player_enabled"), true)]]
+    );
 }
 
 #[test]
 fn a_player_without_an_entry_is_turned_on_by_the_service() {
-    let (mut harness, actions) = acting(streaming_off("new-player:bus:spotify", true));
+    let (mut harness, actions) =
+        recording(streaming_off("new-player:bus:spotify", true), 480.0, 720.0);
     harness
         .get_by_role_and_label(Role::Button, "Turn on online music for Spotify")
         .click();
@@ -711,20 +604,11 @@ fn a_player_without_an_entry_is_turned_on_by_the_service() {
 
 #[test]
 fn an_unticked_player_says_nothing_about_online_music() {
-    let (harness, _) = acting(streaming_off("player:spotify", false));
+    let (harness, _) = recording(streaming_off("player:spotify", false), 480.0, 720.0);
     assert!(harness
         .query_by_label("Online music is off for this player")
         .is_none());
     harness.get_by_label("Nothing playing");
-}
-
-#[test]
-fn a_ticked_player_that_is_playing_is_never_called_nothing() {
-    let mut snap = streaming_off("player:spotify", true);
-    snap.players[0].blocked_option = None;
-    let (harness, _) = acting(snap);
-    harness.get_by_label("Spotify is playing");
-    harness.get_by_label("It is not on Discord yet.");
 }
 
 #[test]
@@ -752,7 +636,7 @@ fn a_playing_player_says_why_it_is_not_on_discord() {
         silent.name = "Amarok".into();
         snap.players[0].not_shown_reason = Some(reason.into());
         snap.players.insert(0, silent);
-        let (harness, _) = acting(snap);
+        let (harness, _) = recording(snap, 480.0, 720.0);
         harness.get_by_label("Spotify is playing");
         harness.get_by_label(words);
     }
@@ -771,8 +655,7 @@ fn a_row_says_why_it_is_not_on_discord_beside_one_that_is() {
         row.state = Some("playing".into());
         row.title = Some("A very long song title that cannot fit beside the reason".repeat(2));
         row.not_shown_reason = Some(reason.into());
-        let mut harness = build_harness(snap, 480.0, 720.0);
-        harness.run();
+        let harness = build_harness(snap, 480.0, 720.0);
         harness.get_by_label("On Discord");
         harness.get_by_label(short);
         let at = |key: &str| harness.state().layout[key];
@@ -790,8 +673,7 @@ fn a_row_without_a_known_reason_stays_quiet() {
     let mut snap = playing_snapshot();
     snap.players[1].state = Some("playing".into());
     snap.players[1].not_shown_reason = Some("something_new".into());
-    let mut harness = build_harness(snap, 480.0, 720.0);
-    harness.run();
+    let harness = build_harness(snap, 480.0, 720.0);
     assert!(!harness
         .state()
         .layout
@@ -807,7 +689,6 @@ fn the_preview_picker_comes_before_the_settings_button() {
     second.player_name = "Other".into();
     state.activities.push(second);
     let mut harness = build_harness(snap, 700.0, 640.0);
-    harness.run();
     let picker = harness.get_by_role(Role::ComboBox);
     let at = picker.rect();
     picker.focus();

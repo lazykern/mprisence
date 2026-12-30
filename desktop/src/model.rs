@@ -85,6 +85,14 @@ pub struct ActivityInfo {
     pub discord_error: Option<String>,
 }
 
+pub fn power_label(transition: Option<PowerTransition>) -> &'static str {
+    match transition {
+        Some(PowerTransition::Starting) => "Starting…",
+        Some(PowerTransition::Stopping) => "Stopping…",
+        None => "Show on Discord",
+    }
+}
+
 pub fn refusal_text(reason: Option<&str>) -> String {
     let message = reason.map(without_code).unwrap_or_default();
     let lower = message.to_lowercase();
@@ -101,7 +109,7 @@ pub fn refusal_text(reason: Option<&str>) -> String {
 }
 
 /// The short words for a row and the sentence behind them.
-pub fn not_shown_words(reason: Option<&str>) -> Option<(&'static str, &'static str)> {
+fn not_shown_words(reason: Option<&str>) -> Option<(&'static str, &'static str)> {
     Some(match reason? {
         "discord_connection" => (
             "Cannot reach Discord",
@@ -237,10 +245,6 @@ fn bundled_icons() -> &'static std::collections::HashMap<(String, String), Strin
 pub struct PlayerIcons(pub std::collections::HashMap<(String, String), PlayerIcon>);
 
 impl PlayerIcons {
-    pub fn from_settings(reply: &SettingsReply) -> Self {
-        Self::from_entries(&reply.settings)
-    }
-
     pub fn from_entries<'a>(entries: impl IntoIterator<Item = &'a SettingValue>) -> Self {
         let mut map = std::collections::HashMap::<(String, String), PlayerIcon>::new();
         for entry in entries {
@@ -412,19 +416,11 @@ impl AppSnapshot {
         self.players.iter().filter(|p| p.running).collect()
     }
 
-    pub fn power_label(&self) -> &'static str {
-        match self.transition {
-            Some(PowerTransition::Starting) => "Starting…",
-            Some(PowerTransition::Stopping) => "Stopping…",
-            None => "Show on Discord",
-        }
-    }
-
     pub fn is_broken_stopped(&self) -> bool {
         self.connection == ServiceConnection::Stopped && self.config.broken.is_some()
     }
 
-    pub fn activity_for_player(&self, row: &PlayerRow) -> Option<&ActivityInfo> {
+    fn activity_for_player(&self, row: &PlayerRow) -> Option<&ActivityInfo> {
         let state = self.state.as_ref()?;
         state.activities.iter().find(|a| a.player_id == row.id)
     }
@@ -443,9 +439,6 @@ impl AppSnapshot {
         }
         if row.is_streaming_off() {
             return RowStatus::StreamingOff;
-        }
-        if !row.shown && row.built_in == Some(false) && row.id.starts_with("new-") {
-            return RowStatus::New;
         }
         if !row.shown && row.id.starts_with("new-") {
             return RowStatus::New;

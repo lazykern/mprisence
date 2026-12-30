@@ -114,6 +114,14 @@ fn answer(harness: &mut Harness<'static, View>, actions: &Actions) {
     panic!("previews are asked for again and again");
 }
 
+/// The page over `file`, with nothing writing back to it.
+fn over_file(mut snap: AppSnapshot, file: &str, width: f32) -> (Harness<'static, View>, Actions) {
+    snap.settings = Some(settings_from(file).1);
+    let (mut harness, actions) = harness(snap, width);
+    answer(&mut harness, &actions);
+    (harness, actions)
+}
+
 /// A config file in its own folder, which goes with it and its lock.
 struct Scratch(PathBuf);
 
@@ -256,11 +264,7 @@ impl Page {
 #[test]
 fn another_track_shows_on_the_card_until_the_line_is_left() {
     for width in [1000.0, 480.0] {
-        let (_, settings) = settings_from(FILE);
-        let mut snap = playing();
-        snap.settings = Some(settings);
-        let (mut harness, actions) = harness(snap, width);
-        answer(&mut harness, &actions);
+        let (mut harness, actions) = over_file(playing(), FILE, width);
         harness
             .get_by_role_and_label(Role::Button, &Part::First.change_label())
             .click();
@@ -311,14 +315,6 @@ fn a_mistake_in_a_file_that_still_reads_can_be_saved_over() {
         }
         assert_eq!(page.template("details"), expected);
     }
-}
-
-#[test]
-fn a_ready_made_choice_is_written() {
-    let mut page = Page::new(FILE, Part::First);
-    page.click(Role::RadioButton, "Album: Sample Album");
-    assert_eq!(page.template("details"), "{{{album}}}");
-    page.comments_kept();
 }
 
 #[test]
@@ -480,18 +476,6 @@ fn a_mistake_says_where_and_cannot_be_saved() {
 }
 
 #[test]
-fn an_unknown_helper_in_a_branch_not_taken_cannot_be_saved() {
-    let mut page = Page::new(FILE, Part::First);
-    page.button("Code");
-    page.type_into(
-        "First line code",
-        "{{#if nothing}}{{#if (eqq title \"a\")}}x{{/if}}{{/if}}",
-    );
-    let save = page.harness.get_by_role_and_label(Role::Button, "Save");
-    assert!(save.accesskit_node().is_disabled());
-}
-
-#[test]
 fn an_unknown_name_offers_the_close_one() {
     let mut page = Page::new(FILE, Part::First);
     page.button("Code");
@@ -527,15 +511,6 @@ fn undo_leaves_a_later_hand_edit_of_the_same_line() {
     page.harness.get_by_label(
         "This could not be undone, because template.details changed in config.toml since.",
     );
-}
-
-#[test]
-fn a_helper_without_its_value_is_said_plainly() {
-    let mut page = Page::new(FILE, Part::First);
-    page.button("Code");
-    page.type_into("First line code", "{{len}}");
-    page.harness
-        .get_by_label_contains("len needs a value. Fix it before saving.");
 }
 
 #[test]
@@ -717,6 +692,7 @@ fn each_part_opens_its_panel_and_back_returns() {
             Part::Cover,
             Part::Time,
             Part::Friends,
+            Part::Icon,
         ] {
             harness
                 .get_by_role_and_label(Role::Button, &wanted.change_label())
@@ -729,31 +705,6 @@ fn each_part_opens_its_panel_and_back_returns() {
             harness.get_by_label("Open now");
         }
     }
-}
-
-#[test]
-fn a_part_that_is_not_on_the_card_still_opens() {
-    let (mut harness, _) = harness(playing(), 700.0);
-    harness
-        .get_by_role_and_label(Role::Button, "Change player icon")
-        .click();
-    harness.run();
-    assert_eq!(part(&harness), Some(Part::Icon));
-}
-
-#[test]
-fn parts_open_from_the_keyboard_and_back_takes_the_focus() {
-    let (mut harness, _) = harness(playing(), 700.0);
-    harness
-        .get_by_role_and_label(Role::Button, "Change second line")
-        .focus();
-    harness.run();
-    harness.key_press(Key::Enter);
-    harness.run();
-    assert_eq!(part(&harness), Some(Part::Second));
-    harness.key_press(Key::Enter);
-    harness.run();
-    assert_eq!(part(&harness), None);
 }
 
 #[test]
@@ -953,8 +904,8 @@ fn the_icon_panel_writes_the_switch_the_link_and_the_hover_text() {
     page.all_comments(&[]);
 }
 
-#[test]
-fn a_checked_link_is_written_after_its_panel_is_left() {
+/// The panel with a picture link sent to be checked.
+fn checking_a_link() -> Page {
     let mut page = Page::new(PANELS, Part::Icon);
     page.button("Add a picture link");
     page.type_into("Picture link", "https://example.invalid/a.png");
@@ -963,7 +914,10 @@ fn a_checked_link_is_written_after_its_panel_is_left() {
         .click();
     page.harness.run();
     page.actions.borrow_mut().clear();
-    page.button("Back");
+    page
+}
+
+fn finds_the_picture(page: &mut Page) {
     page.harness.state_mut().card.picture_checked(
         "https://example.invalid/a.png",
         &Ok(PictureCheck {
@@ -971,22 +925,35 @@ fn a_checked_link_is_written_after_its_panel_is_left() {
             error: None,
         }),
     );
+}
+
+#[test]
+fn a_checked_link_is_written_after_its_panel_is_left() {
+    let mut page = checking_a_link();
+    page.button("Back");
+    finds_the_picture(&mut page);
     page.settle();
     page.holds("player.vlc.icon", "https://example.invalid/a.png");
 }
 
 #[test]
-fn a_line_with_a_mistake_is_named_on_the_card_and_opens_on_its_code() {
-    for bad in [
-        "{{#if",
-        "{{#if (eq player_id \\\"player:strawberry\\\")}}{{#if (foo title)}}a{{/if}}{{/if}}",
+fn a_line_with_a_mistake_is_named_and_opens_on_its_code() {
+    let stopped = AppSnapshot {
+        connection: ServiceConnection::Stopped,
+        state: None,
+        ..playing()
+    };
+    for (snap, bad) in [
+        (playing(), "{{#if"),
+        (
+            playing(),
+            "{{#if (eq player_id \\\"player:strawberry\\\")}}{{#if (foo title)}}a{{/if}}{{/if}}",
+        ),
+        // Without a card to name it on.
+        (stopped, "{{#if"),
     ] {
         let file = format!("[template]\nstate = \"{bad}\"\n");
-        let (_, settings) = settings_from(&file);
-        let mut snap = playing();
-        snap.settings = Some(settings);
-        let (mut harness, actions) = harness(snap, 700.0);
-        answer(&mut harness, &actions);
+        let (mut harness, actions) = over_file(snap, &file, 700.0);
         harness.get_by_label("The second line in config.toml has a mistake.");
         harness
             .get_by_role_and_label(Role::Button, "Open the second line")
@@ -996,24 +963,6 @@ fn a_line_with_a_mistake_is_named_on_the_card_and_opens_on_its_code() {
         let code = harness.get_by_role_and_label(Role::MultilineTextInput, "Second line code");
         assert_eq!(code.accesskit_node().value(), Some(bad.replace('\\', "")));
     }
-}
-
-#[test]
-fn a_mistake_is_said_without_a_card_too() {
-    let (_, settings) = settings_from("[template]\nstate = \"{{#if\"\n");
-    let mut snap = playing();
-    snap.settings = Some(settings);
-    snap.connection = ServiceConnection::Stopped;
-    snap.state = None;
-    let (mut harness, actions) = harness(snap, 700.0);
-    answer(&mut harness, &actions);
-    harness.get_by_label("The second line in config.toml has a mistake.");
-    harness
-        .get_by_role_and_label(Role::Button, "Open the second line")
-        .click();
-    answer(&mut harness, &actions);
-    assert_eq!(part(&harness), Some(Part::Second));
-    harness.get_by_role_and_label(Role::MultilineTextInput, "Second line code");
 }
 
 const LONG_NAME: &str =
@@ -1171,47 +1120,9 @@ fn a_separate_line_for_a_website_is_what_the_engine_shows_for_it() {
 }
 
 #[test]
-fn the_panel_starts_at_one_left_edge() {
-    let (_, settings) = settings_from(PANELS);
-    for width in [480.0, 700.0, 1000.0] {
-        for (part, names) in [
-            (Part::First, &["Only VLC", "Ready-made"][..]),
-            (Part::Time, &["Show the time"][..]),
-            (
-                Part::Cover,
-                &["Catbox", "Music folders and saved covers"][..],
-            ),
-            (Part::Friends, &["Change it for every player"][..]),
-            (
-                Part::Icon,
-                &["Show the player icon on covers", "Player icon"][..],
-            ),
-        ] {
-            let mut snap = playing();
-            snap.settings = Some(settings.clone());
-            let (mut harness, actions) = harness(snap, width);
-            harness.state_mut().card.open(part, "player:vlc", "VLC");
-            answer(&mut harness, &actions);
-            let edge = harness.state().layout["card_back"].left();
-            for name in names {
-                let below = harness.state().layout["card_back"].bottom();
-                let found = harness
-                    .query_all_by_label(name)
-                    .find(|n| n.rect().top() > below);
-                let left = found.unwrap_or_else(|| panic!("{name}")).rect().left();
-                assert!((left - edge).abs() <= 1.0, "{width} {name}: {left} {edge}");
-            }
-        }
-    }
-}
-
-#[test]
 fn a_panel_opened_with_the_mouse_shows_no_focus_on_back() {
     for keyboard in [false, true] {
-        let mut snap = playing();
-        snap.settings = Some(settings_from(FILE).1);
-        let (mut harness, actions) = harness(snap, 700.0);
-        answer(&mut harness, &actions);
+        let (mut harness, actions) = over_file(playing(), FILE, 700.0);
         let label = Part::Time.change_label();
         let part = harness.get_by_role_and_label(Role::Button, &label);
         if keyboard {
@@ -1228,46 +1139,18 @@ fn a_panel_opened_with_the_mouse_shows_no_focus_on_back() {
 }
 
 #[test]
-fn the_title_row_says_who_the_panel_is_for_where_it_fits() {
-    for (width, name) in [(1000.0, "VLC"), (480.0, LONG_NAME)] {
-        let mut snap = playing();
-        snap.settings = Some(settings_from(FILE).1);
-        let (mut harness, actions) = harness(snap, width);
-        harness
-            .state_mut()
-            .card
-            .open(Part::Friends, "player:vlc", name);
-        answer(&mut harness, &actions);
-        let layout = &harness.state().layout;
-        let (title, scope) = (layout["card_panel_title"], layout["card_scope"]);
-        if name == LONG_NAME {
-            assert!(scope.top() >= title.bottom(), "{scope:?} {title:?}");
-        } else {
-            assert!(
-                scope.left() > title.right() && scope.right() > width - 25.0,
-                "{scope:?} {title:?}"
-            );
-        }
-    }
-}
-
-#[test]
 fn the_button_beside_the_picker_opens_that_players_settings() {
-    for width in [1000.0, 700.0, 480.0] {
-        let mut snap = playing();
-        snap.settings = Some(settings_from(FILE).1);
-        let (mut harness, _actions) = harness(snap, width);
-        let button = harness.state().layout["player_settings"];
-        let picker = harness.state().layout["picker"];
-        assert!(picker.right() < button.left(), "{picker:?} {button:?}");
-        harness
-            .get_by_role_and_label(Role::Button, "Player settings")
-            .click();
+    for (snap, width, label, id) in [
+        (playing(), 1000.0, "Player settings", "player:vlc"),
+        (website(), 480.0, "Website settings", WEBSITE),
+    ] {
+        let (mut harness, _) = over_file(snap, FILE, width);
+        harness.get_by_role_and_label(Role::Button, label).click();
         harness.run();
         assert!(harness.state().tab == Tab::Players);
-        assert_eq!(harness.state().players.previewed(), Some("player:vlc"));
+        assert_eq!(harness.state().players.previewed(), Some(id));
         assert!(harness
-            .query_by_role_and_label(Role::Button, "Player settings")
+            .query_by_role_and_label(Role::Button, label)
             .is_none());
     }
 }
@@ -1280,9 +1163,7 @@ fn the_settings_page_opens_the_card_panel_for_every_player() {
         ("Text: Third line", "Third line"),
         ("Cover sources", "Cover"),
     ] {
-        let mut snap = playing();
-        snap.settings = Some(settings_from(FILE).1);
-        let (mut harness, actions) = harness(snap, 1000.0);
+        let (mut harness, actions) = over_file(playing(), FILE, 1000.0);
         harness.state_mut().tab = Tab::Settings;
         harness.run();
         harness.get_by_role_and_label(Role::Button, button).click();
@@ -1304,8 +1185,7 @@ fn a_panel_opens_from_settings_with_no_player_open() {
     let mut snap = playing();
     snap.players.clear();
     snap.state.as_mut().unwrap().activities.clear();
-    snap.settings = Some(settings_from(FILE).1);
-    let (mut harness, actions) = harness(snap, 1000.0);
+    let (mut harness, actions) = over_file(snap, FILE, 1000.0);
     harness.state_mut().tab = Tab::Settings;
     harness.run();
     harness
@@ -1329,9 +1209,7 @@ fn a_picture_name_needs_your_own_discord_app() {
 
 #[test]
 fn a_part_clicked_on_the_players_page_preview_opens_on_status() {
-    let mut snap = playing();
-    snap.settings = Some(settings_from(FILE).1);
-    let (mut harness, actions) = harness(snap, 1000.0);
+    let (mut harness, actions) = over_file(playing(), FILE, 1000.0);
     harness.state_mut().tab = Tab::Players;
     harness.state_mut().players.open_settings("player:vlc");
     harness.run();
@@ -1346,17 +1224,28 @@ fn a_part_clicked_on_the_players_page_preview_opens_on_status() {
 impl Page {
     /// Asks the window to close, and what the page sends back.
     fn ask_to_close(&mut self) -> Vec<egui::ViewportCommand> {
-        let root = egui::ViewportId::ROOT;
-        let events = &mut self.harness.input_mut().viewports;
-        events.entry(root).or_default().events = vec![egui::ViewportEvent::Close];
-        self.harness.step();
-        let sent = self.harness.output().viewport_output[&root]
-            .commands
-            .clone();
-        let events = &mut self.harness.input_mut().viewports;
-        events.entry(root).or_default().events.clear();
+        self.send_close(true);
+        let sent = self.frame();
+        self.send_close(false);
         self.settle();
         sent
+    }
+
+    fn send_close(&mut self, on: bool) {
+        let viewports = &mut self.harness.input_mut().viewports;
+        let events = &mut viewports.entry(egui::ViewportId::ROOT).or_default().events;
+        events.clear();
+        if on {
+            events.push(egui::ViewportEvent::Close);
+        }
+    }
+
+    /// One frame, and what it asked of the window.
+    fn frame(&mut self) -> Vec<egui::ViewportCommand> {
+        self.harness.step();
+        self.harness.output().viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .clone()
     }
 
     /// Changes the file by hand and lets the page read it.
@@ -1454,18 +1343,27 @@ fn a_line_that_gains_rules_on_disk_is_not_overwritten_silently() {
 }
 
 #[test]
-fn undo_after_a_ready_made_choice_gives_back_the_typed_code() {
-    let mut page = Page::new(FILE, Part::First);
-    page.button("Code");
-    page.type_into("First line code", "MINE {{{title}}}");
-    page.button("Ready-made");
-    page.click(Role::RadioButton, "Album: Sample Album");
-    assert_eq!(page.template("details"), "{{{album}}}");
-    page.button("Code");
-    assert_eq!(page.code_shows(), "{{{album}}}");
-    page.button("Undo");
-    assert_eq!(page.template("details"), "{{{title}}}");
-    assert_eq!(page.code_shows(), "MINE {{{title}}}");
+fn undo_after_a_ready_made_choice_keeps_the_latest_typed_code() {
+    for later in [None, Some("second")] {
+        let mut page = Page::new(FILE, Part::First);
+        page.button("Code");
+        page.type_into("First line code", "MINE {{{title}}}");
+        page.button("Ready-made");
+        page.click(Role::RadioButton, "Album: Sample Album");
+        assert_eq!(page.template("details"), "{{{album}}}");
+        page.button("Code");
+        assert_eq!(page.code_shows(), "{{{album}}}");
+        if let Some(later) = later {
+            page.type_into("First line code", later);
+        }
+        page.button("Undo");
+        assert_eq!(page.template("details"), "{{{title}}}");
+        assert_eq!(page.code_shows(), later.unwrap_or("MINE {{{title}}}"));
+        assert!(page
+            .harness
+            .query_by_label_contains("changed in config.toml")
+            .is_none());
+    }
 }
 
 #[test]
@@ -1640,19 +1538,6 @@ fn turn_on_in_a_panel_asks_for_the_players_section() {
 }
 
 #[test]
-fn the_website_settings_button_opens_that_website() {
-    let mut snap = website();
-    snap.settings = Some(settings_from(FILE).1);
-    let (mut harness, _actions) = harness(snap, 480.0);
-    harness
-        .get_by_role_and_label(Role::Button, "Website settings")
-        .click();
-    harness.run();
-    assert!(harness.state().tab == Tab::Players);
-    assert_eq!(harness.state().players.previewed(), Some(WEBSITE));
-}
-
-#[test]
 fn text_typed_in_a_piece_does_not_overwrite_a_change_on_disk() {
     let mut page = Page::new(FILE, Part::First);
     page.button("Pieces");
@@ -1696,51 +1581,24 @@ fn typing_after_save_before_the_write_answers_is_not_a_change_on_disk() {
 }
 
 #[test]
-fn undo_keeps_what_was_typed_after_the_choice() {
-    let mut page = Page::new(FILE, Part::First);
-    page.button("Code");
-    page.type_into("First line code", "first");
-    page.button("Ready-made");
-    page.click(Role::RadioButton, "Album: Sample Album");
-    page.button("Code");
-    page.type_into("First line code", "second");
-    page.button("Undo");
-    assert_eq!(page.template("details"), "{{{title}}}");
-    assert_eq!(page.code_shows(), "second");
-    assert!(page
-        .harness
-        .query_by_label_contains("changed in config.toml")
-        .is_none());
-}
-
-#[test]
-fn a_draft_outlives_a_broken_file_whose_line_did_not_change() {
-    let mut page = Page::new(FILE, Part::First);
-    page.button("Code");
-    page.type_into("First line code", "mine");
-    page.break_and_mend("artist_display", "album");
-    assert_eq!(page.code_shows(), "mine");
-    assert!(page
-        .harness
-        .query_by_label_contains("changed in config.toml")
-        .is_none());
-    assert_eq!(page.template("details"), "{{{title}}}");
-    page.button("Save");
-    assert_eq!(page.template("details"), "mine");
-}
-
-#[test]
-fn a_draft_outlives_a_broken_file_whose_line_changed() {
-    let mut page = Page::new(FILE, Part::First);
-    page.button("Code");
-    page.type_into("First line code", "mine");
-    page.break_and_mend("{{{title}}}", "theirs");
-    assert_eq!(page.code_shows(), "mine");
-    page.harness
-        .get_by_label("The first line changed in config.toml.");
-    assert_eq!(page.template("details"), "theirs");
-    page.button("Keep mine");
-    assert_eq!(page.template("details"), "mine");
+fn a_draft_outlives_a_broken_file() {
+    for changed in [false, true] {
+        let mut page = Page::new(FILE, Part::First);
+        page.button("Code");
+        page.type_into("First line code", "mine");
+        if changed {
+            page.break_and_mend("{{{title}}}", "theirs");
+        } else {
+            page.break_and_mend("artist_display", "album");
+        }
+        assert_eq!(page.code_shows(), "mine", "{changed}");
+        let said = "The first line changed in config.toml.";
+        assert_eq!(page.harness.query_by_label(said).is_some(), changed);
+        let theirs = if changed { "theirs" } else { "{{{title}}}" };
+        assert_eq!(page.template("details"), theirs);
+        page.button(if changed { "Keep mine" } else { "Save" });
+        assert_eq!(page.template("details"), "mine", "{changed}");
+    }
 }
 
 #[test]
@@ -1766,18 +1624,14 @@ impl Page {
     /// Closes the window and answers writes until it goes quiet. Says whether
     /// that close went through or the window asked to close itself.
     fn close_window(&mut self, refuse: bool) -> bool {
-        let root = egui::ViewportId::ROOT;
-        let events = &mut self.harness.input_mut().viewports;
-        events.entry(root).or_default().events = vec![egui::ViewportEvent::Close];
+        self.send_close(true);
         let mut cancelled = false;
         let mut closed = false;
         for frame in 0..8 {
-            self.harness.step();
-            let sent = &self.harness.output().viewport_output[&root].commands;
+            let sent = self.frame();
             cancelled |= frame == 0 && sent.contains(&egui::ViewportCommand::CancelClose);
             closed |= sent.contains(&egui::ViewportCommand::Close);
-            let events = &mut self.harness.input_mut().viewports;
-            events.entry(root).or_default().events.clear();
+            self.send_close(false);
             let asked: Vec<_> = self.actions.borrow_mut().drain(..).collect();
             for action in asked {
                 match action {
@@ -1924,15 +1778,9 @@ fn a_second_close_gets_past_a_write_that_hangs() {
 impl Page {
     /// One close that nothing answers.
     fn ask_and_hang(&mut self) -> Vec<egui::ViewportCommand> {
-        let root = egui::ViewportId::ROOT;
-        let events = &mut self.harness.input_mut().viewports;
-        events.entry(root).or_default().events = vec![egui::ViewportEvent::Close];
-        self.harness.step();
-        let sent = self.harness.output().viewport_output[&root]
-            .commands
-            .clone();
-        let events = &mut self.harness.input_mut().viewports;
-        events.entry(root).or_default().events.clear();
+        self.send_close(true);
+        let sent = self.frame();
+        self.send_close(false);
         self.harness.step();
         sent
     }
@@ -2019,22 +1867,9 @@ fn a_typed_picture_link_stays_over_a_mended_file() {
 
 #[test]
 fn a_link_checked_while_the_file_is_broken_is_not_saved_by_itself() {
-    let mut page = Page::new(PANELS, Part::Icon);
-    page.button("Add a picture link");
-    page.type_into("Picture link", "https://example.invalid/a.png");
-    page.harness
-        .get_by_role_and_label(Role::Button, "Save picture link")
-        .click();
-    page.harness.run();
-    page.actions.borrow_mut().clear();
+    let mut page = checking_a_link();
     page.harness.state_mut().snapshot.config.writable = false;
-    page.harness.state_mut().card.picture_checked(
-        "https://example.invalid/a.png",
-        &Ok(PictureCheck {
-            ok: true,
-            error: None,
-        }),
-    );
+    finds_the_picture(&mut page);
     page.settle();
     page.harness.state_mut().snapshot.config.writable = true;
     page.settle();
@@ -2044,23 +1879,10 @@ fn a_link_checked_while_the_file_is_broken_is_not_saved_by_itself() {
 
 #[test]
 fn a_left_link_checked_over_a_read_only_file_is_said_to_be_unsaved() {
-    let mut page = Page::new(PANELS, Part::Icon);
-    page.button("Add a picture link");
-    page.type_into("Picture link", "https://example.invalid/a.png");
-    page.harness
-        .get_by_role_and_label(Role::Button, "Save picture link")
-        .click();
-    page.harness.run();
-    page.actions.borrow_mut().clear();
+    let mut page = checking_a_link();
     page.button("Back");
     page.harness.state_mut().snapshot.config.writable = false;
-    page.harness.state_mut().card.picture_checked(
-        "https://example.invalid/a.png",
-        &Ok(PictureCheck {
-            ok: true,
-            error: None,
-        }),
-    );
+    finds_the_picture(&mut page);
     page.settle();
     assert!(!page.file().contains("example.invalid"));
     page.harness

@@ -14,7 +14,7 @@ use dbus_crossroads::Crossroads;
 use mprisence::{dbus_api, service};
 
 use crate::ipc::{self, call_set_player_shown, UnitWatch};
-use crate::model::{PlayerRow, PowerTransition, ServiceConnection, ServiceState};
+use crate::model::{power_label, PlayerRow, PowerTransition, ServiceConnection, ServiceState};
 use crate::single_instance::{self, TRAY_BUS_NAME, TRAY_IFACE, TRAY_OBJ_PATH};
 
 const SNW_DEST: &str = "org.kde.StatusNotifierWatcher";
@@ -78,14 +78,6 @@ impl TrayModel {
         self.connection == ServiceConnection::Stopped && self.broken
     }
 
-    fn power_label(&self) -> &'static str {
-        match self.transition {
-            Some(PowerTransition::Starting) => "Starting…",
-            Some(PowerTransition::Stopping) => "Stopping…",
-            None => "Show on Discord",
-        }
-    }
-
     fn tooltip_body(&self) -> String {
         match self.connection {
             ServiceConnection::Stopped => return "Off".to_string(),
@@ -99,7 +91,7 @@ impl TrayModel {
         if let Some(act) = self.active_title() {
             return act;
         }
-        if self.state.as_ref().is_some_and(|s| !s.discord_connected) {
+        if self.discord_closed() {
             return "Discord closed".to_string();
         }
         "Nothing playing".to_string()
@@ -162,54 +154,22 @@ impl TrayModel {
             Variant(Box::new("submenu".to_string()) as Box<dyn RefArg>),
         );
 
-        let mut children: Vec<Variant<Box<dyn RefArg>>> = Vec::new();
-        if let Some(title) = self.active_title() {
-            let mut props = PropMap::new();
-            insert_str(&mut props, "label", menu_text(&title));
-            insert_bool(&mut props, "enabled", false);
-            children.push(wrap_node(ITEM_TITLE, props));
+        let mut ids = Vec::new();
+        if self.active_title().is_some() {
+            ids.push(ITEM_TITLE);
         }
-
-        {
-            let mut props = PropMap::new();
-            insert_str(&mut props, "label", self.power_label());
-            insert_str(&mut props, "toggle-type", "checkmark");
-            insert_i32(&mut props, "toggle-state", i32::from(self.is_on()));
-            let enabled = self.transition.is_none() && !self.is_broken_stopped();
-            insert_bool(&mut props, "enabled", enabled);
-            children.push(wrap_node(ITEM_POWER, props));
-        }
-
-        children.push(separator_node(ITEM_SEP_1));
-
+        ids.extend([ITEM_POWER, ITEM_SEP_1]);
         let open = self.open_players();
         if open.is_empty() {
-            let mut props = PropMap::new();
-            insert_str(&mut props, "label", self.empty_label());
-            insert_bool(&mut props, "enabled", false);
-            children.push(wrap_node(ITEM_NO_PLAYERS, props));
+            ids.push(ITEM_NO_PLAYERS);
         } else {
-            for row in open {
-                if let Some(&id) = self.menu_ids.get(&row.id) {
-                    children.push(wrap_node(id, self.player_properties(row)));
-                }
-            }
+            ids.extend(open.iter().filter_map(|row| self.menu_ids.get(&row.id)));
         }
-
-        children.push(separator_node(ITEM_SEP_2));
-
-        {
-            let mut props = PropMap::new();
-            insert_str(&mut props, "label", "Open mprisence");
-            insert_bool(&mut props, "enabled", true);
-            children.push(wrap_node(ITEM_OPEN, props));
-        }
-        {
-            let mut props = PropMap::new();
-            insert_str(&mut props, "label", "Remove tray icon");
-            insert_bool(&mut props, "enabled", true);
-            children.push(wrap_node(ITEM_QUIT, props));
-        }
+        ids.extend([ITEM_SEP_2, ITEM_OPEN, ITEM_QUIT]);
+        let children = ids
+            .into_iter()
+            .map(|id| wrap_node(id, self.item_properties(id)))
+            .collect();
 
         (self.revision, (0, root_props, children))
     }
@@ -227,7 +187,7 @@ impl TrayModel {
                 insert_bool(&mut out, "enabled", false);
             }
             ITEM_POWER => {
-                insert_str(&mut out, "label", self.power_label());
+                insert_str(&mut out, "label", power_label(self.transition));
                 insert_str(&mut out, "toggle-type", "checkmark");
                 insert_i32(&mut out, "toggle-state", i32::from(self.is_on()));
                 insert_bool(
@@ -523,12 +483,7 @@ pub fn run_tray() -> Result<(), String> {
         true
     });
 
-    let owner_rule = MatchRule::new()
-        .with_type(MessageType::Signal)
-        .with_sender("org.freedesktop.DBus")
-        .with_interface("org.freedesktop.DBus")
-        .with_member("NameOwnerChanged")
-        .with_path("/org/freedesktop/DBus");
+    let owner_rule = ipc::name_owner_changed();
     let tx_player = tx.clone();
     let model_player = model.clone();
     ipc::watch_player_changes(&conn, move || {
@@ -784,18 +739,12 @@ fn insert_i32(map: &mut PropMap, key: &str, value: i32) {
     map.insert(key.to_string(), Variant(Box::new(value) as Box<dyn RefArg>));
 }
 
-fn separator_node(id: i32) -> Variant<Box<dyn RefArg>> {
-    let mut props = PropMap::new();
-    insert_str(&mut props, "type", "separator");
-    wrap_node(id, props)
-}
-
 fn wrap_node(id: i32, props: PropMap) -> Variant<Box<dyn RefArg>> {
     let node: MenuNode = (id, props, Vec::new());
     Variant(Box::new(node) as Box<dyn RefArg>)
 }
 
-/// Rasterize the 27x27 pixel-art mprisence logo from mockup A8 into ARGB32 bytes.
+/// Rasterize the 27x27 pixel-art mprisence logo into ARGB32 bytes.
 pub fn build_logo_argb32() -> (i32, i32, Vec<u8>) {
     const SIZE: usize = 27;
     let mut buf = vec![0u8; SIZE * SIZE * 4];

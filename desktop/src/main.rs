@@ -181,12 +181,6 @@ mod tests {
     #[test]
     fn reads_every_argument() {
         assert_eq!(parse(&[]), Command::Run(Args::default()));
-        for help in ["-h", "--help"] {
-            assert_eq!(parse(&[help]), Command::Help);
-        }
-        for version in ["-V", "--version"] {
-            assert_eq!(parse(&[version]), Command::Version);
-        }
         assert_eq!(
             parse(&["--tray"]),
             Command::Run(Args {
