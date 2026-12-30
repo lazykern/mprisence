@@ -590,6 +590,20 @@ fn a_panel_follows_its_player_to_the_new_id() {
 }
 
 #[test]
+fn a_closed_players_line_is_removed_from_the_card() {
+    let own = "{{#if (eq player_id \\\"player:mpv\\\")}}x{{else}}{{{title}}}{{/if}}";
+    let file = FILE.replace("{{{title}}}", own);
+    let mut page = Page::new(&file, Part::First);
+    page.button("Every player");
+    page.harness.get_by_label("mpv has its own line.");
+    page.button("Remove the line for mpv");
+    assert_eq!(page.template("details"), "{{{title}}}");
+    page.button("Undo");
+    assert!(page.template("details").contains("player:mpv"));
+    page.comments_kept();
+}
+
+#[test]
 fn pieces_add_move_and_remove() {
     let mut page = Page::new(FILE, Part::First);
     page.button("Pieces");
