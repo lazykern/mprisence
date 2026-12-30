@@ -91,6 +91,9 @@ strip = true
 maintainer = "Phusit Somboonyingsuk <lazykern@gmail.com>"
 copyright = "2025, Phusit Somboonyingsuk"
 license-file = ["LICENSE", "0"]
+extended-description = """\
+mprisence reads playback state from MPRIS media players and shows it as Discord Rich Presence.
+This package contains the desktop app, the background service and the command line tool."""
 depends = "$auto, libgcc-s1, ca-certificates, fontconfig, libfontconfig1, libgl1, libegl1, libwayland-client0, libwayland-egl1, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, xdg-utils"
 assets = [
     ["target/release/mprisence", "usr/bin/mprisence", "755"],

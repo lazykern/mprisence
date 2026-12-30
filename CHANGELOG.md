@@ -6,6 +6,10 @@
 
 - Add an `x86_64` AppImage (`mprisence-v<version>-x86_64.AppImage`) that contains the desktop app, the background service and the command line tool.
 
+### Fixed
+
+- Replace the README in the `.deb` `Description` with a short summary stating that it contains the desktop app, the background service and the command line tool.
+
 ## [1.12.0] - 2026-12-30
 
 ### Changed
