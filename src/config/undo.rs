@@ -24,7 +24,6 @@ struct Undo {
     edits: Vec<Edit>,
     removed: Vec<Removed>,
     /// Each written path with a hash of what the write left in it.
-    #[serde(default)]
     written: Vec<(Vec<String>, String)>,
 }
 
@@ -370,30 +369,9 @@ mod tests {
     use crate::config::{
         edit::{remove_source_entry, SourceKind},
         settings::{reset_setting, set_setting, set_settings},
+        tests::temp_config,
     };
-    use std::{
-        os::unix::fs::{symlink, PermissionsExt},
-        path::PathBuf,
-        sync::atomic::{AtomicUsize, Ordering},
-    };
-
-    struct Dir(PathBuf);
-
-    impl Drop for Dir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn config(text: &str) -> (Dir, PathBuf) {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("mprisence-undo-{}-{n}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.toml");
-        std::fs::write(&path, text).unwrap();
-        (Dir(dir), path)
-    }
+    use std::os::unix::fs::{symlink, PermissionsExt};
 
     fn read(path: &Path) -> String {
         std::fs::read_to_string(path).unwrap()
@@ -443,7 +421,7 @@ mod tests {
     #[test]
     fn an_unchanged_file_comes_back_byte_for_byte() {
         for text in shapes() {
-            let (_dir, path) = config(&text);
+            let (_dir, path) = temp_config(&text);
             let token = remove(&path, &text);
             assert_ne!(read(&path), text);
             undo(&path, &token, &[]).unwrap();
@@ -453,8 +431,8 @@ mod tests {
 
     #[test]
     fn a_link_and_the_file_mode_stay() {
-        let (dir, path) = config("");
-        let real = dir.0.join("real.toml");
+        let (dir, path) = temp_config("");
+        let real = dir.join("real.toml");
         std::fs::write(&real, PLAYER).unwrap();
         std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).unwrap();
         std::fs::remove_file(&path).unwrap();
@@ -477,7 +455,7 @@ mod tests {
         );
         for text in shapes() {
             for (head, tail) in [(before, ""), ("", after), (before, after)] {
-                let (_dir, path) = config(&text);
+                let (_dir, path) = temp_config(&text);
                 let token = remove(&path, &text);
                 let bom = read(&path).starts_with('\u{feff}');
                 let rest = read(&path).trim_start_matches('\u{feff}').to_string();
@@ -523,7 +501,7 @@ mod tests {
 
     #[test]
     fn the_entry_goes_back_under_its_comment() {
-        let (_dir, path) = config(PLAYER);
+        let (_dir, path) = temp_config(PLAYER);
         let token = remove(&path, PLAYER);
         let changed = read(&path)
             .replace("2000", "3000")
@@ -539,7 +517,7 @@ mod tests {
     #[test]
     fn an_entry_that_is_there_again_is_left_alone() {
         for again in ["[player.MINE]\nname = \"New\"\n", "[player]\nmine = {}\n"] {
-            let (_dir, path) = config(PLAYER);
+            let (_dir, path) = temp_config(PLAYER);
             let token = remove(&path, PLAYER);
             let text = format!(
                 "{}\n{again}",
@@ -556,14 +534,14 @@ mod tests {
 
     #[test]
     fn a_token_never_holds_a_secret() {
-        let (_dir, path) = config(SECRETS);
+        let (_dir, path) = temp_config(SECRETS);
         let token = remove(&path, SECRETS);
         assert!(!token.contains("SECRET"), "{token}");
         undo(&path, &token, &[]).unwrap();
         assert_eq!(read(&path), SECRETS);
 
         let inline = "[cover.provider]\nimgbb = { api_key = \"IMGBBSECRET\", expiration = 100 }\n";
-        let (_dir, path) = config(inline);
+        let (_dir, path) = temp_config(inline);
         let token = set_setting(&path, &key("cover.provider.imgbb.expiration"), "200").unwrap();
         assert_eq!(token, None);
         let secret = key("cover.provider.imgbb.api_key");
@@ -583,7 +561,7 @@ mod tests {
             ("player.mine.ignore", "true"),
         ] {
             let path = key(dotted);
-            let (_dir, file) = config(text);
+            let (_dir, file) = temp_config(text);
             let token = reset_setting(&file, &path).unwrap().expect("a token");
             undo(&file, &token, &back(&path, value)).unwrap();
             assert_eq!(read(&file), text, "{dotted}");
@@ -604,7 +582,7 @@ mod tests {
     fn the_only_key_of_a_table_comes_back_with_its_comment() {
         let text = "[player.mine]\nname = \"Mine\" # beside\n";
         let path = key("player.mine.name");
-        let (_dir, file) = config(text);
+        let (_dir, file) = temp_config(text);
         let token = reset_setting(&file, &path).unwrap().expect("a token");
         std::fs::write(&file, "interval = 1000\n").unwrap();
         undo(&file, &token, &back(&path, "\"Mine\"")).unwrap();
@@ -629,7 +607,7 @@ mod tests {
             ("# only\n", "player.mine.name", "\"B\"", "null"),
         ] {
             let path = key(dotted);
-            let (_dir, file) = config(text);
+            let (_dir, file) = temp_config(text);
             let token = set_setting(&file, &path, new).unwrap().expect("a token");
             undo(&file, &token, &back(&path, old)).unwrap();
             assert_eq!(read(&file), text, "{dotted}");
@@ -658,7 +636,7 @@ mod tests {
     fn a_reset_of_both_keys_brings_both_back_to_a_changed_file() {
         let text = "[player.mine]\nmatch_pattern = \"a\" # one\nmatch_patterns = [\"b\"] # two\nignore = true\n";
         let path = key("player.mine.match_patterns");
-        let (_dir, file) = config(text);
+        let (_dir, file) = temp_config(text);
         let token = reset_setting(&file, &path).unwrap().expect("a token");
         let tail = "\n[time]\nas_elapsed = true\n";
         std::fs::write(&file, format!("{}{tail}", read(&file))).unwrap();
@@ -673,7 +651,7 @@ mod tests {
             (key("interval"), "1000".to_string()),
             (key("time.as_elapsed"), "true".to_string()),
         ];
-        let (_dir, file) = config(text);
+        let (_dir, file) = temp_config(text);
         let token = set_settings(&file, &changes).unwrap().expect("a token");
         undo(&file, &token, &back(&key("interval"), "3000")).unwrap();
         assert_eq!(read(&file), text);

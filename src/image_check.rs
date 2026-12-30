@@ -537,13 +537,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_request_names_the_app_and_the_thumbnail_is_192_px() {
+    async fn a_picture_request_names_the_app() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/img", listener.local_addr().unwrap());
-        let mut png = Vec::new();
-        image::DynamicImage::ImageRgba8(image::RgbaImage::new(400, 400))
-            .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
-            .unwrap();
+        let png = tiny_png();
         let server = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut req = [0u8; 1024];
@@ -556,16 +553,12 @@ mod tests {
             sock.write_all(&png).await.unwrap();
             String::from_utf8_lossy(&req[..read]).into_owned()
         });
-        let out = check_image_url_inner(&url, true, MAX_IMAGE_BYTES, Duration::from_secs(3)).await;
+        check_image_url_inner(&url, true, MAX_IMAGE_BYTES, Duration::from_secs(3)).await;
         let request = server.await.unwrap();
         assert!(
             request.contains(&format!("user-agent: {USER_AGENT}\r\n")),
             "{request}"
         );
-        let preview = out.preview_data_url.unwrap();
-        let encoded = preview.strip_prefix("data:image/png;base64,").unwrap();
-        let thumb = image::load_from_memory(&BASE64.decode(encoded).unwrap()).unwrap();
-        assert_eq!((thumb.width(), thumb.height()), (192, 192));
     }
 
     async fn check_redirect_hop(

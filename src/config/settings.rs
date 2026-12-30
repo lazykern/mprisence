@@ -827,6 +827,7 @@ pub fn reset_setting(cfg_path: &Path, path: &[String]) -> Result<Option<String>,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::tests::temp_config;
     use std::collections::HashSet;
 
     fn collect_leaf_paths(prefix: &mut Vec<String>, val: &Value, out: &mut HashSet<Vec<String>>) {
@@ -982,24 +983,6 @@ mod tests {
         assert!(doc.to_string().contains("# keep this comment"), "{doc:?}");
     }
 
-    fn temp_config(text: &str) -> (TempDir, std::path::PathBuf) {
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("mprisence-reset-{}-{n}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.toml");
-        std::fs::write(&path, text).unwrap();
-        (TempDir(dir), path)
-    }
-
-    struct TempDir(std::path::PathBuf);
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
     fn path_of(dotted: &str) -> Vec<String> {
         dotted.split('.').map(String::from).collect()
     }
@@ -1048,77 +1031,13 @@ mod tests {
                 "player.vlc.ignore",
                 "# a\n# c\n",
             ),
+            (
+                "[cover] # my covers\nartwork_timeout_ms = 900\n[cover.cache]\nttl_hours = 4\n",
+                "cover.artwork_timeout_ms",
+                "[cover] # my covers\n[cover.cache]\nttl_hours = 4\n",
+            ),
         ] {
             assert_eq!(reset_text(before, key), after, "{before:?} {key}");
-        }
-    }
-
-    #[test]
-    fn a_header_the_user_wrote_stays() {
-        use crate::config::edit::{remove_source_entry, SourceKind};
-        let (_dir, path) =
-            temp_config("[player]\n[player.mine]\nignore = true\n[player.other]\nignore = true\n");
-        remove_source_entry(&path, SourceKind::Player, "mine").unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "[player]\n[player.other]\nignore = true\n"
-        );
-        assert_eq!(
-            reset_text(
-                "[cover] # my covers\nartwork_timeout_ms = 900\n[cover.cache]\nttl_hours = 4\n",
-                "cover.artwork_timeout_ms"
-            ),
-            "[cover] # my covers\n[cover.cache]\nttl_hours = 4\n"
-        );
-    }
-
-    #[test]
-    fn comments_at_the_end_of_a_removed_entry_go_with_it() {
-        use crate::config::edit::{remove_source_entry, SourceKind};
-        for (before, after) in [
-            (
-                "[player.mine]\nignore = true\n# icon = \"x\"\n\n[time]\n",
-                "\n[time]\n",
-            ),
-            (
-                "[player.mine]\n# only\n# comments\n\n[time]\n",
-                "\n[time]\n",
-            ),
-            (
-                "[time]\n\n[player.mine]\nignore = true\n# last\n",
-                "[time]\n",
-            ),
-            (
-                "[player.mine]\nignore = true\n# about time\n[time]\n",
-                "# about time\n[time]\n",
-            ),
-        ] {
-            let (_dir, path) = temp_config(before);
-            remove_source_entry(&path, SourceKind::Player, "mine").unwrap();
-            assert_eq!(std::fs::read_to_string(&path).unwrap(), after, "{before:?}");
-        }
-    }
-
-    #[test]
-    fn entries_made_of_subtables_or_dotted_keys_go_whole() {
-        use crate::config::edit::{remove_source_entry, SourceKind};
-        for (before, after) in [
-            (
-                "[player.mine]\nignore = true\n# in\nextra.a = 1\n\n# next\n[time]\n",
-                "\n# next\n[time]\n",
-            ),
-            (
-                "[player]\n# keep\nmine.ignore = true\nother.ignore = true\n",
-                "[player]\n# keep\nother.ignore = true\n",
-            ),
-            (
-                "player = { mine = { ignore = true }, other = {} }\n",
-                "player = { other = {} }\n",
-            ),
-        ] {
-            let (_dir, path) = temp_config(before);
-            remove_source_entry(&path, SourceKind::Player, "mine").unwrap();
-            assert_eq!(std::fs::read_to_string(&path).unwrap(), after, "{before:?}");
         }
     }
 
@@ -1157,21 +1076,54 @@ mod tests {
     }
 
     #[test]
-    fn removing_an_entry_keeps_the_comments_around_it() {
+    fn removing_an_entry_keeps_the_lines_around_it() {
         use crate::config::edit::{remove_source_entry, SourceKind};
-        let (_dir, path) = temp_config(
-            "interval = 5\n\n# about mine\n[player.mine] # h\n# inside\nignore = true # i\n# after mine\n\n[player.other]\n# o\nignore = true\n",
-        );
-        remove_source_entry(&path, SourceKind::Player, "mine").unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "interval = 5\n\n# about mine\n\n[player.other]\n# o\nignore = true\n"
-        );
-        remove_source_entry(&path, SourceKind::Player, "other").unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "interval = 5\n\n# about mine\n"
-        );
+        for (before, after) in [
+            (
+                "interval = 5\n\n# about mine\n[player.mine] # h\n# inside\nignore = true # i\n# after mine\n\n[player.other]\n# o\nignore = true\n",
+                "interval = 5\n\n# about mine\n\n[player.other]\n# o\nignore = true\n",
+            ),
+            (
+                "interval = 5\n\n# about mine\n\n[player.mine]\n# o\nignore = true\n",
+                "interval = 5\n\n# about mine\n",
+            ),
+            (
+                "[player]\n[player.mine]\nignore = true\n[player.other]\nignore = true\n",
+                "[player]\n[player.other]\nignore = true\n",
+            ),
+            (
+                "[player.mine]\nignore = true\n# icon = \"x\"\n\n[time]\n",
+                "\n[time]\n",
+            ),
+            (
+                "[player.mine]\n# only\n# comments\n\n[time]\n",
+                "\n[time]\n",
+            ),
+            (
+                "[time]\n\n[player.mine]\nignore = true\n# last\n",
+                "[time]\n",
+            ),
+            (
+                "[player.mine]\nignore = true\n# about time\n[time]\n",
+                "# about time\n[time]\n",
+            ),
+            (
+                "[player.mine]\nignore = true\n# in\nextra.a = 1\n\n# next\n[time]\n",
+                "\n# next\n[time]\n",
+            ),
+            (
+                "[player]\n# keep\nmine.ignore = true\nother.ignore = true\n",
+                "[player]\n# keep\nother.ignore = true\n",
+            ),
+            (
+                "player = { mine = { ignore = true }, other = {} }\n",
+                "player = { other = {} }\n",
+            ),
+        ] {
+            let (_dir, path) = temp_config(before);
+            remove_source_entry(&path, SourceKind::Player, "mine").unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), after, "{before:?}");
+        }
     }
 
     #[test]
@@ -1208,52 +1160,6 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             "[player]\nvlc = { match_patterns = [\"a\"] }\n"
         );
-    }
-
-    #[test]
-    fn resetting_the_list_resets_both_keys() {
-        let both =
-            "[web_player.deezer]\nmatch_pattern = \"a\"\nmatch_patterns = [\"b\"]\nname = \"N\"\n";
-        assert_eq!(
-            reset_text(both, "web_player.deezer.match_patterns"),
-            "[web_player.deezer]\nname = \"N\"\n"
-        );
-        assert_eq!(
-            reset_text(both, "web_player.deezer.match_pattern"),
-            "[web_player.deezer]\nmatch_patterns = [\"b\"]\nname = \"N\"\n"
-        );
-        assert_eq!(
-            reset_text(
-                "[player.vlc]\nmatch_pattern = \"a\"\n",
-                "player.vlc.match_patterns"
-            ),
-            ""
-        );
-    }
-
-    #[test]
-    fn the_list_counts_as_changed_when_either_key_is_set() {
-        for table in ["web_player.deezer", "player.vlc"] {
-            for (keys, value) in [
-                ("match_pattern = \"own\"", vec!["own"]),
-                (
-                    "match_pattern = \"a\"\nmatch_patterns = [\"a\", \"b\"]",
-                    vec!["a", "b"],
-                ),
-            ] {
-                let (_dir, path) = temp_config(&format!("[{table}]\n{keys}\n"));
-                let settings = get_settings(&path).unwrap().settings;
-                let list = path_of(&format!("{table}.match_patterns"));
-                let entry = settings.iter().find(|s| s.path == list).unwrap();
-                assert!(entry.modified, "{table} {keys}");
-                assert_eq!(entry.value, serde_json::json!(value), "{table} {keys}");
-                assert_eq!(entry.effective, Some(serde_json::json!(value)), "{table}");
-            }
-        }
-    }
-
-    #[test]
-    fn folds_the_single_key_in_dotted_inline_and_respelled_tables() {
         for (before, after) in [
             (
                 "[player]\nvlc.match_pattern = \"x\" # mine\n",
@@ -1280,11 +1186,49 @@ mod tests {
     }
 
     #[test]
-    fn a_null_list_in_a_batch_resets_both_keys() {
+    fn resetting_the_list_resets_both_keys() {
+        let both =
+            "[web_player.deezer]\nmatch_pattern = \"a\"\nmatch_patterns = [\"b\"]\nname = \"N\"\n";
+        assert_eq!(
+            reset_text(both, "web_player.deezer.match_patterns"),
+            "[web_player.deezer]\nname = \"N\"\n"
+        );
+        assert_eq!(
+            reset_text(both, "web_player.deezer.match_pattern"),
+            "[web_player.deezer]\nmatch_patterns = [\"b\"]\nname = \"N\"\n"
+        );
+        assert_eq!(
+            reset_text(
+                "[player.vlc]\nmatch_pattern = \"a\"\n",
+                "player.vlc.match_patterns"
+            ),
+            ""
+        );
         let (_dir, path) =
             temp_config("[player.vlc]\nmatch_pattern = \"a\"\nmatch_patterns = [\"b\"]\n");
         let batch = [(path_of("player.vlc.match_patterns"), "null".to_string())];
         set_settings(&path, &batch).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+    }
+
+    #[test]
+    fn the_list_counts_as_changed_when_either_key_is_set() {
+        for table in ["web_player.deezer", "player.vlc"] {
+            for (keys, value) in [
+                ("match_pattern = \"own\"", vec!["own"]),
+                (
+                    "match_pattern = \"a\"\nmatch_patterns = [\"a\", \"b\"]",
+                    vec!["a", "b"],
+                ),
+            ] {
+                let (_dir, path) = temp_config(&format!("[{table}]\n{keys}\n"));
+                let settings = get_settings(&path).unwrap().settings;
+                let list = path_of(&format!("{table}.match_patterns"));
+                let entry = settings.iter().find(|s| s.path == list).unwrap();
+                assert!(entry.modified, "{table} {keys}");
+                assert_eq!(entry.value, serde_json::json!(value), "{table} {keys}");
+                assert_eq!(entry.effective, Some(serde_json::json!(value)), "{table}");
+            }
+        }
     }
 }

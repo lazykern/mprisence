@@ -30,9 +30,9 @@ use crate::{
 
 pub const BLOCKED_ALLOWED_PLAYERS: &str = "Blocked by allowed_players in config.toml.";
 pub const BLOCKED_WEB_DISABLED: &str = "Turned off by web_player_enabled = false in config.toml.";
-pub const BLOCKED_STREAMING: &str =
+pub(crate) const BLOCKED_STREAMING: &str =
     "Online music is turned off by allow_streaming = false in config.toml.";
-pub const PER_TAB_NAME: &str =
+pub(crate) const PER_TAB_NAME: &str =
     "That name belongs to one browser tab and changes with the next one. Add the website instead.";
 const BRIDGE_ENTRY_NAME: &str = "Browser extension";
 
@@ -557,7 +557,10 @@ pub fn list_players_with_builtins_and_seen(
 }
 
 /// Puts each reason, keyed by id, on the rows the user expects to see on Discord.
-pub fn set_not_shown_reasons(items: &mut [PlayerItem], reasons: &HashMap<String, &'static str>) {
+pub(crate) fn set_not_shown_reasons(
+    items: &mut [PlayerItem],
+    reasons: &HashMap<String, &'static str>,
+) {
     for item in items {
         if item.shown && item.state == Some("playing") && item.blocked_option.is_none() {
             item.not_shown_reason = reasons.get(&item.id).copied();
@@ -1444,6 +1447,7 @@ fn resolve_target_id(cfg: &Config, live: &[ListedPlayer], input: &str) -> Result
 #[cfg(test)]
 mod tests {
     use super::is_shared_pattern;
+    use crate::config::tests::temp_config;
 
     #[test]
     fn a_closed_player_is_blocked_by_what_its_settings_say() {
@@ -1562,33 +1566,9 @@ mod tests {
         }
     }
 
-    struct ConfigFile(std::path::PathBuf);
-
-    impl ConfigFile {
-        fn new(text: &str) -> Self {
-            static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let dir = std::env::temp_dir()
-                .join(format!("mprisence-players-test-{}-{n}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let path = dir.join("config.toml");
-            std::fs::write(&path, text).unwrap();
-            Self(path)
-        }
-
-        fn load(&self) -> super::Config {
-            super::load_config_fresh(&self.0).unwrap()
-        }
-    }
-
-    impl Drop for ConfigFile {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(self.0.parent().unwrap());
-        }
-    }
-
     fn config(text: &str) -> super::Config {
-        ConfigFile::new(text).load()
+        let (_dir, path) = temp_config(text);
+        super::load_config_fresh(&path).unwrap()
     }
 
     const TAB: &str = "mprisence_web.generic.pc09ba7e225a51516";
@@ -1696,14 +1676,16 @@ mod tests {
             entry("chromium", TAB),
             entry("chromium_2", OTHER_TAB)
         );
-        let file = ConfigFile::new(&text);
-        let (path, cfg) = (&file.0, file.load());
+        let (_dir, path) = temp_config(&text);
+        let load = || super::load_config_fresh(&path).unwrap();
+        let cfg = load();
         let items = super::list_players(&cfg, &[]);
         assert!(items.iter().any(|i| i.id == "player:chromium_2"));
         for key in ["chromium", "chromium_2"] {
-            crate::config::edit::remove_source_entry(path, super::SourceKind::Player, key).unwrap();
+            crate::config::edit::remove_source_entry(&path, super::SourceKind::Player, key)
+                .unwrap();
         }
-        assert!(file.load().user_player.is_empty());
+        assert!(load().user_player.is_empty());
     }
 
     #[test]

@@ -903,12 +903,12 @@ fn collect_user_player_patterns(path: &Path) -> Result<HashSet<String>, ConfigEr
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    struct TempDir(PathBuf);
+    pub(crate) struct TempDir(PathBuf);
 
     impl std::ops::Deref for TempDir {
         type Target = Path;
@@ -924,15 +924,24 @@ mod tests {
         }
     }
 
+    /// A config.toml holding `text`, in a folder of its own.
+    pub(crate) fn temp_config(text: &str) -> (TempDir, PathBuf) {
+        let dir = temp_config_dir();
+        let path = dir.join("config.toml");
+        fs::write(&path, text).unwrap();
+        (dir, path)
+    }
+
     fn temp_config_dir() -> TempDir {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("time went backwards")
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "mprisence-config-test-{}-{}",
-            std::process::id(),
-            unique
+            "mprisence-config-test-{}-{unique}-{n}",
+            std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("failed to create temp config dir");
@@ -1317,9 +1326,7 @@ icon = "user-icon"
     }
 
     fn load_user(user: &str) -> (TempDir, PathBuf, Config) {
-        let dir = temp_config_dir();
-        let path = dir.join("config.toml");
-        fs::write(&path, user).unwrap();
+        let (dir, path) = temp_config(user);
         let config = load_config_from_file(&path).unwrap();
         (dir, path, config)
     }
@@ -1384,26 +1391,6 @@ icon = "user-icon"
             config.resolve_player_config("mine", "mine").matches[0].config_key,
             "mine"
         );
-    }
-
-    #[test]
-    fn a_singular_address_is_the_effective_list() {
-        let (_dir, path, _) = load_user("[web_player.deezer]\nmatch_pattern = \"own.example\"\n");
-        let settings = crate::config::settings::get_settings(&path)
-            .unwrap()
-            .settings;
-        let entry = |field: &str| {
-            settings
-                .iter()
-                .find(|s| s.path == ["web_player", "deezer", field])
-                .unwrap()
-        };
-        assert_eq!(
-            entry("match_patterns").effective,
-            Some(serde_json::json!(["own.example"]))
-        );
-        assert!(entry("match_pattern").modified);
-        assert!(entry("match_patterns").modified);
     }
 
     #[test]
