@@ -1075,3 +1075,31 @@ fn a_player_that_is_already_saved_opens_instead_of_being_added() {
     assert!(page.harness.query_by_label("example.org added").is_none());
     assert_eq!(page.harness.state().players.previewed(), Some("player:vlc"));
 }
+
+#[test]
+fn a_pattern_for_every_player_says_so_and_is_still_added() {
+    let mut page = page_sized(OWN, many(), 700.0);
+    page.button("Add a player or website");
+    page.type_into("Name on Discord", "Star");
+    page.type_into("Text to compare", "*");
+    page.harness.step();
+    page.harness.step();
+    page.answer(Reply::Pattern {
+        kind: "player",
+        pattern: "*".into(),
+        result: Ok(PatternTest {
+            valid: true,
+            matches: vec![Matched {
+                id: "player:vlc".into(),
+                name: "VLC media player".into(),
+            }],
+        }),
+    });
+    page.harness.get_by_label("This matches every player.");
+    page.button("Add");
+    assert!(page.asked().contains(&Action::Add {
+        name: "Star".into(),
+        website: false,
+        target: "*".into(),
+    }));
+}
