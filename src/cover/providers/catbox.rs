@@ -14,7 +14,7 @@ use crate::cover::{check_fresh_url, Expect, Timeouts, UrlCheck};
 use crate::metadata::MetadataSource;
 use tokio_util::sync::CancellationToken;
 
-use super::{redact, CoverArtProvider, CoverResult};
+use super::{excerpt, redact, CoverArtProvider, CoverResult};
 
 pub struct CatboxProvider {
     config: CatboxConfig,
@@ -95,13 +95,7 @@ impl CatboxProvider {
                 trimmed.len()
             )));
         }
-        // Hidden before it is cut short, which could leave part of the hash.
-        let excerpt = || {
-            redact(trimmed, self.config.user_hash.as_deref())
-                .chars()
-                .take(80)
-                .collect::<String>()
-        };
+        let excerpt = || excerpt(trimmed, self.config.user_hash.as_deref());
         if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
             return Err(self.error(&format!(
                 "upload returned non-URL response: '{}'",

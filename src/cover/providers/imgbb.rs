@@ -5,7 +5,7 @@ use log::{debug, info, trace, warn};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::{redact, CoverArtProvider, CoverResult, USER_AGENT};
+use super::{excerpt, CoverArtProvider, CoverResult, USER_AGENT};
 use crate::config::schema::ImgBBConfig;
 use crate::cover::error::CoverArtError;
 use crate::cover::sources::ArtSource;
@@ -93,10 +93,9 @@ impl ImgbbProvider {
             imgbb::Error::ReqwestError(err) => imgbb::Error::ReqwestError(err.without_url()),
             other => other,
         };
-        let message = redact(
-            &format!("Upload failed: {error}"),
-            self.config.api_key.as_deref(),
-        );
+        // The host's reply can be a whole error page.
+        let said = excerpt(&error.to_string(), self.config.api_key.as_deref());
+        let message = format!("Upload failed: {said}");
         CoverArtError::provider_error("imgbb", &message)
     }
 
@@ -254,6 +253,22 @@ mod tests {
         empty.config.api_key = Some(String::new());
         let said = empty.upload_error(reply("bad key")).to_string();
         assert!(said.ends_with("bad key"), "{said}");
+    }
+
+    #[test]
+    fn a_long_reply_is_cut_after_the_key_is_hidden() {
+        let mut provider = provider(0);
+        provider.config.api_key = Some("0123456789abcdef".to_string());
+        let page = format!("{}0123456789abcdef{}", "x".repeat(40), "y".repeat(500));
+        let reply = |before: usize| {
+            imgbb::Error::InvalidParameters(format!("{}{page}", "z".repeat(before)))
+        };
+
+        for before in 0..80 {
+            let said = provider.upload_error(reply(before)).to_string();
+            assert!(said.len() < 200, "{said}");
+            assert!(!said.contains("0123"), "{said}");
+        }
     }
 
     #[test]

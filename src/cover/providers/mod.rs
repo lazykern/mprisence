@@ -28,6 +28,11 @@ fn redact(text: &str, secret: Option<&str>) -> String {
     }
 }
 
+/// Hidden before it is cut short, which could leave part of the secret.
+fn excerpt(text: &str, secret: Option<&str>) -> String {
+    redact(text, secret).chars().take(80).collect()
+}
+
 #[derive(Debug)]
 pub struct CoverResult {
     pub url: String,
