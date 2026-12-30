@@ -196,6 +196,8 @@ impl Editor<'_> {
     }
 }
 
+const CUT_OFF: &str = "This text cannot end with a backslash or {";
+
 struct Unsaved {
     target: Target,
     name: String,
@@ -249,6 +251,30 @@ impl View {
         let open = self.players.unsaved().chain(self.forms.allowed.unsaved());
         names.extend(open.filter_map(|path| Some(crate::catalog::lookup(path)?.label)));
         names
+    }
+
+    /// Why the question cannot save this draft, when that is the draft's doing.
+    fn refusal(&self, item: &Unsaved) -> Option<String> {
+        let whole = self.configured(item.target.0)?;
+        if self.card.conflicted(&whole, &item.target) {
+            Some("Changed in config.toml".to_string())
+        } else if cut_off(&whole, &item.target, &item.text) {
+            Some(CUT_OFF.to_string())
+        } else {
+            self.card.problem(&item.text).map(|p| p.message)
+        }
+    }
+
+    /// Why no draft can be saved at all.
+    fn blocked(&self) -> Option<&'static str> {
+        let config = &self.snapshot.config;
+        if config.unreadable() {
+            Some("config.toml has a mistake, so nothing can be saved.")
+        } else if !config.writable {
+            Some("config.toml cannot be written.")
+        } else {
+            None
+        }
     }
 
     /// Every line as it would be written, unless one of the drafts cannot be.
@@ -467,6 +493,11 @@ impl View {
         fields: &[&str],
         actions: &mut Vec<UiAction>,
     ) {
+        let blocked = self.blocked();
+        let refused: Vec<_> = unsaved
+            .iter()
+            .map(|item| self.refusal(item).filter(|_| blocked.is_none()))
+            .collect();
         // Each field checks what it takes with its own Save button.
         let changes = self.all_drafts(unsaved).filter(|_| fields.is_empty());
         let (mut save, mut discard, mut cancel) = (false, false, false);
@@ -474,9 +505,17 @@ impl View {
             ui.set_max_width(320.0);
             ui.spacing_mut().item_spacing = egui::Vec2::new(SPACE_8, SPACE_4);
             theme::heading(ui, "Not saved", p);
-            let lines = unsaved.iter().map(|item| item.name.as_str());
-            for name in lines.chain(fields.iter().copied()) {
-                ui.add(egui::Label::new(name).wrap());
+            for (item, why) in unsaved.iter().zip(&refused) {
+                ui.add(egui::Label::new(&item.name).wrap());
+                if let Some(why) = why {
+                    ui.add(egui::Label::new(RichText::new(why).color(p.bad)).wrap());
+                }
+            }
+            for name in fields {
+                ui.add(egui::Label::new(*name).wrap());
+            }
+            if let Some(why) = blocked {
+                ui.add(egui::Label::new(RichText::new(why).color(p.bad)).wrap());
             }
             ui.add_space(SPACE_8);
             ui.horizontal_wrapped(|ui| {

@@ -604,6 +604,28 @@ fn a_closed_players_line_is_removed_from_the_card() {
 }
 
 #[test]
+fn the_close_question_says_why_it_cannot_save() {
+    let mut page = Page::new(FILE, Part::First);
+    page.button("Code");
+    page.type_into("First line code", "{{len}}");
+    page.ask_to_close();
+    page.harness.get_by_label("len needs a value");
+    page.button("Keep the window open");
+
+    page.type_into("First line code", "mine");
+    page.edit_by_hand("\"{{{title}}}\"", "\"theirs\"");
+    page.ask_to_close();
+    page.harness.get_by_label("Changed in config.toml");
+    page.button("Keep the window open");
+
+    page.harness.state_mut().snapshot.config.writable = false;
+    page.settle();
+    page.ask_to_close();
+    page.harness.get_by_label("config.toml cannot be written.");
+    assert!(page.harness.query_by_label("Save and close").is_none());
+}
+
+#[test]
 fn pieces_add_move_and_remove() {
     let mut page = Page::new(FILE, Part::First);
     page.button("Pieces");
