@@ -626,6 +626,18 @@ fn the_close_question_says_why_it_cannot_save() {
 }
 
 #[test]
+fn a_conflict_keeps_the_letters_of_the_player_name() {
+    let mut page = Page::new(FILE, Part::Second);
+    page.button("Only VLC");
+    page.button("Write a separate line");
+    page.button("Code");
+    page.type_into("Second line code", "mine");
+    page.edit_by_hand("{{{artist_display}}}{{else}}", "theirs{{else}}");
+    page.harness
+        .get_by_label("The second line for VLC changed in config.toml.");
+}
+
+#[test]
 fn pieces_add_move_and_remove() {
     let mut page = Page::new(FILE, Part::First);
     page.button("Pieces");

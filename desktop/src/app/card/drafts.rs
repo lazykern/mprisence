@@ -170,7 +170,11 @@ impl Editor<'_> {
             .cloned()
             .collect();
         for target in moved {
-            let name = name_of(self.rows.snapshot, &target).to_lowercase();
+            let mut name = name_of(self.rows.snapshot, &target);
+            // The line's label starts the name, and a player's name keeps its letters.
+            if let Some(first) = name.get_mut(..1) {
+                first.make_ascii_lowercase();
+            }
             let said = format!("The {name} changed in config.toml.");
             ui.add(egui::Label::new(RichText::new(said).color(p.bad)).wrap());
             let writable = !self.rows.readonly();
