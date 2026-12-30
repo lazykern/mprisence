@@ -102,10 +102,6 @@ fn missing_param(reason: &str) -> Option<&str> {
 }
 
 impl super::CardEditor {
-    pub(super) fn whole(rows_value: &serde_json::Value) -> String {
-        rows_value.as_str().unwrap_or_default().to_string()
-    }
-
     /// The draft of this target, or what the file holds for it.
     pub(super) fn text_of(&self, whole: &str, target: &Target) -> String {
         self.drafts
@@ -243,7 +239,10 @@ impl Editor<'_> {
 
     pub(super) fn whole(&self, line: Line) -> String {
         self.settings()
-            .map(|s| super::CardEditor::whole(&self.rows.forms.value(s, &line.path())))
+            .and_then(|s| {
+                let value = self.rows.forms.value(s, &line.path());
+                value.as_str().map(str::to_owned)
+            })
             .unwrap_or_default()
     }
 

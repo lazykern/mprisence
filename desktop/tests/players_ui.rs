@@ -1099,7 +1099,11 @@ fn a_typed_name_and_picture_link_stay_over_a_mended_file() {
         field.accesskit_node().value().as_deref(),
         Some("https://example.com/typed.png")
     );
-    page.button("Save Name");
+    page.harness
+        .get_by_role_and_label(Role::TextInput, "Name")
+        .focus();
+    page.harness.run();
+    page.enter();
     assert_eq!(page.apply().len(), 1);
 }
 

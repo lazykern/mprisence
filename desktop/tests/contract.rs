@@ -127,7 +127,7 @@ fn settings_give_each_player_its_icon() {
         config_error: None,
         config_error_line: None,
     });
-    let icons = PlayerIcons::from_settings(&reply);
+    let icons = PlayerIcons::from_entries(&reply.settings);
     let vlc = icons.for_player("player:vlc").unwrap();
     assert_eq!(vlc.icon, "https://example.com/vlc.png");
     assert!(vlc.show_icon);
@@ -177,7 +177,11 @@ fn the_real_settings_keys_give_a_player_its_icon() {
     let settings = mprisence::config::settings::get_settings(&path);
     std::fs::remove_file(&path).unwrap();
     let sent = serde_json::to_value(settings.unwrap()).unwrap();
-    let icons = PlayerIcons::from_settings(&serde_json::from_value::<SettingsReply>(sent).unwrap());
+    let icons = PlayerIcons::from_entries(
+        &serde_json::from_value::<SettingsReply>(sent)
+            .unwrap()
+            .settings,
+    );
     assert_eq!(
         icons.for_player("player:my_player").unwrap().icon,
         "https://example.com/mine.png"

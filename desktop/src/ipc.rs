@@ -117,9 +117,7 @@ pub fn call_set_player_shown(
         id: String,
     }
     let json = call_text(conn, "SetPlayerShown", (id, shown), WRITE_TIMEOUT)?;
-    serde_json::from_str::<Reply>(&json)
-        .map(|reply| reply.id)
-        .map_err(|e| CallError::Unreadable(e.to_string()))
+    parse::<Reply>(&json).map(|reply| reply.id)
 }
 
 pub(crate) fn name_has_owner(conn: &Connection) -> Result<bool, CallError> {

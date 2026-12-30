@@ -245,10 +245,6 @@ fn bundled_icons() -> &'static std::collections::HashMap<(String, String), Strin
 pub struct PlayerIcons(pub std::collections::HashMap<(String, String), PlayerIcon>);
 
 impl PlayerIcons {
-    pub fn from_settings(reply: &SettingsReply) -> Self {
-        Self::from_entries(&reply.settings)
-    }
-
     pub fn from_entries<'a>(entries: impl IntoIterator<Item = &'a SettingValue>) -> Self {
         let mut map = std::collections::HashMap::<(String, String), PlayerIcon>::new();
         for entry in entries {

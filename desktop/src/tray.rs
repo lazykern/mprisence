@@ -91,7 +91,7 @@ impl TrayModel {
         if let Some(act) = self.active_title() {
             return act;
         }
-        if self.state.as_ref().is_some_and(|s| !s.discord_connected) {
+        if self.discord_closed() {
             return "Discord closed".to_string();
         }
         "Nothing playing".to_string()
@@ -744,7 +744,7 @@ fn wrap_node(id: i32, props: PropMap) -> Variant<Box<dyn RefArg>> {
     Variant(Box::new(node) as Box<dyn RefArg>)
 }
 
-/// Rasterize the 27x27 pixel-art mprisence logo from mockup A8 into ARGB32 bytes.
+/// Rasterize the 27x27 pixel-art mprisence logo into ARGB32 bytes.
 pub fn build_logo_argb32() -> (i32, i32, Vec<u8>) {
     const SIZE: usize = 27;
     let mut buf = vec![0u8; SIZE * SIZE * 4];
