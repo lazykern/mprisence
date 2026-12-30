@@ -1,6 +1,6 @@
 import type { MediaMetadata } from "../types";
 
-export function collapseWhitespace(text: string): string {
+function collapseWhitespace(text: string): string {
   return text.replace(/\s+/g, " ").trim();
 }
 
