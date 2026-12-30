@@ -2,7 +2,7 @@
 
 use egui::layers::ShapeIdx;
 use egui::{
-    Align, Color32, CornerRadius, Layout, Rect, Response, RichText, Role, Sense, Stroke,
+    Align, Align2, Color32, CornerRadius, Layout, Rect, Response, RichText, Role, Sense, Stroke,
     StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo,
 };
 
@@ -32,6 +32,7 @@ use mprisence::config::schema::{
 
 use crate::bidi::reorder_for_display;
 use crate::controls;
+use crate::cover::is_web_url;
 use crate::model::{ActivityInfo, UiAction};
 use crate::theme::{self, Palette, SPACE_4, SPACE_8};
 
@@ -638,9 +639,46 @@ impl View {
         let (row, _) = ui.allocate_exact_size(Vec2::new(width, FRIEND), Sense::hover());
         let under = ui.painter().add(egui::Shape::Noop);
         let avatar = egui::pos2(row.left() + 8.0 + AVATAR / 2.0, row.center().y);
-        ui.painter().circle_filled(avatar, AVATAR / 2.0, p.fill);
-        ui.painter()
-            .circle_filled(avatar - Vec2::new(0.0, 4.0), 5.5, p.edge);
+        let user = self.snapshot.discord_user();
+        let display_name = user.map_or("you", |u| u.name.as_str());
+        match user {
+            Some(user) => {
+                let texture = user
+                    .avatar_url
+                    .as_deref()
+                    .filter(|url| is_web_url(url))
+                    .and_then(|url| crate::icons::link(ui.ctx(), url));
+                if let Some(texture) = texture {
+                    let rect = Rect::from_center_size(avatar, Vec2::splat(AVATAR));
+                    let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                    ui.painter().add(
+                        egui::epaint::RectShape::filled(
+                            rect,
+                            CornerRadius::same((AVATAR / 2.0) as u8),
+                            Color32::WHITE,
+                        )
+                        .with_texture(texture.id(), uv),
+                    );
+                } else {
+                    ui.painter().circle_filled(avatar, AVATAR / 2.0, p.fill);
+                    ui.painter()
+                        .circle_stroke(avatar, AVATAR / 2.0, Stroke::new(1.0, p.line));
+                    let letter = theme::initial(&user.name, "");
+                    ui.painter().text(
+                        avatar,
+                        Align2::CENTER_CENTER,
+                        letter.to_uppercase(),
+                        theme::font_semibold(ui.ctx(), AVATAR * 0.50),
+                        p.ink,
+                    );
+                }
+            }
+            None => {
+                ui.painter().circle_filled(avatar, AVATAR / 2.0, p.fill);
+                ui.painter()
+                    .circle_filled(avatar - Vec2::new(0.0, 4.0), 5.5, p.edge);
+            }
+        }
 
         let left = row.left() + 8.0 + AVATAR + 10.0;
         let strong = theme::font_semibold(ui.ctx(), 14.0);
@@ -656,7 +694,13 @@ impl View {
         };
         ui.new_child(UiBuilder::new().max_rect(line(top, left, first)))
             .add(
-                egui::Label::new(RichText::new("you").font(strong).color(p.ink)).selectable(false),
+                egui::Label::new(
+                    RichText::new(reorder_for_display(display_name).as_ref())
+                        .font(strong)
+                        .color(p.ink),
+                )
+                .truncate()
+                .selectable(false),
             );
         let symbol = egui::pos2(left + 6.0, top + first + second / 2.0);
         draw_activity(ui, &act.activity_type, symbol, p.dim);
@@ -746,5 +790,76 @@ impl View {
         } else {
             line.clone()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{DiscordUser, ServiceState};
+
+    fn drawn_texts(state: Option<ServiceState>) -> Vec<String> {
+        let mut view = View::new(crate::model::AppSnapshot {
+            state,
+            ..Default::default()
+        });
+        let act = ActivityInfo {
+            player_id: "player:vlc".into(),
+            player_name: "VLC".into(),
+            activity_type: "listening".into(),
+            details: "Track".into(),
+            state: "Artist".into(),
+            ..Default::default()
+        };
+        let p = Palette::for_scheme(crate::model::ColorScheme::Dark);
+        let ctx = egui::Context::default();
+        let mut clicked = None;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            view.draw_friend(ui, 300.0, &act, &p, &mut clicked);
+        });
+        output.textures_delta.clear();
+        let mut texts = Vec::new();
+        for shape in output.shapes {
+            if let egui::epaint::Shape::Text(text) = shape.shape {
+                texts.push(text.galley.job.text.clone());
+            }
+        }
+        texts
+    }
+
+    #[test]
+    fn friend_row_shows_discord_user_or_falls_back_to_you() {
+        let connected = ServiceState {
+            discord_connected: true,
+            discord_user: Some(DiscordUser {
+                name: "Alice".into(),
+                avatar_url: None,
+            }),
+            ..Default::default()
+        };
+        let texts = drawn_texts(Some(connected));
+        assert!(texts.iter().any(|t| t == "Alice"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "A"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t == "you"), "{texts:?}");
+
+        let disconnected = ServiceState {
+            discord_connected: false,
+            discord_user: Some(DiscordUser {
+                name: "Alice".into(),
+                avatar_url: None,
+            }),
+            ..Default::default()
+        };
+        let texts = drawn_texts(Some(disconnected));
+        assert!(texts.iter().any(|t| t == "you"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t == "Alice"), "{texts:?}");
+
+        let old_service: ServiceState = serde_json::from_str(
+            r#"{"format":1,"version":"0","config_path":"","config_error":null,"config_error_line":null,"config_writable":true,"discord_connected":true,"activities":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(old_service.discord_user, None);
+        let texts = drawn_texts(Some(old_service));
+        assert!(texts.iter().any(|t| t == "you"), "{texts:?}");
     }
 }

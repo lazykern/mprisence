@@ -29,7 +29,7 @@ use crate::{
         ConfigManager,
     },
     cover::{sources::ArtSource, CoverManager, MAX_DISCORD_ASSET_URL_LEN},
-    discord::{DiscordActivityStatus, DiscordClient, IpcSocket},
+    discord::{DiscordActivityStatus, DiscordClient, DiscordUser, IpcSocket},
     error::DiscordError,
     metadata::{self, MediaMetadata},
     player::{
@@ -892,6 +892,12 @@ impl Presence {
         self.discord_client
             .as_ref()
             .map(|client| client.lock().activity_status())
+    }
+
+    pub fn discord_user(&self) -> Option<DiscordUser> {
+        self.discord_client
+            .as_ref()
+            .and_then(|client| client.lock().user())
     }
 
     pub fn destroy_discord_client(&mut self) -> Result<(), DiscordError> {

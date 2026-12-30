@@ -1,6 +1,7 @@
 #[cfg(unix)]
 use discord_rich_presence::{activity::Activity, error::Error as IpcError, DiscordIpc};
 use log::{debug, trace, warn};
+use serde::Serialize;
 #[cfg(unix)]
 use serde_json::{json, Value};
 #[cfg(unix)]
@@ -49,6 +50,13 @@ const MAX_SENDS_BEFORE_RETRY: usize = 4;
 #[cfg(unix)]
 const MAX_SENDS_PER_WINDOW: usize = 5;
 
+/// Display name and optional avatar link from Discord's IPC `READY` frame.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DiscordUser {
+    pub name: String,
+    pub avatar_url: Option<String>,
+}
+
 /// Latest Discord response to `SET_ACTIVITY` on a player's IPC connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiscordActivityStatus {
@@ -62,6 +70,7 @@ pub enum DiscordActivityStatus {
 struct ReplyState {
     latest_nonce: Option<String>,
     status: DiscordActivityStatus,
+    user: Option<DiscordUser>,
     last_logged_refusal: Option<String>,
     next_seq: u64,
     delivery: Delivery,
@@ -88,6 +97,7 @@ impl Default for ReplyState {
         Self {
             latest_nonce: None,
             status: DiscordActivityStatus::Waiting,
+            user: None,
             last_logged_refusal: None,
             next_seq: 1,
             delivery: Delivery::default(),
@@ -175,6 +185,7 @@ impl ReplyState {
     fn reset(&mut self) {
         self.latest_nonce = None;
         self.status = DiscordActivityStatus::Waiting;
+        self.user = None;
         self.last_logged_refusal = None;
     }
 
@@ -255,6 +266,34 @@ fn clean_refusal_reason(payload: &Value) -> String {
 }
 
 #[cfg(unix)]
+fn parse_ready_user(payload: &Value) -> Option<DiscordUser> {
+    if payload.get("evt").and_then(Value::as_str) != Some("READY") {
+        return None;
+    }
+    let user = payload.get("data")?.get("user")?;
+    let non_empty = |key| {
+        user.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let name = non_empty("global_name")
+        .or_else(|| non_empty("username"))?
+        .to_string();
+    let valid_part = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    };
+    let avatar_url = match (non_empty("id"), non_empty("avatar")) {
+        (Some(id), Some(avatar)) if valid_part(id) && valid_part(avatar) => Some(format!(
+            "https://cdn.discordapp.com/avatars/{id}/{avatar}.png?size=64"
+        )),
+        _ => None,
+    };
+    Some(DiscordUser { name, avatar_url })
+}
+
+#[cfg(unix)]
 fn parse_activity_reply(payload: &Value) -> Option<(Option<String>, Result<(), String>)> {
     let cmd = payload.get("cmd").and_then(Value::as_str);
     if cmd.is_some_and(|c| c != "SET_ACTIVITY") {
@@ -312,7 +351,24 @@ fn spawn_reply_reader(
             }
             match serde_json::from_slice::<Value>(&body) {
                 Ok(payload) => {
-                    if let Some((nonce, result)) = parse_activity_reply(&payload) {
+                    if let Some(user) = parse_ready_user(&payload) {
+                        let changed = reply_state
+                            .lock()
+                            .map(|mut state| {
+                                if state.user.as_ref() != Some(&user) {
+                                    state.user = Some(user);
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                            .unwrap_or(false);
+                        if changed {
+                            if let Some(notify) = &status_notify {
+                                notify.notify_one();
+                            }
+                        }
+                    } else if let Some((nonce, result)) = parse_activity_reply(&payload) {
                         let changed = reply_state
                             .lock()
                             .map(|mut state| state.record_reply(nonce, result))
@@ -330,6 +386,7 @@ fn spawn_reply_reader(
         // `stop_reader` takes this back when the end was our own doing.
         if let Ok(mut state) = reply_state.lock() {
             state.delivery.lost = Some(Instant::now());
+            state.user = None;
             if state.status == DiscordActivityStatus::Accepted {
                 state.status = DiscordActivityStatus::Waiting;
             }
@@ -479,6 +536,10 @@ impl DiscordClient {
             .unwrap_or(DiscordActivityStatus::Waiting)
     }
 
+    pub fn user(&self) -> Option<DiscordUser> {
+        self.reply_state.lock().ok()?.user.clone()
+    }
+
     pub fn set_activity_tracked(&mut self, activity: Activity) -> Result<(), IpcError> {
         let nonce = self
             .reply_state
@@ -574,6 +635,24 @@ impl DiscordClient {
             .unwrap_or_else(search_dirs_from_env)
     }
 
+    fn handshake(&mut self) -> Result<(), IpcError> {
+        self.send(
+            json!({
+                "v": 1,
+                "client_id": self.get_client_id()
+            }),
+            0,
+        )?;
+        let (opcode, payload) = self.recv()?;
+        if opcode == 1 {
+            let user = parse_ready_user(&payload);
+            if let Ok(mut state) = self.reply_state.lock() {
+                state.user = user;
+            }
+        }
+        Ok(())
+    }
+
     fn connect_first(&mut self, do_handshake: bool) -> Result<(), IpcError> {
         self.stop_reader();
         self.socket = None;
@@ -608,7 +687,7 @@ impl DiscordClient {
                     self.socket = Some(socket);
                     self.connected_socket = Some((pipe, modified));
                     let greeted = if do_handshake {
-                        self.send_handshake()
+                        self.handshake()
                     } else {
                         Ok(())
                     };
@@ -714,6 +793,10 @@ impl DiscordClient {
 
     pub fn activity_status(&self) -> DiscordActivityStatus {
         DiscordActivityStatus::Waiting
+    }
+
+    pub fn user(&self) -> Option<DiscordUser> {
+        None
     }
 
     pub fn set_activity_tracked(
@@ -1585,5 +1668,75 @@ mod unix_client_tests {
         stop.store(true, Ordering::Release);
         client.close().unwrap();
         let _ = server.join();
+    }
+
+    #[test]
+    fn parses_ready_user_fields() {
+        let full = json!({
+            "cmd": "DISPATCH",
+            "evt": "READY",
+            "data": {
+                "user": {
+                    "id": "123456",
+                    "username": "alice",
+                    "global_name": "Alice Display",
+                    "avatar": "a_hash09"
+                }
+            }
+        });
+        assert_eq!(
+            parse_ready_user(&full),
+            Some(DiscordUser {
+                name: "Alice Display".into(),
+                avatar_url: Some(
+                    "https://cdn.discordapp.com/avatars/123456/a_hash09.png?size=64".into()
+                ),
+            })
+        );
+
+        let no_global_or_avatar = json!({
+            "cmd": "DISPATCH",
+            "evt": "READY",
+            "data": {
+                "user": {
+                    "id": "123456",
+                    "username": "alice",
+                    "global_name": " ",
+                    "avatar": null
+                }
+            }
+        });
+        assert_eq!(
+            parse_ready_user(&no_global_or_avatar),
+            Some(DiscordUser {
+                name: "alice".into(),
+                avatar_url: None,
+            })
+        );
+
+        let bad_avatar = json!({
+            "cmd": "DISPATCH",
+            "evt": "READY",
+            "data": {
+                "user": {
+                    "id": "123456",
+                    "username": "alice",
+                    "avatar": "../bad"
+                }
+            }
+        });
+        assert_eq!(
+            parse_ready_user(&bad_avatar),
+            Some(DiscordUser {
+                name: "alice".into(),
+                avatar_url: None,
+            })
+        );
+
+        assert_eq!(parse_ready_user(&json!({})), None);
+        assert_eq!(
+            parse_ready_user(&json!({"evt": "ERROR", "data": {"user": {"username": "alice"}}})),
+            None
+        );
     }
 }

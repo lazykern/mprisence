@@ -24,7 +24,7 @@ use crate::{
         edit::config_path,
         load_config_from_file, settings, undo, ConfigManager,
     },
-    discord::DiscordActivityStatus,
+    discord::{DiscordActivityStatus, DiscordUser},
     image_check, pattern_test,
     player::listing::discover_players,
     players,
@@ -67,6 +67,8 @@ pub struct StateOutput {
     pub last_backup_path: Option<String>,
     pub restore_undo_available: bool,
     pub discord_connected: bool,
+    /// Display name and optional avatar link from Discord's READY frame, when connected.
+    pub discord_user: Option<DiscordUser>,
     pub activities: Vec<ActivitySnapshot>,
 }
 
@@ -77,6 +79,7 @@ struct SharedState {
     last_backup_path: Option<String>,
     restore_undo: Option<RestoreUndo>,
     discord_connected: bool,
+    discord_user: Option<DiscordUser>,
     published: Vec<PublishedActivity>,
     last_state_sig: String,
     last_players_sig: Option<String>,
@@ -186,6 +189,7 @@ fn build_state_output(shared: &SharedState, live_position: bool) -> StateOutput 
         last_backup_path: shared.last_backup_path.clone(),
         restore_undo_available,
         discord_connected: shared.discord_connected,
+        discord_user: shared.discord_user.clone(),
         activities: shared
             .published
             .iter()
@@ -321,6 +325,7 @@ impl DbusHandle {
     pub fn update_state(
         &self,
         discord_connected: bool,
+        discord_user: Option<DiscordUser>,
         published: Vec<PublishedActivity>,
         preview_contexts: Vec<RenderContext>,
         not_shown: HashMap<String, &'static str>,
@@ -330,6 +335,11 @@ impl DbusHandle {
             let players_changed = st.not_shown != not_shown;
             st.not_shown = not_shown;
             st.discord_connected = discord_connected;
+            st.discord_user = if discord_connected {
+                discord_user
+            } else {
+                None
+            };
             st.published = published;
             st.preview_contexts.clear();
             st.preview_order.clear();
@@ -451,6 +461,7 @@ pub fn start_server(conn: Arc<SyncConnection>, cfg_manager: Arc<ConfigManager>) 
         last_backup_path: None,
         restore_undo: None,
         discord_connected: false,
+        discord_user: None,
         published: Vec::new(),
         last_state_sig: String::new(),
         last_players_sig: None,

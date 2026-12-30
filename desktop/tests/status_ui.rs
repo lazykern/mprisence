@@ -61,6 +61,7 @@ fn playing_snapshot() -> AppSnapshot {
             config_error_line: None,
             config_writable: true,
             discord_connected: true,
+            discord_user: None,
             activities: vec![ActivityInfo {
                 player_id: "web:youtube_music".into(),
                 player_name: "YouTube Music".into(),

@@ -3,6 +3,7 @@
 use base64::Engine;
 use mprisence::config::settings::{SettingEntry, SettingsOutput};
 use mprisence::dbus_api::{ActivitySnapshot, StateOutput};
+use mprisence::discord::DiscordUser;
 use mprisence::image_check::ImageCheckOutput;
 use mprisence::players::{PlayerItem, PlayersOutput};
 use mprisence_desktop::cover::decode_reply;
@@ -52,6 +53,10 @@ fn state() {
         last_backup_path: None,
         restore_undo_available: false,
         discord_connected: true,
+        discord_user: Some(DiscordUser {
+            name: "Alice".into(),
+            avatar_url: Some("https://cdn.discordapp.com/avatars/1/a.png?size=64".into()),
+        }),
         activities: vec![ActivitySnapshot {
             player_id: "player:vlc".into(),
             player_name: "VLC".into(),
@@ -72,6 +77,16 @@ fn state() {
     let activity = &state.activities[0];
     assert_eq!(activity.discord_status, Some(DiscordAnswer::Refused));
     assert_eq!(activity.discord_error.as_deref(), Some("Unknown app"));
+    assert_eq!(
+        state
+            .discord_user
+            .as_ref()
+            .map(|u| (u.name.as_str(), u.avatar_url.as_deref())),
+        Some((
+            "Alice",
+            Some("https://cdn.discordapp.com/avatars/1/a.png?size=64")
+        ))
+    );
 }
 
 #[test]

@@ -57,6 +57,12 @@ pub enum DiscordAnswer {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct DiscordUser {
+    pub name: String,
+    pub avatar_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ServiceState {
     pub format: u8,
     pub version: String,
@@ -65,6 +71,8 @@ pub struct ServiceState {
     pub config_error_line: Option<usize>,
     pub config_writable: bool,
     pub discord_connected: bool,
+    #[serde(default)]
+    pub discord_user: Option<DiscordUser>,
     pub activities: Vec<ActivityInfo>,
 }
 
@@ -410,6 +418,14 @@ impl AppSnapshot {
 
     pub fn discord_connected(&self) -> bool {
         self.state.as_ref().is_some_and(|s| s.discord_connected)
+    }
+
+    pub fn discord_user(&self) -> Option<&DiscordUser> {
+        self.state
+            .as_ref()
+            .filter(|s| s.discord_connected)
+            .and_then(|s| s.discord_user.as_ref())
+            .filter(|u| !u.name.trim().is_empty())
     }
 
     pub fn open_players(&self) -> Vec<&PlayerRow> {

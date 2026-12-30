@@ -130,7 +130,16 @@ impl Mprisence {
                     );
                 }
             }
-            dbus.update_state(discord_connected, published, preview_contexts, not_shown);
+            let discord_user = discord_connected
+                .then(|| self.media_players.values().find_map(Presence::discord_user))
+                .flatten();
+            dbus.update_state(
+                discord_connected,
+                discord_user,
+                published,
+                preview_contexts,
+                not_shown,
+            );
         }
     }
 

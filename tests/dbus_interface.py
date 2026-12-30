@@ -203,13 +203,16 @@ def read_frame(stream):
     return opcode, json.loads(stream.read(length))
 
 
-def serve_discord(listener, events, reply_mode=None, accepted=None):
+def serve_discord(listener, events, reply_mode=None, accepted=None, ready_payload=None):
     """Serve fake Discord IPC frames.
 
     If `reply_mode` is a dict with key `"refuse"` (a string reason or None),
     `SET_ACTIVITY` replies with an `ERROR` payload containing that message;
     otherwise it replies with an accepted frame echoing the nonce.
     """
+    ready_bytes = (
+        json.dumps(ready_payload).encode() if ready_payload is not None else b"{}"
+    )
     while True:
         try:
             conn, _ = listener.accept()
@@ -224,7 +227,7 @@ def serve_discord(listener, events, reply_mode=None, accepted=None):
                     op, _ = read_frame(s)
                     if op != 0:
                         return
-                    c.sendall(struct.pack("<II", 1, 2) + b"{}")
+                    c.sendall(struct.pack("<II", 1, len(ready_bytes)) + ready_bytes)
                     while True:
                         op, msg = read_frame(s)
                         if op is None or op == 2:
@@ -1504,6 +1507,83 @@ def main():
                     sock_path.unlink(missing_ok=True)
                     retried.close()
             print("PASS: failed first push is retried without hammering Discord")
+
+            # 15. GetState exposes discord_user from READY and clears it on disconnect
+            for label, user_obj, expected in (
+                (
+                    "full user",
+                    {
+                        "id": "123456789",
+                        "username": "alice",
+                        "global_name": "Alice Display",
+                        "avatar": "abc_def",
+                    },
+                    {
+                        "name": "Alice Display",
+                        "avatar_url": "https://cdn.discordapp.com/avatars/123456789/abc_def.png?size=64",
+                    },
+                ),
+                (
+                    "username only without avatar",
+                    {"id": "123456789", "username": "alice"},
+                    {"name": "alice", "avatar_url": None},
+                ),
+            ):
+                sock5 = socket.socket(socket.AF_UNIX)
+                sock5.bind(str(sock_path))
+                sock5.listen()
+                accepted5 = []
+                events5 = queue.Queue()
+                ready_frame = {"cmd": "DISPATCH", "evt": "READY", "data": {"user": user_obj}}
+                threading.Thread(
+                    target=serve_discord,
+                    args=(sock5, events5),
+                    kwargs={"accepted": accepted5, "ready_payload": ready_frame},
+                    daemon=True,
+                ).start()
+                user_player = FakePlayer("vlc", "VLC Media Player", mainloop=glib_ml)
+                glib_conns.append(user_player.conn)
+                d5 = _track_proc(
+                    subprocess.Popen(
+                        [str(daemon_bin)],
+                        env=env,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                )
+                try:
+                    wait_for_bus(bus=call_bus)
+                    p5 = iface_proxy(call_bus)
+                    def _want_user():
+                        cur = call_json(p5, "GetState")
+                        return cur if cur.get("discord_user") == expected else None
+
+                    st5 = wait_for(
+                        _want_user,
+                        f"discord_user for {label}",
+                        timeout=5.0,
+                    )
+                    assert st5["discord_user"] == expected, st5
+                    for conn in list(accepted5):
+                        try:
+                            conn.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+                        conn.close()
+                    sock5.close()
+                    sock5 = None
+                    wait_for(
+                        lambda: call_json(p5, "GetState").get("discord_user") is None,
+                        f"discord_user cleared after close for {label}",
+                        timeout=5.0,
+                    )
+                finally:
+                    _stop_proc(d5)
+                    if sock5 is not None:
+                        sock5.close()
+                    sock_path.unlink(missing_ok=True)
+                    user_player.close()
+            print("PASS: GetState discord_user from READY and cleared on disconnect")
     finally:
         if call_bus is not None:
             call_bus.close()

@@ -448,7 +448,7 @@ pub fn draw_player_icon(ui: &Ui, rect: Rect, player_id: &str, name: &str) {
 
 /// The letter that stands for a name. Thai writes some vowels before the consonant
 /// they follow, so those are passed over.
-fn initial(name: &str, key: &str) -> char {
+pub(crate) fn initial(name: &str, key: &str) -> char {
     name.chars()
         .chain(key.chars())
         .find(|c| c.is_alphanumeric() && !('\u{e40}'..='\u{e44}').contains(c))
