@@ -561,6 +561,7 @@ pub enum UiAction {
     SetUpBrowser,
     SetAppMenu(bool),
     MakeProblemReport,
+    OpenLogsFolder,
     OpenGitHubIssue,
     OpenUninstall,
     Uninstall,

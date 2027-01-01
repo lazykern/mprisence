@@ -1,7 +1,7 @@
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, RwLock};
@@ -501,6 +501,7 @@ pub enum BackendCommand {
     StopService,
     RestartService,
     OpenPath(String),
+    OpenLogsFolder,
     Write {
         ticket: u64,
         changes: Vec<Change>,
@@ -535,6 +536,7 @@ fn merge_refreshes(queued: Vec<BackendCommand>) -> (Vec<BackendCommand>, bool) {
     let refresh = rest.len() < total
         || rest.iter().any(|c| match c {
             BackendCommand::OpenPath(_)
+            | BackendCommand::OpenLogsFolder
             | BackendCommand::ReadStartup
             | BackendCommand::ReadBrowserStatus
             | BackendCommand::SetUpBrowser
@@ -699,13 +701,13 @@ impl Worker {
                 result: restart_service(),
             }),
             BackendCommand::OpenPath(target) => {
-                let mut open = Command::new("xdg-open");
-                open.arg(&target);
-                mprisence::appimage::strip_env(&mut open);
-                if let Err(err) = spawn_reaped(open) {
-                    self.send(BackendEvent::Error(format!(
-                        "Could not open {target}: {err}"
-                    )));
+                if let Err(err) = open_path(Path::new(&target)) {
+                    self.send(BackendEvent::Error(err));
+                }
+            }
+            BackendCommand::OpenLogsFolder => {
+                if let Err(err) = open_logs_folder() {
+                    self.send(BackendEvent::Error(err));
                 }
             }
             BackendCommand::Write { ticket, changes } => {
@@ -810,6 +812,20 @@ impl Worker {
             error,
         });
     }
+}
+
+fn open_path(target: &Path) -> Result<(), String> {
+    let mut open = Command::new("xdg-open");
+    open.arg(target);
+    mprisence::appimage::strip_env(&mut open);
+    spawn_reaped(open).map_err(|err| format!("Could not open {}: {err}", target.display()))
+}
+
+fn open_logs_folder() -> Result<(), String> {
+    let dir = mprisence::logfile::state_dir();
+    mprisence::logfile::ensure_dir(&dir)
+        .map_err(|err| format!("Could not create {}: {err}", dir.display()))?;
+    open_path(&dir)
 }
 
 impl BackendClient {
@@ -924,7 +940,7 @@ mod tests {
 
     #[test]
     fn waiting_refreshes_become_one_and_commands_keep_their_order() {
-        use BackendCommand::{OpenPath, Refresh, StartService, StopService};
+        use BackendCommand::{OpenLogsFolder, OpenPath, Refresh, StartService, StopService};
         let (commands, refresh) = merge_refreshes(vec![
             Refresh,
             StopService,
@@ -937,6 +953,9 @@ mod tests {
         assert!(refresh);
         let (commands, refresh) = merge_refreshes(vec![OpenPath("a".into())]);
         assert_eq!(commands.len(), 1);
+        assert!(!refresh);
+        let (commands, refresh) = merge_refreshes(vec![OpenLogsFolder]);
+        assert_eq!(commands, [OpenLogsFolder]);
         assert!(!refresh);
     }
 

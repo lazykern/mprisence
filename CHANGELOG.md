@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Add **Open folder** to the Logs window in Settings.
+
 ## [1.12.2] - 2027-01-01
 
 ### Added

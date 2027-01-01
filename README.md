@@ -599,7 +599,7 @@ journalctl --user -u mprisence -f
 tail -f ~/.local/state/mprisence/service.log
 ```
 
-Without the desktop app, warnings and errors are saved in `~/.local/state/mprisence/service.log` (or `$XDG_STATE_HOME/mprisence/service.log`). With the desktop app, open **Settings**, **Help**, **Logs** and press **Show logs**.
+Without the desktop app, warnings and errors are saved in `~/.local/state/mprisence/service.log` (or `$XDG_STATE_HOME/mprisence/service.log`). With the desktop app, open **Settings**, **Help**, **Logs** and press **Show logs**, then **Open folder** to open the log folder.
 
 ### Player detected, but presence still hidden
 

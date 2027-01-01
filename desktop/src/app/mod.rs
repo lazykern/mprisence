@@ -361,6 +361,9 @@ impl DesktopApp {
                     self.backend
                         .send(BackendCommand::MakeProblemReport(snapshot));
                 }
+                UiAction::OpenLogsFolder => {
+                    self.backend.send(BackendCommand::OpenLogsFolder);
+                }
                 UiAction::OpenGitHubIssue => {
                     self.backend.send(BackendCommand::OpenPath(
                         crate::report::ISSUES_URL.to_string(),

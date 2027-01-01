@@ -366,6 +366,7 @@ impl View {
             return;
         };
         let mut copy = false;
+        let mut open_folder = false;
         let mut open = false;
         let mut close = false;
         let width = (ctx.content_rect().width() - 32.0).clamp(240.0, 620.0);
@@ -404,6 +405,7 @@ impl View {
             ui.add_space(SPACE_8);
             ui.horizontal_wrapped(|ui| {
                 copy = controls::button(ui, "Copy", "Copy", true, p);
+                open_folder = controls::button(ui, "Open folder", "Open folder", true, p);
                 open = controls::button(ui, "Open GitHub", "Open GitHub", true, p);
                 close = controls::button(ui, "Close", "Close", true, p);
             });
@@ -412,6 +414,9 @@ impl View {
             ctx.copy_text(report.text.clone());
             report.copied = true;
             ctx.request_repaint();
+        }
+        if open_folder {
+            actions.push(UiAction::OpenLogsFolder);
         }
         if open {
             actions.push(UiAction::OpenGitHubIssue);

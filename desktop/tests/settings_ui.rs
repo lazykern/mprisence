@@ -937,6 +937,8 @@ fn a_problem_report_can_be_copied_opened_and_closed() {
     harness.get_by_label("mprisence 1.12.2, /usr/bin/mprisence-desktop\n");
     click(&mut harness, Role::Button, "Copy");
     harness.get_by_label("Copied. Paste it into your GitHub issue.");
+    click(&mut harness, Role::Button, "Open folder");
+    assert!(actions.borrow().contains(&UiAction::OpenLogsFolder));
     click(&mut harness, Role::Button, "Open GitHub");
     assert!(actions.borrow().contains(&UiAction::OpenGitHubIssue));
     click(&mut harness, Role::Button, "Close");
@@ -951,6 +953,8 @@ fn a_problem_report_can_be_copied_opened_and_closed() {
     let mut view = View::new(snapshot(""));
     view.tab = Tab::Settings;
     view.open_problem_report();
+    view.snapshot.status_message =
+        Some("Could not open /tmp/state/mprisence: No such file or directory".into());
     let mut narrow = Harness::builder()
         .with_size(egui::vec2(480.0, 640.0))
         .build_ui_state(
@@ -970,6 +974,45 @@ fn a_problem_report_can_be_copied_opened_and_closed() {
         bounds.max.x <= 480.0 && bounds.height() > 20.0,
         "Logs note should wrap inside 480px window: {bounds:?}"
     );
+    let labels = ["Copy", "Open folder", "Open GitHub", "Close"];
+    let rects: Vec<_> = labels
+        .iter()
+        .map(|label| {
+            (
+                *label,
+                narrow.get_by_role_and_label(Role::Button, label).rect(),
+            )
+        })
+        .collect();
+    for (label, rect) in &rects {
+        assert!(
+            rect.min.x >= 0.0 && rect.max.x <= 480.0 && rect.min.y >= 0.0 && rect.max.y <= 640.0,
+            "{label} should fit inside 480x640 window: {rect:?}"
+        );
+    }
+    for (i, (label_a, a)) in rects.iter().enumerate() {
+        for (label_b, b) in &rects[i + 1..] {
+            assert!(
+                !a.shrink(0.5).intersects(b.shrink(0.5)),
+                "{label_a} ({a:?}) overlaps {label_b} ({b:?})"
+            );
+        }
+    }
+    for pair in rects.windows(2) {
+        let (label_a, a) = pair[0];
+        let (label_b, b) = pair[1];
+        let same_row = a.min.y < b.max.y && b.min.y < a.max.y;
+        let ordered = if same_row {
+            a.min.x < b.min.x
+        } else {
+            a.max.y <= b.min.y
+        };
+        assert!(
+            ordered,
+            "{label_a} ({a:?}) should come before {label_b} ({b:?})"
+        );
+    }
+    narrow.get_by_label("Could not open /tmp/state/mprisence: No such file or directory");
 }
 
 #[test]

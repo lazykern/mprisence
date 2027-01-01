@@ -86,10 +86,7 @@ impl LogFile {
         let Some(parent) = self.path.parent() else {
             return Ok(());
         };
-        fs::create_dir_all(parent)?;
-        #[cfg(unix)]
-        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-        Ok(())
+        ensure_dir(parent)
     }
 
     fn open(&self) -> std::io::Result<File> {
@@ -125,6 +122,14 @@ fn same_file(file: &File, path: &Path) -> bool {
 #[cfg(not(unix))]
 fn same_file(_file: &File, _path: &Path) -> bool {
     true
+}
+
+/// Creates `dir` and any missing parent directories, setting `dir` to mode 0700 on Unix.
+pub fn ensure_dir(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    Ok(())
 }
 
 pub fn state_dir() -> PathBuf {
@@ -496,6 +501,34 @@ mod tests {
         let current = fs::read_to_string(&path).unwrap();
         assert_eq!(current.matches(" WARN ").count(), 40);
         assert!(fs::metadata(&path).unwrap().len() <= MAX_BYTES);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ensure_dir_creates_missing_directory_with_private_permissions() {
+        let dir = temp_dir("ensure-dir");
+        let target = dir.join("state/mprisence");
+        ensure_dir(&target).unwrap();
+        assert!(target.is_dir());
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        #[cfg(unix)]
+        {
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+            ensure_dir(&target).unwrap();
+            assert_eq!(
+                fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+
+        let file = dir.join("not-a-directory");
+        fs::write(&file, b"file").unwrap();
+        assert!(ensure_dir(&file).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 
