@@ -140,8 +140,14 @@ fn the_box_follows_the_running_icon_and_the_login_entry() {
         .dir
         .join("autostart/io.github.lazykern.mprisence.Tray.desktop");
     let add_entry = || {
+        let exe = std::env::current_exe().unwrap();
+        let quoted = mprisence::autostart::quote_desktop_exec(&exe).unwrap();
+        let content = format!(
+            "# {}\n[Desktop Entry]\nType=Application\nName=mprisence tray icon\nExec={quoted} --tray\nTerminal=false\nNoDisplay=true\n",
+            mprisence::autostart::MANAGED_MARKER
+        );
         std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
-        std::fs::write(&entry, "").unwrap();
+        std::fs::write(&entry, content).unwrap();
     };
 
     let tray = FakeTray::start(&bus);
