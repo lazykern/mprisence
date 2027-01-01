@@ -9,6 +9,7 @@ pub mod icons;
 pub mod ipc;
 pub mod model;
 pub mod portal;
+pub mod report;
 pub mod single_instance;
 pub mod store;
 pub mod system;

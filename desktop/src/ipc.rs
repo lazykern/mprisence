@@ -22,6 +22,7 @@ use crate::app::players::{backend, Action as PlayersRequest, Reply as PageReply}
 use crate::model::{
     BrokenConfig, ConfigFile, PlayerIcons, PlayerRow, PlayersReply, ServiceConnection, ServiceState,
 };
+use crate::report::ReportSnapshot;
 use crate::store::{self, Change, Settings, UndoRestore};
 use crate::system;
 
@@ -477,6 +478,7 @@ pub enum BackendEvent {
         report: InstallReport,
         status: BridgeStatus,
     },
+    ProblemReport(String),
     Card(card::Reply),
     Error(String),
     Players(PageReply),
@@ -508,6 +510,7 @@ pub enum BackendCommand {
     ReadBrowserStatus,
     SetUpBrowser,
     RepairBrowserBridge,
+    MakeProblemReport(ReportSnapshot),
     SetLogin(bool),
     SetTray(bool),
     Card(card::Action),
@@ -527,6 +530,7 @@ fn merge_refreshes(queued: Vec<BackendCommand>) -> (Vec<BackendCommand>, bool) {
             | BackendCommand::ReadBrowserStatus
             | BackendCommand::SetUpBrowser
             | BackendCommand::RepairBrowserBridge
+            | BackendCommand::MakeProblemReport(_)
             | BackendCommand::Card(_) => false,
             BackendCommand::Players(request) => request.writes(),
             _ => true,
@@ -733,6 +737,10 @@ impl Worker {
             }
             BackendCommand::RepairBrowserBridge => {
                 let _ = web_bridge::repair_appimage_wrapper();
+            }
+            BackendCommand::MakeProblemReport(snapshot) => {
+                let data = crate::report::collect(snapshot);
+                self.send(BackendEvent::ProblemReport(crate::report::render(&data)));
             }
             BackendCommand::Card(action) => {
                 self.send(BackendEvent::Card(card::run(self.conn.as_ref(), action)));

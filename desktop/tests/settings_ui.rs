@@ -168,6 +168,7 @@ fn the_page_has_every_setting_it_is_the_home_of() {
         "Restore defaults",
         "Set up",
         "Get the extension",
+        "Make a report",
         "Cover sources",
         "Every player",
         "Allow only some",
@@ -911,4 +912,42 @@ fn a_setup_failure_wins_over_every_browser_state() {
     let (harness, _) = page(snap, Tab::Settings);
     harness.get_by_label("Could not set up the browser connection: permission denied");
     harness.get_by_role_and_label(Role::Button, "Set up again");
+}
+
+#[test]
+fn a_problem_report_can_be_copied_opened_and_closed() {
+    let (mut harness, actions) = page(snapshot(""), Tab::Settings);
+    harness.get_by_label("Help");
+    harness.get_by_label("Report a problem");
+    click(&mut harness, Role::Button, "Make a report");
+    assert!(actions.borrow().contains(&UiAction::MakeProblemReport));
+
+    harness.state_mut().open_problem_report();
+    harness
+        .state_mut()
+        .problem_report_ready("App version: 1.12.2\nService version: unavailable\n".into());
+    harness.run();
+    harness.get_by_label("Problem report");
+    harness.get_by_label("Read this before you share it. It can contain file names and links.");
+    harness.get_by_label("App version: 1.12.2\nService version: unavailable\n");
+    click(&mut harness, Role::Button, "Copy");
+    harness.get_by_label("Copied. Paste it into your GitHub issue.");
+    click(&mut harness, Role::Button, "Open GitHub");
+    assert!(actions.borrow().contains(&UiAction::OpenGitHubIssue));
+    click(&mut harness, Role::Button, "Close");
+    assert!(harness.state().problem_report.is_none());
+
+    harness.state_mut().open_problem_report();
+    harness.run();
+    harness.key_press(Key::Escape);
+    harness.run();
+    assert!(harness.state().problem_report.is_none());
+}
+
+#[test]
+fn settings_search_finds_the_problem_report_button() {
+    let (mut harness, actions) = page(snapshot(""), Tab::Settings);
+    search(&mut harness, "report a problem");
+    click(&mut harness, Role::Button, "Make a report");
+    assert!(actions.borrow().contains(&UiAction::MakeProblemReport));
 }

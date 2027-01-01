@@ -188,12 +188,18 @@ fn rank(token: &str, setting: &Setting, place: &str) -> Option<u32> {
     (long && (starts(setting.help, token) || starts(&options, token))).then_some(4)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelpAction {
+    MakeProblemReport,
+}
+
 #[derive(Debug, Default)]
 pub struct Found {
     pub sources: Vec<Source>,
     /// Settings of one player, as in "vlc icon".
     pub of_one: Vec<(Source, &'static Setting)>,
     pub settings: Vec<(&'static Setting, Vec<String>)>,
+    pub help: Vec<HelpAction>,
 }
 
 /// Every setting that is not one player's own.
@@ -239,6 +245,13 @@ pub fn find(text: &str, all: &[Source]) -> Found {
         })
         .cloned()
         .collect();
+
+    if tokens
+        .iter()
+        .all(|token| starts("report a problem make a report help", token))
+    {
+        found.help.push(HelpAction::MakeProblemReport);
+    }
 
     let mut ranked: Vec<(u32, &'static Setting, Vec<String>)> = general()
         .filter_map(|(setting, path)| {
@@ -514,7 +527,19 @@ pub fn show(ui: &mut Ui, rows: &mut Rows, search: &mut Search) -> Option<Vec<Str
             }
         }
     }
-    let total = found.sources.len() + found.of_one.len() + found.settings.len();
+    if !found.help.is_empty() {
+        subheading(ui, rows, "Help");
+        for action in &found.help {
+            match action {
+                HelpAction::MakeProblemReport => {
+                    if controls::button(ui, "Make a report", "Make a report", true, &rows.p) {
+                        rows.actions.push(UiAction::MakeProblemReport);
+                    }
+                }
+            }
+        }
+    }
+    let total = found.sources.len() + found.of_one.len() + found.settings.len() + found.help.len();
     let cut =
         found.settings.len() > max || found.of_one.len() > max || found.sources.len() > max_sources;
     if cut {

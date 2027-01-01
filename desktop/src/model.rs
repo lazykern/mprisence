@@ -554,6 +554,8 @@ pub enum UiAction {
     ReadStartup,
     OpenBrowserHelp,
     SetUpBrowser,
+    MakeProblemReport,
+    OpenGitHubIssue,
     Players(crate::app::players::Action),
     Card(crate::app::card::Action),
 }

@@ -230,6 +230,9 @@ impl DesktopApp {
                     self.view.snapshot.bridge_setup_error = report.error();
                     self.view.snapshot.bridge = Some(status);
                 }
+                BackendEvent::ProblemReport(text) => {
+                    self.view.problem_report_ready(text);
+                }
                 BackendEvent::Card(reply) => self.view.card.reply(reply),
                 BackendEvent::Players(reply) => {
                     if let players::Reply::Picture { url, result } = &reply {
@@ -327,6 +330,16 @@ impl DesktopApp {
                 }
                 UiAction::SetUpBrowser => {
                     self.backend.send(BackendCommand::SetUpBrowser);
+                }
+                UiAction::MakeProblemReport => {
+                    let snapshot = self.view.open_problem_report();
+                    self.backend
+                        .send(BackendCommand::MakeProblemReport(snapshot));
+                }
+                UiAction::OpenGitHubIssue => {
+                    self.backend.send(BackendCommand::OpenPath(
+                        crate::report::ISSUES_URL.to_string(),
+                    ));
                 }
                 UiAction::Players(request) => {
                     self.backend.send(BackendCommand::Players(request));

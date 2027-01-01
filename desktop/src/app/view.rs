@@ -15,6 +15,7 @@ use super::settings;
 use crate::controls::{self, Mark};
 use crate::cover::CoverCache;
 use crate::model::{shorten_home, AppSnapshot, ServiceConnection, TrayStatus, UiAction};
+use crate::report::ReportSnapshot;
 use crate::theme::{self, Palette, SPACE_12, SPACE_4, SPACE_8};
 
 pub const HEADING_ROW: f32 = 28.0;
@@ -41,6 +42,12 @@ fn focus_what_follows(ui: &mut Ui) {
     );
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProblemReportWindow {
+    pub text: String,
+    pub copied: bool,
+}
+
 pub struct View {
     pub snapshot: AppSnapshot,
     pub selected_player: Option<String>,
@@ -50,6 +57,7 @@ pub struct View {
     pub forms: Forms,
     pub players: PlayersPage,
     pub card: CardEditor,
+    pub problem_report: Option<ProblemReportWindow>,
     pub(super) asked: Option<Asked>,
     /// Where the last frame put the things that have to line up.
     pub layout: BTreeMap<String, Rect>,
@@ -100,8 +108,23 @@ impl View {
             forms: Forms::default(),
             players: PlayersPage::default(),
             card: CardEditor::default(),
+            problem_report: None,
             asked: None,
             layout: BTreeMap::new(),
+        }
+    }
+
+    pub fn open_problem_report(&mut self) -> ReportSnapshot {
+        self.problem_report = Some(ProblemReportWindow {
+            text: "Building the report...".to_string(),
+            copied: false,
+        });
+        ReportSnapshot::from(&self.snapshot)
+    }
+
+    pub fn problem_report_ready(&mut self, text: String) {
+        if let Some(report) = &mut self.problem_report {
+            report.text = text;
         }
     }
 
@@ -140,6 +163,7 @@ impl View {
         let ctx = ui.ctx().clone();
         // An open menu takes Escape for itself.
         let menu_open = egui::Popup::is_any_open(&ctx);
+        let report_open = self.problem_report.is_some();
         let palette = theme::apply_theme(&ctx, self.snapshot.theme);
         // This ui was made before the theme was set, and its panels copy its style.
         ui.set_style(ctx.global_style());
@@ -248,11 +272,72 @@ impl View {
                 }
             });
 
+        self.draw_problem_report(&ctx, &palette, &mut actions);
         self.open_asked(&mut actions);
-        if !menu_open {
+        if !menu_open && !report_open {
             self.close_search_on_escape(&ctx, &mut actions);
         }
         actions
+    }
+
+    fn draw_problem_report(&mut self, ctx: &Context, p: &Palette, actions: &mut Vec<UiAction>) {
+        let Some(report) = self.problem_report.as_mut() else {
+            return;
+        };
+        let mut copy = false;
+        let mut open = false;
+        let mut close = false;
+        let width = (ctx.content_rect().width() - 32.0).max(240.0);
+        let height = (ctx.content_rect().height() - 220.0).max(80.0);
+        let modal = egui::Modal::new(Id::unique("problem_report")).show(ctx, |ui| {
+            ui.set_max_width(width);
+            ui.spacing_mut().item_spacing = Vec2::new(SPACE_8, SPACE_4);
+            theme::heading(ui, "Problem report", p);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Read this before you share it. It can contain file names and links.",
+                    )
+                    .font(theme::font_regular(13.0))
+                    .color(p.dim),
+                )
+                .wrap(),
+            );
+            ScrollArea::vertical()
+                .id_salt("problem_report_text")
+                .max_height(height)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&report.text)
+                                .font(egui::FontId::monospace(12.0))
+                                .color(p.ink),
+                        )
+                        .selectable(true)
+                        .wrap(),
+                    );
+                });
+            if report.copied {
+                controls::hint(ui, "Copied. Paste it into your GitHub issue.", p);
+            }
+            ui.add_space(SPACE_8);
+            ui.horizontal_wrapped(|ui| {
+                copy = controls::button(ui, "Copy", "Copy", true, p);
+                open = controls::button(ui, "Open GitHub", "Open GitHub", true, p);
+                close = controls::button(ui, "Close", "Close", true, p);
+            });
+        });
+        if copy {
+            ctx.copy_text(report.text.clone());
+            report.copied = true;
+            ctx.request_repaint();
+        }
+        if open {
+            actions.push(UiAction::OpenGitHubIssue);
+        }
+        if close || modal.should_close() || ctx.input(|input| input.key_pressed(Key::Escape)) {
+            self.problem_report = None;
+        }
     }
 
     fn open_asked(&mut self, actions: &mut Vec<UiAction>) {

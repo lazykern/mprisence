@@ -217,5 +217,12 @@ pub fn show(ui: &mut Ui, rows: &mut Rows) -> Option<Leads> {
         rows.forms.reveal = rows.forms.hit.clone();
     }
     row(ui, rows, used);
+
+    section(ui, rows, "Help", false);
+    labelled(ui, "Report a problem", |ui| {
+        if controls::button(ui, "Make a report", "Make a report", true, &p) {
+            rows.actions.push(UiAction::MakeProblemReport);
+        }
+    });
     leads
 }
