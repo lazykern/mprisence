@@ -481,7 +481,7 @@ fn stop_inner(protect_foreign_unit: bool) -> Result<String, String> {
 
     if stopped_any {
         let deadline = Instant::now() + STOP_TIMEOUT;
-        while killed.is_some_and(process_alive)
+        while killed.is_some_and(|pid| process_alive(pid) || daemon_pid() == Some(pid))
             || (use_systemd && autostart::systemd_active() == Some(true))
         {
             if Instant::now() >= deadline {
