@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Added
+
+- Add bounded local log files for service and browser bridge warnings and errors.
+- Add browser bridge setup and status controls to Settings.
+- Add a local problem report with private values removed.
+
 ## [1.12.1] - 2026-12-31
 
 ### Added
