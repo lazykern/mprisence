@@ -45,6 +45,7 @@ pub struct Status {
 pub struct UpdateReport {
     pub removed: bool,
     pub errors: Vec<String>,
+    pub keep_unit: bool,
 }
 
 impl Status {
@@ -160,7 +161,10 @@ pub fn disable_managed_for_uninstall() -> UpdateReport {
                     report.removed = true;
                 }
             }
-            Err(error) => report.errors.push(error.to_string()),
+            Err(error) => {
+                report.keep_unit = true;
+                report.errors.push(error.to_string());
+            }
         }
     }
 
@@ -184,12 +188,13 @@ pub fn disable_managed_for_uninstall() -> UpdateReport {
     report
 }
 
-pub fn remove_appimage_entries_for_uninstall() -> UpdateReport {
+pub fn remove_appimage_entries_for_uninstall(keep_unit: bool) -> UpdateReport {
     let current = crate::appimage::path();
     remove_appimage_entries_at(
         &systemd_user_path(),
         &desktop_user_path(),
         current.as_deref(),
+        keep_unit,
         || checked_systemctl(&["daemon-reload"]).map_err(|error| error.to_string()),
     )
 }
@@ -198,16 +203,20 @@ fn remove_appimage_entries_at(
     unit_path: &Path,
     desktop_path: &Path,
     current_appimage: Option<&Path>,
+    keep_unit: bool,
     mut reload: impl FnMut() -> Result<(), String>,
 ) -> UpdateReport {
     let mut report = UpdateReport::default();
     let unit_content = fs::read_to_string(unit_path).ok();
-    let unit_removed = match remove_managed_appimage_file(unit_path, "ExecStart", current_appimage)
-    {
-        Ok(removed) => removed,
-        Err(error) => {
-            report.errors.push(error);
-            false
+    let unit_removed = if keep_unit {
+        false
+    } else {
+        match remove_managed_appimage_file(unit_path, "ExecStart", current_appimage) {
+            Ok(removed) => removed,
+            Err(error) => {
+                report.errors.push(error);
+                false
+            }
         }
     };
     let desktop_removed = match remove_managed_appimage_file(desktop_path, "Exec", current_appimage)
@@ -1078,7 +1087,7 @@ mod tests {
             render_desktop_entry_with_args(&current, &["mprisenced"]).unwrap(),
         )
         .unwrap();
-        let report = remove_appimage_entries_at(&unit, &desktop, Some(&current), || Ok(()));
+        let report = remove_appimage_entries_at(&unit, &desktop, Some(&current), false, || Ok(()));
         assert!(report.removed, "{:?}", report.errors);
         assert!(!unit.exists());
         assert!(!desktop.exists());
@@ -1181,7 +1190,7 @@ mod tests {
         )
         .unwrap();
         let mut reloads = 0;
-        let report = remove_appimage_entries_at(&unit, &desktop, Some(&current), || {
+        let report = remove_appimage_entries_at(&unit, &desktop, Some(&current), false, || {
             reloads += 1;
             Ok(())
         });
@@ -1205,10 +1214,13 @@ mod tests {
             render_systemd_unit(Path::new("/usr/bin/mprisenced")).unwrap(),
         )
         .unwrap();
-        let report =
-            remove_appimage_entries_at(&foreign_unit, &foreign_desktop, Some(&current), || {
-                panic!("a foreign unit must not reload systemd")
-            });
+        let report = remove_appimage_entries_at(
+            &foreign_unit,
+            &foreign_desktop,
+            Some(&current),
+            false,
+            || panic!("a foreign unit must not reload systemd"),
+        );
         assert!(!report.removed);
         assert!(foreign_unit.exists());
         assert!(foreign_desktop.exists());
@@ -1216,6 +1228,7 @@ mod tests {
             &normal_unit,
             &root.join("missing.desktop"),
             Some(&current),
+            false,
             || panic!("a non-AppImage unit must not reload systemd"),
         );
         assert!(!report.removed);
@@ -1238,7 +1251,7 @@ mod tests {
         assert!(disabled.contains("Exec="));
         let unit_content = render_systemd_unit_with_args(&current, &["mprisenced"], true).unwrap();
         fs::write(&unit, &unit_content).unwrap();
-        let report = remove_appimage_entries_at(&unit, &desktop, Some(&current), || {
+        let report = remove_appimage_entries_at(&unit, &desktop, Some(&current), false, || {
             Err("reload failed".to_string())
         });
         assert!(report.removed);
@@ -1246,7 +1259,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&unit).unwrap(), unit_content);
         assert!(!desktop.exists());
 
-        let report = remove_appimage_entries_at(&unit, &desktop, Some(&current), || Ok(()));
+        let report = remove_appimage_entries_at(&unit, &desktop, Some(&current), false, || Ok(()));
         assert!(report.removed);
         assert!(report.errors.is_empty());
         assert!(!unit.exists());

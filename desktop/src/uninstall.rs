@@ -35,6 +35,7 @@ impl Outcome {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct StepOutcome {
     removed: bool,
+    keep_unit: bool,
     errors: Vec<String>,
 }
 
@@ -42,6 +43,7 @@ impl StepOutcome {
     fn error(error: String) -> Self {
         Self {
             removed: false,
+            keep_unit: false,
             errors: vec![error],
         }
     }
@@ -49,7 +51,7 @@ impl StepOutcome {
 
 trait Operations {
     fn login_and_service(&mut self) -> StepOutcome;
-    fn units(&mut self) -> StepOutcome;
+    fn units(&mut self, keep_unit: bool) -> StepOutcome;
     fn tray(&mut self) -> StepOutcome;
     fn app_menu(&mut self) -> StepOutcome;
     fn browser(&mut self) -> StepOutcome;
@@ -67,9 +69,11 @@ pub fn run(conn: Option<&Connection>) -> Outcome {
 }
 
 fn run_with(path: &Path, operations: &mut dyn Operations) -> Outcome {
+    let login = operations.login_and_service();
+    let units = operations.units(login.keep_unit);
     let steps = [
-        operations.login_and_service(),
-        operations.units(),
+        login,
+        units,
         operations.tray(),
         operations.app_menu(),
         operations.browser(),
@@ -104,6 +108,7 @@ impl Operations for SystemOperations<'_> {
         let report = autostart::disable_managed_for_uninstall();
         let mut outcome = StepOutcome {
             removed: report.removed,
+            keep_unit: report.keep_unit,
             errors: report.errors,
         };
         if let Err(error) = service::stop_for_uninstall() {
@@ -112,10 +117,11 @@ impl Operations for SystemOperations<'_> {
         outcome
     }
 
-    fn units(&mut self) -> StepOutcome {
-        let report = autostart::remove_appimage_entries_for_uninstall();
+    fn units(&mut self, keep_unit: bool) -> StepOutcome {
+        let report = autostart::remove_appimage_entries_for_uninstall(keep_unit);
         StepOutcome {
             removed: report.removed,
+            keep_unit: false,
             errors: report.errors,
         }
     }
@@ -147,6 +153,7 @@ impl Operations for SystemOperations<'_> {
         StepOutcome {
             removed: !report.removed.is_empty() || report.wrapper_removed.is_some(),
             errors: report.errors,
+            ..Default::default()
         }
     }
 
@@ -172,9 +179,7 @@ fn trash_file_with(
         Ok(()) => Ok(()),
         Err(portal_error) => match gio(path) {
             Ok(()) => Ok(()),
-            Err(gio_error) => Err(format!(
-                "{portal_error}; gio trash also failed: {gio_error}"
-            )),
+            Err(gio_error) => Err(format!("{portal_error}; {gio_error}")),
         },
     }
 }
@@ -287,7 +292,7 @@ mod tests {
         fn login_and_service(&mut self) -> StepOutcome {
             self.next()
         }
-        fn units(&mut self) -> StepOutcome {
+        fn units(&mut self, _keep_unit: bool) -> StepOutcome {
             self.next()
         }
         fn tray(&mut self) -> StepOutcome {
@@ -349,6 +354,7 @@ mod tests {
             vec![
                 StepOutcome {
                     removed: true,
+                    keep_unit: false,
                     errors: vec!["later failed".into()],
                 },
                 success(),
@@ -436,10 +442,7 @@ mod tests {
             |_| Err("portal missing".into()),
             |_| Err("gio refused".into()),
         );
-        assert_eq!(
-            result,
-            Err("portal missing; gio trash also failed: gio refused".into())
-        );
+        assert_eq!(result, Err("portal missing; gio refused".into()));
     }
 
     #[test]
