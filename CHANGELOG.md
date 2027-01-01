@@ -11,6 +11,11 @@
 - Add an AppImage app-menu button in Settings.
 - Add an AppImage uninstall button in Settings.
 
+### Fixed
+
+- Stop the browser bridge from writing song titles and page URLs to `/tmp/bridge-stderr.log`, delete the old file on start, and default bridge stderr logging to warnings and errors.
+- Fix the **Set up** button under **Settings**, **Browser extension**, which previously only opened the README instead of setting up the bridge.
+
 ## [1.12.1] - 2026-12-31
 
 ### Added

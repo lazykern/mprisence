@@ -477,7 +477,7 @@ mprisence web install
 mprisence web doctor
 ```
 
-For an AppImage, run `./mprisence-*.AppImage mprisence web install`. The desktop app also has a **Set up** button under **Settings**, **Browser extension**.
+For an AppImage, run `./mprisence-*.AppImage web install`. The desktop app also has a **Set up** button under **Settings**, **Browser extension**.
 
 Open a supported site (e.g. music.youtube.com) and play a track. Check with `playerctl -l | grep mprisence_web`.
 
@@ -592,7 +592,10 @@ The [desktop app](#6-desktop-app-optional) shows the same checks on its Status p
 mprisence autostart status
 mprisence players list --detailed
 journalctl --user -u mprisence -f
+tail -f ~/.local/state/mprisence/service.log
 ```
+
+Without the desktop app, warnings and errors are saved in `~/.local/state/mprisence/service.log` (or `$XDG_STATE_HOME/mprisence/service.log`). With the desktop app, open **Settings**, **Help**, **Report a problem** and press **Make a report**.
 
 ### Player detected, but presence still hidden
 
@@ -641,9 +644,9 @@ Snap Discord needs no setup.
 If you use Vesktop Flatpak, native IPC may need extra setup. See Vesktop guide for native applications:
 <https://github.com/flathub/dev.vencord.Vesktop?tab=readme-ov-file#native-applications>
 
-If problem persists, open an issue with:
+If problem persists, open an issue with the output of **Make a report** from **Settings**, **Help**, or include:
 
 - player name and `mprisence players list --detailed` output
 - relevant config snippet
-- logs from `journalctl --user -u mprisence -f`
-- bridge logs if browser path involved
+- logs from `~/.local/state/mprisence/service.log` or `journalctl --user -u mprisence -f`
+- `~/.local/state/mprisence/bridge.log` if browser path involved
