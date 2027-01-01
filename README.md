@@ -183,6 +183,7 @@ sudo apt remove mprisence
 # Arch Linux / AUR
 yay -R mprisence mprisence-desktop
 # or: yay -R mprisence-bin mprisence-desktop-bin
+# without the desktop app: yay -R mprisence (or mprisence-bin)
 
 # crates.io
 cargo uninstall mprisence
