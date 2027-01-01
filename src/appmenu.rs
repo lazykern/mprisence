@@ -5,7 +5,6 @@ use std::process::Command;
 
 use crate::{appimage, autostart};
 
-pub const APP_ID: &str = "io.github.lazykern.mprisence";
 const DESKTOP_FILENAME: &str = "io.github.lazykern.mprisence.desktop";
 const PNG_RELATIVE: &str = "icons/hicolor/256x256/apps/io.github.lazykern.mprisence.png";
 const SVG_RELATIVE: &str = "icons/hicolor/scalable/apps/io.github.lazykern.mprisence.svg";
@@ -18,6 +17,8 @@ const SVG_ICON: &[u8] = include_bytes!("../packaging/desktop/io.github.lazykern.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Status {
     pub installed: bool,
+    /// Another entry with this name exists and is not ours.
+    pub foreign: bool,
     pub error: Option<String>,
 }
 
@@ -67,13 +68,21 @@ fn paths() -> Result<Paths, String> {
     })
 }
 
-fn read_entry(path: &Path) -> Result<Option<String>, String> {
+#[derive(Debug, PartialEq, Eq)]
+enum Entry {
+    Missing,
+    /// Not a regular file, or content that is not ours.
+    Foreign,
+    File(String),
+}
+
+fn read_entry(path: &Path) -> Result<Entry, String> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if !metadata.file_type().is_file() => Err(FOREIGN_ENTRY.to_string()),
+        Ok(metadata) if !metadata.file_type().is_file() => Ok(Entry::Foreign),
         Ok(_) => fs::read_to_string(path)
-            .map(Some)
+            .map(Entry::File)
             .map_err(|error| format!("could not read {}: {error}", path.display())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Entry::Missing),
         Err(error) => Err(format!("could not read {}: {error}", path.display())),
     }
 }
@@ -84,18 +93,18 @@ fn managed(content: &str) -> bool {
 
 fn status_at(paths: &Paths) -> Status {
     match read_entry(&paths.desktop()) {
-        Ok(None) => Status::default(),
-        Ok(Some(content)) if managed(&content) => Status {
+        Ok(Entry::Missing) => Status::default(),
+        Ok(Entry::File(content)) if managed(&content) => Status {
             installed: true,
-            error: None,
+            ..Status::default()
         },
-        Ok(Some(_)) => Status {
-            installed: false,
-            error: Some(FOREIGN_ENTRY.to_string()),
+        Ok(Entry::File(_)) | Ok(Entry::Foreign) => Status {
+            foreign: true,
+            ..Status::default()
         },
         Err(error) => Status {
-            installed: false,
             error: Some(error),
+            ..Status::default()
         },
     }
 }
@@ -109,8 +118,8 @@ pub fn status() -> Option<Status> {
         },
         Err(error) => {
             return Some(Status {
-                installed: false,
                 error: Some(error),
+                ..Status::default()
             });
         }
     };
@@ -192,10 +201,10 @@ fn update_database(data_home: &Path, run: bool) {
 }
 
 fn add_at(paths: &Paths, run_update: bool) -> Result<(), String> {
-    if let Some(content) = read_entry(&paths.desktop())? {
-        if !managed(&content) {
-            return Err(FOREIGN_ENTRY.to_string());
-        }
+    match read_entry(&paths.desktop())? {
+        Entry::Missing => {}
+        Entry::File(content) if managed(&content) => {}
+        Entry::File(_) | Entry::Foreign => return Err(FOREIGN_ENTRY.to_string()),
     }
     write_icons(paths)?;
     write_file(&paths.desktop(), render(&paths.appimage)?.as_bytes())?;
@@ -216,8 +225,16 @@ fn remove_file(path: &Path) -> Result<(), String> {
 }
 
 fn remove_at(paths: &Paths, foreign_is_error: bool, run_update: bool) -> Result<bool, String> {
-    let Some(content) = read_entry(&paths.desktop())? else {
-        return Ok(false);
+    let content = match read_entry(&paths.desktop())? {
+        Entry::Missing => return Ok(false),
+        Entry::Foreign => {
+            return if foreign_is_error {
+                Err(FOREIGN_ENTRY.to_string())
+            } else {
+                Ok(false)
+            };
+        }
+        Entry::File(content) => content,
     };
     if !managed(&content) {
         return if foreign_is_error {
@@ -238,7 +255,35 @@ pub fn remove() -> Result<(), String> {
 }
 
 pub fn remove_if_managed() -> Result<bool, String> {
-    remove_at(&paths()?, false, true)
+    let paths = paths()?;
+    if !entry_targets_our_appimage(&paths) {
+        return Ok(false);
+    }
+    remove_at(&paths, false, true)
+}
+
+/// The menu entry names this AppImage or a file that is gone, so Uninstall
+/// may remove it. Entries pointing at another existing program stay.
+fn entry_targets_our_appimage(paths: &Paths) -> bool {
+    let Ok(Entry::File(content)) = read_entry(&paths.desktop()) else {
+        return false;
+    };
+    if !managed(&content) {
+        return false;
+    }
+    let program = entry_value(&content, "TryExec")
+        .map(unescape_desktop_string)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            entry_value(&content, "Exec").and_then(|value| {
+                autostart::parse_desktop_exec(value)
+                    .map(|(program, _)| program.to_string_lossy().into_owned())
+            })
+        });
+    let Some(program) = program else {
+        return false;
+    };
+    autostart::entry_file_is_ours(Path::new(&program), Some(&paths.appimage))
 }
 
 fn entry_value<'a>(content: &'a str, key: &str) -> Option<&'a str> {
@@ -249,8 +294,9 @@ fn entry_value<'a>(content: &'a str, key: &str) -> Option<&'a str> {
 }
 
 fn repair_at(paths: &Paths, run_update: bool) -> Result<bool, String> {
-    let Some(content) = read_entry(&paths.desktop())? else {
-        return Ok(false);
+    let content = match read_entry(&paths.desktop())? {
+        Entry::Missing | Entry::Foreign => return Ok(false),
+        Entry::File(content) => content,
     };
     if !managed(&content) {
         return Ok(false);
@@ -270,6 +316,9 @@ fn repair_at(paths: &Paths, run_update: bool) -> Result<bool, String> {
 }
 
 pub fn repair() -> Result<bool, String> {
+    if appimage::path().is_none() {
+        return Ok(false);
+    }
     repair_at(&paths()?, true)
 }
 
@@ -385,6 +434,32 @@ mod tests {
         let before = fs::read_to_string(paths.desktop()).unwrap();
         assert_eq!(repair_at(&paths, false), Ok(false));
         assert_eq!(fs::read_to_string(paths.desktop()).unwrap(), before);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_symlinked_entry_is_foreign_but_not_an_error() {
+        let root = scratch_dir("symlink");
+        let appimage = root.join("current.AppImage");
+        fs::write(&appimage, b"appimage").unwrap();
+        let paths = paths(&root, &appimage);
+        fs::create_dir_all(paths.desktop().parent().unwrap()).unwrap();
+        let target = root.join("target.desktop");
+        fs::write(&target, "[Desktop Entry]\nName=Custom\n").unwrap();
+        std::os::unix::fs::symlink(&target, paths.desktop()).unwrap();
+
+        let status = status_at(&paths);
+        assert!(status.foreign);
+        assert!(status.error.is_none());
+        assert_eq!(repair_at(&paths, false), Ok(false));
+        assert_eq!(remove_at(&paths, false, false), Ok(false));
+        assert_eq!(
+            remove_at(&paths, true, false),
+            Err(FOREIGN_ENTRY.to_string())
+        );
+        assert_eq!(add_at(&paths, false), Err(FOREIGN_ENTRY.to_string()));
+        assert!(target.exists());
+        assert!(paths.desktop().exists());
         fs::remove_dir_all(root).unwrap();
     }
 

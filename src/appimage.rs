@@ -42,6 +42,33 @@ pub fn strip_env(command: &mut Command) {
     }
 }
 
+/// Whether the process runs from the given AppImage, judged by the APPIMAGE
+/// variable its runtime sets. A process we cannot read is not a match.
+pub fn process_runs_from(pid: u32, appimage: &Path) -> bool {
+    process_dir_runs_from(&PathBuf::from(format!("/proc/{pid}")), appimage)
+}
+
+fn process_dir_runs_from(process: &Path, appimage: &Path) -> bool {
+    let Ok(environ) = fs::read(process.join("environ")) else {
+        return false;
+    };
+    let Some(value) = environ
+        .split(|byte| *byte == 0)
+        .find_map(|entry| entry.strip_prefix(b"APPIMAGE="))
+    else {
+        return false;
+    };
+    let Ok(value) = std::str::from_utf8(value) else {
+        return false;
+    };
+    let value = Path::new(value);
+    value == appimage
+        || match (fs::canonicalize(value), fs::canonicalize(appimage)) {
+            (Ok(value), Ok(appimage)) => value == appimage,
+            _ => false,
+        }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -57,6 +84,31 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn process_runs_from_reads_the_appimage_variable() {
+        let dir = scratch_dir("environ");
+        let appimage = dir.join("My App.AppImage");
+        fs::write(&appimage, b"").unwrap();
+        let process = dir.join("proc");
+        fs::create_dir_all(&process).unwrap();
+        fs::write(
+            process.join("environ"),
+            format!("APPIMAGE={}\0OTHER=1\0", appimage.display()).as_bytes(),
+        )
+        .unwrap();
+        assert!(process_dir_runs_from(&process, &appimage));
+        assert!(!process_dir_runs_from(
+            &process,
+            &dir.join("other.AppImage")
+        ));
+
+        fs::write(process.join("environ"), b"OTHER=1\0").unwrap();
+        assert!(!process_dir_runs_from(&process, &appimage));
+        fs::remove_file(process.join("environ")).unwrap();
+        assert!(!process_dir_runs_from(&process, &appimage));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

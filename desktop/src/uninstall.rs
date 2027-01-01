@@ -155,41 +155,12 @@ impl Operations for SystemOperations<'_> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct TrashTarget {
-    file: PathBuf,
-    link: Option<PathBuf>,
-}
-
-impl TrashTarget {
-    fn new(path: &Path) -> Result<Self, String> {
-        let file = fs::canonicalize(path)
-            .map_err(|error| format!("could not resolve {}: {error}", path.display()))?;
-        let link = fs::symlink_metadata(path)
-            .ok()
-            .filter(|metadata| metadata.file_type().is_symlink())
-            .and_then(|_| fs::read_link(path).ok())
-            .and_then(|destination| {
-                let resolved = if destination.is_absolute() {
-                    destination
-                } else {
-                    path.parent()?.join(destination)
-                };
-                let resolved = fs::canonicalize(resolved).ok()?;
-                (resolved == file).then(|| path.to_path_buf())
-            });
-        Ok(Self { file, link })
-    }
-}
-
 fn trash_appimage(conn: Option<&Connection>, path: &Path) -> Result<(), String> {
-    let target = TrashTarget::new(path)?;
-    trash_file_with(&target.file, |file| trash_portal(conn, file), trash_gio)?;
-    if let Some(link) = target.link {
-        fs::remove_file(&link)
-            .map_err(|error| format!("could not remove the symlink {}: {error}", link.display()))?;
-    }
-    Ok(())
+    // The runtime resolves APPIMAGE before setting it, so this is the real
+    // file, never a symlink to it.
+    let file = fs::canonicalize(path)
+        .map_err(|error| format!("could not resolve {}: {error}", path.display()))?;
+    trash_file_with(&file, |file| trash_portal(conn, file), trash_gio)
 }
 
 fn trash_file_with(
@@ -199,24 +170,48 @@ fn trash_file_with(
 ) -> Result<(), String> {
     match portal(path) {
         Ok(()) => Ok(()),
-        Err(_) => match gio(path) {
+        Err(portal_error) => match gio(path) {
             Ok(()) => Ok(()),
-            Err(gio_error) => Err(gio_error),
+            Err(gio_error) => Err(format!(
+                "{portal_error}; gio trash also failed: {gio_error}"
+            )),
         },
     }
 }
 
-fn trash_portal(conn: Option<&Connection>, path: &Path) -> Result<(), String> {
-    let file = fs::OpenOptions::new()
+/// Opens the file for the trash portal. A running AppImage cannot be opened
+/// for writing (ETXTBSY) and a read-only one refuses O_RDWR (EACCES), so
+/// those fall back to an O_PATH descriptor, which the portal accepts from
+/// host applications.
+fn open_for_trash(path: &Path) -> Result<fs::File, String> {
+    let error = match fs::OpenOptions::new().read(true).write(true).open(path) {
+        Ok(file) => return Ok(file),
+        Err(error) => error,
+    };
+    if !matches!(
+        error.raw_os_error(),
+        Some(libc::ETXTBSY) | Some(libc::EACCES)
+    ) {
+        return Err(format!(
+            "could not open {} for the trash portal: {error}",
+            path.display()
+        ));
+    }
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
         .read(true)
-        .write(true)
+        .custom_flags(libc::O_PATH | libc::O_CLOEXEC)
         .open(path)
-        .map_err(|error| {
+        .map_err(|fallback| {
             format!(
-                "could not open {} for the trash portal: {error}",
+                "could not open {} for the trash portal: {error} (O_PATH: {fallback})",
                 path.display()
             )
-        })?;
+        })
+}
+
+fn trash_portal(conn: Option<&Connection>, path: &Path) -> Result<(), String> {
+    let file = open_for_trash(path)?;
     let connection;
     let conn = match conn {
         Some(conn) => conn,
@@ -441,36 +436,49 @@ mod tests {
             |_| Err("portal missing".into()),
             |_| Err("gio refused".into()),
         );
-        assert_eq!(result, Err("gio refused".into()));
+        assert_eq!(
+            result,
+            Err("portal missing; gio trash also failed: gio refused".into())
+        );
     }
 
     #[test]
-    fn a_symlink_is_removed_only_when_it_resolves_to_the_real_file() {
+    fn a_running_program_is_opened_through_o_path() {
         let root = std::env::temp_dir().join(format!(
-            "mprisence-uninstall-target-{}-{}",
-            std::process::id(),
-            std::thread::current().name().unwrap_or("test")
+            "mprisence-uninstall-running-{}",
+            std::process::id()
         ));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
-        let real = root.join("real.AppImage");
-        let link = root.join("link");
-        fs::write(&real, b"appimage").unwrap();
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-        assert_eq!(
-            TrashTarget::new(&link).unwrap(),
-            TrashTarget {
-                file: real.clone(),
-                link: Some(link.clone()),
-            }
-        );
-        assert_eq!(
-            TrashTarget::new(&real).unwrap(),
-            TrashTarget {
-                file: real.clone(),
-                link: None,
-            }
-        );
+        let program = root.join("sleep");
+        fs::copy("/bin/sleep", &program).unwrap();
+
+        let mut child = Command::new(&program)
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        // Opening a running binary for writing fails with ETXTBSY.
+        let direct = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&program)
+            .unwrap_err();
+        assert_eq!(direct.raw_os_error(), Some(libc::ETXTBSY));
+        // The portal open falls back to O_PATH and succeeds.
+        assert!(open_for_trash(&program).is_ok());
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        // A read-only file refuses O_RDWR and also falls back to O_PATH.
+        let readonly = root.join("readonly");
+        fs::write(&readonly, b"x").unwrap();
+        let mut permissions = fs::metadata(&readonly).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&readonly, permissions).unwrap();
+        assert!(open_for_trash(&readonly).is_ok());
         fs::remove_dir_all(root).unwrap();
     }
 }

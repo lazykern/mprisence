@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 mprisence = { version = "1.12.1", path = "..", default-features = false }
+libc = "0.2"
 resvg = { version = "0.51.0", default-features = false }
 eframe = { version = "0.38.1", default-features = false, features = [
     "glow",

@@ -285,14 +285,6 @@ enum TargetProblem {
     Unreadable(String),
 }
 
-impl TargetProblem {
-    fn reason(self) -> String {
-        match self {
-            Self::Stale(reason) | Self::Unreadable(reason) => reason,
-        }
-    }
-}
-
 fn inspect_target(binary_path: &str) -> Result<(), TargetProblem> {
     let path = Path::new(binary_path);
     match fs::metadata(path) {
@@ -320,10 +312,6 @@ fn inspect_target(binary_path: &str) -> Result<(), TargetProblem> {
         }
     }
     Ok(())
-}
-
-pub fn check_manifest_target(binary_path: &str) -> Result<(), String> {
-    inspect_target(binary_path).map_err(TargetProblem::reason)
 }
 
 fn inspect_manifest(browser: String, dir: PathBuf) -> BrowserStatus {
@@ -583,13 +571,8 @@ fn uninstall_appimage_at(
         };
         let manifest = match serde_json::from_str::<serde_json::Value>(&content) {
             Ok(manifest) => manifest,
-            Err(error) => {
-                report.errors.push(format!(
-                    "could not read the {browser} manifest {}: {error}",
-                    path.display()
-                ));
-                continue;
-            }
+            // Not JSON we wrote, so it cannot be ours to remove.
+            Err(_) => continue,
         };
         let Some(binary) = manifest.get("path").and_then(|path| path.as_str()) else {
             continue;
@@ -644,11 +627,7 @@ fn appimage_wrapper_is_ours(wrapper: &Path, appimage: &Path) -> bool {
     let Some(target) = parse_wrapper_target(&content) else {
         return false;
     };
-    same_path(&target, appimage)
-        || target
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("appimage"))
+    crate::autostart::entry_file_is_ours(&target, Some(appimage))
 }
 
 fn manifest_uses_path(targets: &[(String, PathBuf)], binary: &Path) -> bool {
@@ -950,8 +929,8 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_manifest_keeps_the_wrapper_and_reports_the_error() {
-        let dir = temp_dir("unreadable-manifest");
+    fn an_invalid_manifest_is_skipped_and_keeps_the_wrapper() {
+        let dir = temp_dir("invalid-manifest");
         let appimage = dir.join("current.AppImage");
         let wrapper = dir.join("wrapper");
         let manifests = dir.join("manifests");
@@ -959,6 +938,25 @@ mod tests {
         fs::write(&wrapper, render_wrapper(&appimage).unwrap()).unwrap();
         fs::create_dir_all(&manifests).unwrap();
         fs::write(manifests.join(HOST_MANIFEST_FILENAME), "not json").unwrap();
+        let targets = vec![("Firefox".to_string(), manifests.clone())];
+
+        let report = uninstall_appimage_at(targets, Some(&wrapper), &appimage);
+        assert!(report.errors.is_empty());
+        assert!(wrapper.exists());
+        assert!(manifests.join(HOST_MANIFEST_FILENAME).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_manifest_keeps_the_wrapper_and_reports_the_error() {
+        let dir = temp_dir("unreadable-manifest");
+        let appimage = dir.join("current.AppImage");
+        let wrapper = dir.join("wrapper");
+        let manifests = dir.join("manifests");
+        fs::write(&appimage, b"appimage").unwrap();
+        fs::write(&wrapper, render_wrapper(&appimage).unwrap()).unwrap();
+        // A directory at the manifest path cannot be read as a file.
+        fs::create_dir_all(manifests.join(HOST_MANIFEST_FILENAME)).unwrap();
         let targets = vec![("Firefox".to_string(), manifests)];
 
         let report = uninstall_appimage_at(targets, Some(&wrapper), &appimage);

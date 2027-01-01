@@ -138,24 +138,46 @@ pub fn disable(login_only: bool) -> Result<Status, Error> {
 
 pub fn disable_managed_for_uninstall() -> UpdateReport {
     let before = status();
+    let current = crate::appimage::path();
     let mut report = UpdateReport::default();
 
     if before.systemd.available
-        && before.systemd.managed
         && (before.systemd.installed || before.systemd.active == Some(true))
+        && before.systemd.path.as_ref().is_some_and(|path| {
+            fs::read_to_string(path).ok().is_some_and(|content| {
+                entry_points_at_our_appimage(
+                    &content,
+                    "ExecStart",
+                    EntryKind::Daemon,
+                    current.as_deref(),
+                )
+            })
+        })
     {
-        if let Err(error) = disable_systemd(true) {
-            report.errors.push(error.to_string());
+        match disable_systemd(true) {
+            Ok(()) => {
+                if before.systemd.enabled || before.systemd.active == Some(true) {
+                    report.removed = true;
+                }
+            }
+            Err(error) => report.errors.push(error.to_string()),
         }
     }
 
     let user_path = desktop_user_path();
     if before.desktop.installed
-        && before.desktop.managed
         && before.desktop.path.as_ref() == Some(&user_path)
+        && fs::read_to_string(&user_path).ok().is_some_and(|content| {
+            entry_points_at_our_appimage(&content, "Exec", EntryKind::Daemon, current.as_deref())
+        })
     {
-        if let Err(error) = disable_desktop_for_uninstall(&user_path) {
-            report.errors.push(error.to_string());
+        match disable_desktop_for_uninstall(&user_path) {
+            Ok(()) => {
+                if before.desktop.enabled {
+                    report.removed = true;
+                }
+            }
+            Err(error) => report.errors.push(error.to_string()),
         }
     }
 
@@ -231,9 +253,7 @@ fn remove_managed_appimage_file(
     }
     let content = fs::read_to_string(path)
         .map_err(|error| format!("could not read {}: {error}", path.display()))?;
-    if !content.contains(MANAGED_MARKER)
-        || !entry_points_at_appimage(&content, exec_key, current_appimage)
-    {
+    if !entry_points_at_our_appimage(&content, exec_key, EntryKind::Daemon, current_appimage) {
         return Ok(false);
     }
     fs::remove_file(path)
@@ -241,59 +261,168 @@ fn remove_managed_appimage_file(
     Ok(true)
 }
 
-fn entry_points_at_appimage(
+/// The entries Uninstall may touch, and the Exec shape that marks them as
+/// written for an AppImage run.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    /// A unit or autostart entry that starts `<file> mprisenced`.
+    Daemon,
+    /// A tray entry that starts `<file> --tray`.
+    Tray,
+}
+
+/// The ownership rule Uninstall applies to every entry: AppImage form, and
+/// the program it starts is this AppImage or a file that is gone.
+pub fn entry_points_at_our_appimage(
     content: &str,
     exec_key: &str,
+    kind: EntryKind,
     current_appimage: Option<&Path>,
 ) -> bool {
+    let managed = match kind {
+        EntryKind::Daemon => content.contains(MANAGED_MARKER),
+        EntryKind::Tray => tray_entry_is_managed(content),
+    };
+    if !managed {
+        return false;
+    }
     let Some(value) = content.lines().find_map(|line| {
         let (key, value) = line.split_once('=')?;
         (key.trim() == exec_key).then_some(value)
     }) else {
         return false;
     };
-    let Some(executable) = first_exec_word(value) else {
+    let escaping = if exec_key == "ExecStart" {
+        ExecEscaping::Systemd
+    } else {
+        ExecEscaping::Desktop
+    };
+    let Some((program, args)) = parse_exec(value, escaping) else {
         return false;
     };
-    let executable = executable.replace("%%", "%");
-    let path = PathBuf::from(&executable);
-    if current_appimage.is_some_and(|current| same_file(&path, current)) {
-        return true;
-    }
-    path.extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("appimage"))
+    let form = match kind {
+        EntryKind::Daemon => args == ["mprisenced"],
+        EntryKind::Tray => {
+            args == ["--tray"] && program.file_name() != Some(OsStr::new("mprisence-desktop"))
+        }
+    };
+    form && entry_file_is_ours(&program, current_appimage)
 }
 
-fn first_exec_word(value: &str) -> Option<String> {
-    let mut chars = value.trim_start().chars();
-    let first = chars.next()?;
-    let quote = (first == '"' || first == '\'').then_some(first);
+/// Whether a tray autostart entry was written by mprisence, including 1.12.1
+/// entries that predate `MANAGED_MARKER`.
+pub fn tray_entry_is_managed(content: &str) -> bool {
+    content.contains(MANAGED_MARKER)
+        || (content.contains("Name=mprisence tray icon") && content.contains("NoDisplay=true"))
+}
+
+/// The program an entry starts is this AppImage or a file that is gone, so
+/// Uninstall may treat the entry as ours.
+pub fn entry_file_is_ours(program: &Path, current_appimage: Option<&Path>) -> bool {
+    match current_appimage {
+        Some(current) if same_file(program, current) => true,
+        _ => !program.exists(),
+    }
+}
+
+/// The loaded systemd unit starts this AppImage's daemon, so Uninstall may
+/// stop and disable it.
+pub fn unit_points_at_our_appimage() -> bool {
+    let Some(path) = systemd_status().path else {
+        return false;
+    };
+    let Ok(content) = fs::read_to_string(path) else {
+        return false;
+    };
+    entry_points_at_our_appimage(
+        &content,
+        "ExecStart",
+        EntryKind::Daemon,
+        crate::appimage::path().as_deref(),
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExecEscaping {
+    Systemd,
+    Desktop,
+}
+
+/// Parses an Exec value back into the program and its arguments, reversing
+/// the escaping `quote_systemd_path` and `quote_desktop_exec` apply. Plain
+/// unquoted words are accepted for older entries.
+fn parse_exec(value: &str, escaping: ExecEscaping) -> Option<(PathBuf, Vec<String>)> {
+    let value = value.trim();
+    let (program, rest) = match value.strip_prefix('"') {
+        Some(quoted) => take_quoted_word(quoted, escaping)?,
+        None => {
+            let end = value.find(char::is_whitespace).unwrap_or(value.len());
+            (value[..end].to_string(), &value[end..])
+        }
+    };
+    let args = rest.split_whitespace().map(str::to_string).collect();
+    Some((PathBuf::from(program), args))
+}
+
+/// Parses a desktop entry Exec value, reversing `quote_desktop_exec`.
+pub fn parse_desktop_exec(value: &str) -> Option<(PathBuf, Vec<String>)> {
+    parse_exec(value, ExecEscaping::Desktop)
+}
+
+/// Reads a double-quoted word, undoing the escapes our writers emit, and
+/// returns it with the rest of the line.
+fn take_quoted_word(value: &str, escaping: ExecEscaping) -> Option<(String, &str)> {
     let mut word = String::new();
-    let mut escaped = false;
-    if quote.is_none() {
-        if first == '\\' {
-            escaped = true;
-        } else {
-            word.push(first);
+    let mut rest = value;
+    loop {
+        let character = rest.chars().next()?;
+        match character {
+            '"' => return Some((word, &rest[1..])),
+            '%' if rest.starts_with("%%") => {
+                word.push('%');
+                rest = &rest[2..];
+            }
+            '\\' => {
+                let (escaped, len) = unescape(escaping, rest);
+                word.push(escaped);
+                rest = &rest[len..];
+            }
+            other => {
+                word.push(other);
+                rest = &rest[other.len_utf8()..];
+            }
         }
     }
-    for character in chars {
-        if escaped {
-            word.push(character);
-            escaped = false;
-        } else if character == '\\' {
-            escaped = true;
-        } else if quote == Some(character) || (quote.is_none() && character.is_whitespace()) {
-            break;
-        } else {
-            word.push(character);
-        }
-    }
-    Some(word)
 }
 
-fn same_file(left: &Path, right: &Path) -> bool {
+/// One escape sequence at the start of `value`: the character it encodes and
+/// the number of bytes it occupies. Anything our writers never emit stays
+/// literal.
+fn unescape(escaping: ExecEscaping, value: &str) -> (char, usize) {
+    let rest = &value[1..];
+    match escaping {
+        ExecEscaping::Systemd => match rest.chars().next() {
+            Some('\\') => ('\\', 2),
+            Some('"') => ('"', 2),
+            _ => ('\\', 1),
+        },
+        ExecEscaping::Desktop => {
+            for (pattern, character) in [
+                ("\\\\\\\\", '\\'),
+                ("\\\\\"", '"'),
+                ("\\\\`", '`'),
+                ("\\\\$", '$'),
+            ] {
+                if value.starts_with(pattern) {
+                    return (character, pattern.len());
+                }
+            }
+            ('\\', 1)
+        }
+    }
+}
+
+pub fn same_file(left: &Path, right: &Path) -> bool {
     left == right
         || match (fs::canonicalize(left), fs::canonicalize(right)) {
             (Ok(left), Ok(right)) => left == right,
@@ -841,6 +970,120 @@ fn autostart_error(message: impl Into<String>) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exec_quoting_round_trips_special_paths() {
+        for path in [
+            "/home/Test User/bin/mprisence",
+            "/home/me/My \"App\" $HOME `tick` \\slash %dev.AppImage",
+            "/home/me/100% `quoted` \"double\" \\ back.AppImage",
+            "/plain",
+        ] {
+            let path = Path::new(path);
+            let systemd = quote_systemd_path(path).unwrap();
+            let (program, args) =
+                parse_exec(&format!("{systemd} mprisenced"), ExecEscaping::Systemd)
+                    .expect("systemd Exec parses");
+            assert_eq!(program, path, "systemd round trip for {path:?}");
+            assert_eq!(args, ["mprisenced"]);
+
+            let desktop = quote_desktop_exec(path).unwrap();
+            let (program, args) =
+                parse_desktop_exec(&format!("{desktop} --tray")).expect("desktop Exec parses");
+            assert_eq!(program, path, "desktop round trip for {path:?}");
+            assert_eq!(args, ["--tray"]);
+        }
+    }
+
+    #[test]
+    fn uninstall_ownership_follows_the_appimage_form_and_file() {
+        let root = scratch_dir("ownership");
+        let current = root.join("mprisence");
+        fs::write(&current, b"appimage").unwrap();
+        let other = root.join("other.AppImage");
+        fs::write(&other, b"other").unwrap();
+        let gone = root.join("gone.AppImage");
+
+        let ours = |program: &Path, args: &[&str]| {
+            let unit = render_systemd_unit_with_args(program, args, true).unwrap();
+            entry_points_at_our_appimage(&unit, "ExecStart", EntryKind::Daemon, Some(&current))
+        };
+        assert!(ours(&current, &["mprisenced"]), "this AppImage");
+        assert!(ours(&gone, &["mprisenced"]), "a file that is gone");
+        assert!(!ours(&other, &["mprisenced"]), "a second AppImage");
+        assert!(
+            !ours(Path::new("/home/me/.cargo/bin/mprisenced"), &[]),
+            "a cargo install"
+        );
+        assert!(
+            !ours(&current, &[]),
+            "an AppImage entry without the daemon argument"
+        );
+        let unmanaged_unit = format!(
+            "[Unit]\nDescription=Custom\n[Service]\nExecStart={} mprisenced\n",
+            quote_systemd_path(&current).unwrap()
+        );
+        assert!(
+            !entry_points_at_our_appimage(
+                &unmanaged_unit,
+                "ExecStart",
+                EntryKind::Daemon,
+                Some(&current)
+            ),
+            "an unmanaged unit is not ours"
+        );
+
+        let tray = |program: &Path| {
+            let entry = render_desktop_entry_with_args(program, &["--tray"]).unwrap();
+            entry_points_at_our_appimage(&entry, "Exec", EntryKind::Tray, Some(&current))
+        };
+        assert!(tray(&current), "our tray entry");
+        assert!(
+            !tray(Path::new("/usr/bin/mprisence-desktop")),
+            "a packaged tray entry"
+        );
+        let legacy_tray = format!(
+            "[Desktop Entry]\nName=mprisence tray icon\nExec={} --tray\nNoDisplay=true\n",
+            quote_desktop_exec(&current).unwrap()
+        );
+        assert!(
+            entry_points_at_our_appimage(&legacy_tray, "Exec", EntryKind::Tray, Some(&current)),
+            "a 1.12.1 AppImage tray entry is ours"
+        );
+        let custom_tray = format!(
+            "[Desktop Entry]\nName=Custom\nExec={} --tray\n",
+            quote_desktop_exec(&current).unwrap()
+        );
+        assert!(
+            !entry_points_at_our_appimage(&custom_tray, "Exec", EntryKind::Tray, Some(&current)),
+            "a custom tray entry is not ours"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn uninstall_removes_entries_for_paths_with_quotes_and_dollars() {
+        let root = scratch_dir("special");
+        let current = root.join("My \"App\" $HOME `tick` \\slash.AppImage");
+        fs::write(&current, b"appimage").unwrap();
+        let unit = root.join("mprisence.service");
+        let desktop = root.join("mprisence.desktop");
+        fs::write(
+            &unit,
+            render_systemd_unit_with_args(&current, &["mprisenced"], true).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            &desktop,
+            render_desktop_entry_with_args(&current, &["mprisenced"]).unwrap(),
+        )
+        .unwrap();
+        let report = remove_appimage_entries_at(&unit, &desktop, Some(&current), || Ok(()));
+        assert!(report.removed, "{:?}", report.errors);
+        assert!(!unit.exists());
+        assert!(!desktop.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn generated_systemd_unit_quotes_paths_and_specifiers() {

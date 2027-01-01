@@ -235,6 +235,20 @@ fn proc_dir(pid: u32) -> PathBuf {
     PathBuf::from(format!("/proc/{pid}"))
 }
 
+fn process_alive(pid: u32) -> bool {
+    let dir = proc_dir(pid);
+    if !dir.exists() {
+        return false;
+    }
+    let Ok(stat) = fs::read_to_string(dir.join("stat")) else {
+        return false;
+    };
+    let Some(rest) = stat.rfind(')').and_then(|end| stat.get(end + 2..)) else {
+        return true;
+    };
+    !rest.starts_with('Z')
+}
+
 fn old_daemons() -> Vec<u32> {
     let (Some(ours), Ok(processes)) = (Ours::current(), fs::read_dir("/proc")) else {
         return Vec::new();
@@ -420,10 +434,11 @@ pub fn stop_for_uninstall() -> Result<String, String> {
 
 fn stop_inner(protect_foreign_unit: bool) -> Result<String, String> {
     let st = autostart::status();
-    if protect_foreign_unit && st.systemd.active == Some(true) && !st.systemd.managed {
-        return Ok("mprisence is managed by a unit this AppImage did not write".to_string());
-    }
-    let use_systemd = st.systemd.available && st.systemd.active == Some(true);
+    // Uninstall only stops what this AppImage runs: its own unit, or a
+    // process whose runtime set APPIMAGE to this file. Anything unreadable
+    // stays alone and is not an error.
+    let unit_ours = !protect_foreign_unit || autostart::unit_points_at_our_appimage();
+    let use_systemd = st.systemd.available && st.systemd.active == Some(true) && unit_ours;
     let mut stopped_any = false;
 
     if use_systemd {
@@ -437,19 +452,28 @@ fn stop_inner(protect_foreign_unit: bool) -> Result<String, String> {
         }
     }
 
+    let mut killed = None;
     if let Some(pid) = daemon_pid() {
-        let _ = Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        stopped_any = true;
+        let ours = !protect_foreign_unit
+            || crate::appimage::path()
+                .is_some_and(|appimage| crate::appimage::process_runs_from(pid, &appimage));
+        if ours {
+            let _ = Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            killed = Some(pid);
+            stopped_any = true;
+        }
     }
 
     if stopped_any {
         let deadline = Instant::now() + STOP_TIMEOUT;
-        while daemon_pid().is_some() || (use_systemd && autostart::systemd_active() == Some(true)) {
+        while killed.is_some_and(process_alive)
+            || (use_systemd && autostart::systemd_active() == Some(true))
+        {
             if Instant::now() >= deadline {
                 return Err("mprisence did not stop in time".to_string());
             }
@@ -457,8 +481,12 @@ fn stop_inner(protect_foreign_unit: bool) -> Result<String, String> {
         }
     }
 
-    // Last, so that a process of the unit is stopped by systemd and not restarted.
-    stopped_any |= stop_old_daemons()?;
+    // Old daemons are packaged installs, never this AppImage, so Uninstall
+    // leaves them alone.
+    if !protect_foreign_unit {
+        // Last, so that a process of the unit is stopped by systemd and not restarted.
+        stopped_any |= stop_old_daemons()?;
+    }
 
     if !stopped_any {
         return Ok("mprisence is not running".to_string());

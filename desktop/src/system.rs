@@ -55,29 +55,49 @@ pub fn remove_tray_entry() -> Result<(), String> {
     let Some(path) = tray_entry() else {
         return Ok(());
     };
-    match std::fs::remove_file(&path) {
-        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-            Err(format!("Could not remove {}: {err}", path.display()))
-        }
-        _ => Ok(()),
-    }
+    let executable = mprisence::appimage::path()
+        .map(Ok)
+        .unwrap_or_else(std::env::current_exe)
+        .map_err(|e| e.to_string())?;
+    remove_tray_entry_at(&path, &|content| {
+        tray_entry_targets_self(content, &executable)
+    })
+    .map(|_| ())
 }
 
-fn tray_entry_is_ours(content: &str) -> bool {
-    content.contains(autostart::MANAGED_MARKER)
-        || (content.contains("Name=mprisence tray icon")
-            && content.contains(" --tray\n")
-            && content.contains("NoDisplay=true"))
+/// The entry targets the program this process runs as, so its own Quit and
+/// the settings toggle may remove it. Foreign files and symlinks stay.
+fn tray_entry_targets_self(content: &str, executable: &Path) -> bool {
+    if !mprisence::autostart::tray_entry_is_managed(content) {
+        return false;
+    }
+    let Some(value) = content.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        (key.trim() == "Exec").then_some(value)
+    }) else {
+        return false;
+    };
+    let Some((program, args)) = mprisence::autostart::parse_desktop_exec(value) else {
+        return false;
+    };
+    args == ["--tray"] && mprisence::autostart::same_file(&program, executable)
 }
 
 pub fn remove_tray_entry_for_uninstall() -> Result<bool, String> {
     let Some(path) = tray_entry() else {
         return Ok(false);
     };
-    remove_tray_entry_at(&path)
+    remove_tray_entry_at(&path, &|content| {
+        mprisence::autostart::entry_points_at_our_appimage(
+            content,
+            "Exec",
+            mprisence::autostart::EntryKind::Tray,
+            mprisence::appimage::path().as_deref(),
+        )
+    })
 }
 
-fn remove_tray_entry_at(path: &Path) -> Result<bool, String> {
+fn remove_tray_entry_at(path: &Path, ours: &dyn Fn(&str) -> bool) -> Result<bool, String> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -88,7 +108,7 @@ fn remove_tray_entry_at(path: &Path) -> Result<bool, String> {
     }
     let content = std::fs::read_to_string(path)
         .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
-    if !tray_entry_is_ours(&content) {
+    if !ours(&content) {
         return Ok(false);
     }
     match std::fs::remove_file(path) {
@@ -108,10 +128,38 @@ fn quit_tray(conn: Option<&Connection>) -> Result<(), String> {
 }
 
 pub fn stop_tray_for_uninstall(conn: Option<&Connection>) -> Result<(), String> {
-    if conn.is_some_and(tray_is_running) {
-        quit_tray(conn)?;
+    let Some(conn) = conn else {
+        return Ok(());
+    };
+    if !tray_is_running(conn) {
+        return Ok(());
+    }
+    // Only quit a tray that runs from this AppImage; anything unreadable
+    // stays running and is not an error.
+    let ours = match (tray_pid(conn), mprisence::appimage::path()) {
+        (Some(pid), Some(appimage)) => mprisence::appimage::process_runs_from(pid, &appimage),
+        _ => false,
+    };
+    if ours {
+        quit_tray(Some(conn))?;
     }
     Ok(())
+}
+
+fn tray_pid(conn: &Connection) -> Option<u32> {
+    let proxy = conn.with_proxy(
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        Duration::from_secs(2),
+    );
+    let (pid,): (u32,) = proxy
+        .method_call(
+            "org.freedesktop.DBus",
+            "GetConnectionUnixProcessID",
+            (TRAY_BUS_NAME,),
+        )
+        .ok()?;
+    Some(pid)
 }
 
 fn add_tray_entry(executable: &str) -> Result<(), String> {
@@ -146,8 +194,9 @@ pub fn set_tray(conn: Option<&Connection>, on: bool) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{remove_tray_entry_at, render_tray_entry, tray_entry_is_ours};
+    use super::{remove_tray_entry_at, render_tray_entry, tray_entry_targets_self};
     use std::fs;
+    use std::path::Path;
 
     #[test]
     fn tray_entry_quotes_special_appimage_path() {
@@ -164,21 +213,88 @@ mod tests {
             std::env::temp_dir().join(format!("mprisence-tray-uninstall-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
+        let current = root.join("mprisence");
+        fs::write(&current, b"appimage").unwrap();
         let ours = root.join("ours.desktop");
         let foreign = root.join("foreign.desktop");
-        fs::write(&ours, render_tray_entry("/tmp/mprisence.AppImage").unwrap()).unwrap();
+        let packaged = root.join("packaged.desktop");
+        fs::write(&ours, render_tray_entry(current.to_str().unwrap()).unwrap()).unwrap();
         fs::write(
             &foreign,
             "[Desktop Entry]\nName=Custom\nExec=/custom/tray\n",
         )
         .unwrap();
-        assert!(tray_entry_is_ours(&fs::read_to_string(&ours).unwrap()));
-        assert!(!tray_entry_is_ours(&fs::read_to_string(&foreign).unwrap()));
-        assert_eq!(remove_tray_entry_at(&ours), Ok(true));
-        assert_eq!(remove_tray_entry_at(&foreign), Ok(false));
+        fs::write(
+            &packaged,
+            render_tray_entry("/usr/bin/mprisence-desktop").unwrap(),
+        )
+        .unwrap();
+
+        let uninstall_ours = |content: &str| {
+            mprisence::autostart::entry_points_at_our_appimage(
+                content,
+                "Exec",
+                mprisence::autostart::EntryKind::Tray,
+                Some(&current),
+            )
+        };
+        assert!(uninstall_ours(&fs::read_to_string(&ours).unwrap()));
+        assert!(!uninstall_ours(&fs::read_to_string(&foreign).unwrap()));
+        assert!(
+            !uninstall_ours(&fs::read_to_string(&packaged).unwrap()),
+            "a packaged tray entry is not ours"
+        );
+        assert_eq!(remove_tray_entry_at(&ours, &uninstall_ours), Ok(true));
+        assert_eq!(remove_tray_entry_at(&foreign, &uninstall_ours), Ok(false));
+        assert_eq!(remove_tray_entry_at(&packaged, &uninstall_ours), Ok(false));
         assert!(!ours.exists());
         assert!(foreign.exists());
-        assert_eq!(remove_tray_entry_at(&ours), Ok(false));
+        assert!(packaged.exists());
+        assert_eq!(remove_tray_entry_at(&ours, &uninstall_ours), Ok(false));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn quit_removes_only_the_entry_targeting_this_program() {
+        let root = std::env::temp_dir().join(format!("mprisence-tray-quit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let exe = root.join("mprisence-desktop");
+        fs::write(&exe, b"bin").unwrap();
+        let ours = root.join("ours.desktop");
+        let other = root.join("other.desktop");
+        fs::write(&ours, render_tray_entry(exe.to_str().unwrap()).unwrap()).unwrap();
+        fs::write(
+            &other,
+            render_tray_entry("/usr/bin/mprisence-desktop").unwrap(),
+        )
+        .unwrap();
+
+        let targets_self = |content: &str| tray_entry_targets_self(content, &exe);
+        assert!(targets_self(&fs::read_to_string(&ours).unwrap()));
+        assert!(!targets_self(&fs::read_to_string(&other).unwrap()));
+        assert_eq!(remove_tray_entry_at(&ours, &targets_self), Ok(true));
+        assert_eq!(remove_tray_entry_at(&other, &targets_self), Ok(false));
+        assert!(other.exists());
+
+        // A symlink at the entry path is never removed.
+        let link = root.join("link.desktop");
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        assert_eq!(remove_tray_entry_at(&link, &targets_self), Ok(false));
+        assert!(other.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tray_entry_targets_self_parses_quoted_paths() {
+        let entry = render_tray_entry("/home/My Apps/mprisence \"q\".AppImage").unwrap();
+        assert!(tray_entry_targets_self(
+            &entry,
+            Path::new("/home/My Apps/mprisence \"q\".AppImage")
+        ));
+        assert!(!tray_entry_targets_self(
+            &entry,
+            Path::new("/other/AppImage")
+        ));
     }
 }
