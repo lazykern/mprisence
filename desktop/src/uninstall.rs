@@ -16,14 +16,8 @@ const TRASH_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Closed,
-    Failed {
-        reasons: Vec<String>,
-        nothing_deleted: bool,
-    },
-    TrashFailed {
-        reason: String,
-        path: PathBuf,
-    },
+    Failed { reasons: Vec<String> },
+    TrashFailed { reason: String, path: PathBuf },
 }
 
 impl Outcome {
@@ -34,7 +28,6 @@ impl Outcome {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct StepOutcome {
-    removed: bool,
     keep_unit: bool,
     errors: Vec<String>,
 }
@@ -42,7 +35,6 @@ struct StepOutcome {
 impl StepOutcome {
     fn error(error: String) -> Self {
         Self {
-            removed: false,
             keep_unit: false,
             errors: vec![error],
         }
@@ -62,7 +54,6 @@ pub fn run(conn: Option<&Connection>) -> Outcome {
     let Some(path) = appimage::path() else {
         return Outcome::Failed {
             reasons: vec!["not running from an AppImage".to_string()],
-            nothing_deleted: true,
         };
     };
     run_with(&path, &mut SystemOperations { conn })
@@ -79,16 +70,11 @@ fn run_with(path: &Path, operations: &mut dyn Operations) -> Outcome {
         operations.browser(),
     ];
     let mut reasons = Vec::new();
-    let mut removed = false;
     for step in steps {
-        removed |= step.removed;
         reasons.extend(step.errors);
     }
     if !reasons.is_empty() {
-        return Outcome::Failed {
-            reasons,
-            nothing_deleted: !removed,
-        };
+        return Outcome::Failed { reasons };
     }
     match operations.trash(path) {
         Ok(()) => Outcome::Closed,
@@ -107,7 +93,6 @@ impl Operations for SystemOperations<'_> {
     fn login_and_service(&mut self) -> StepOutcome {
         let report = autostart::disable_managed_for_uninstall();
         let mut outcome = StepOutcome {
-            removed: report.removed,
             keep_unit: report.keep_unit,
             errors: report.errors,
         };
@@ -120,7 +105,6 @@ impl Operations for SystemOperations<'_> {
     fn units(&mut self, keep_unit: bool) -> StepOutcome {
         let report = autostart::remove_appimage_entries_for_uninstall(keep_unit);
         StepOutcome {
-            removed: report.removed,
             keep_unit: false,
             errors: report.errors,
         }
@@ -128,9 +112,8 @@ impl Operations for SystemOperations<'_> {
 
     fn tray(&mut self) -> StepOutcome {
         let mut outcome = StepOutcome::default();
-        match system::remove_tray_entry_for_uninstall() {
-            Ok(removed) => outcome.removed = removed,
-            Err(error) => outcome.errors.push(error),
+        if let Err(error) = system::remove_tray_entry_for_uninstall() {
+            outcome.errors.push(error);
         }
         if let Err(error) = system::stop_tray_for_uninstall(self.conn) {
             outcome.errors.push(error);
@@ -140,10 +123,7 @@ impl Operations for SystemOperations<'_> {
 
     fn app_menu(&mut self) -> StepOutcome {
         match appmenu::remove_if_managed() {
-            Ok(removed) => StepOutcome {
-                removed,
-                ..Default::default()
-            },
+            Ok(_) => StepOutcome::default(),
             Err(error) => StepOutcome::error(error),
         }
     }
@@ -151,7 +131,6 @@ impl Operations for SystemOperations<'_> {
     fn browser(&mut self) -> StepOutcome {
         let report = web_bridge::uninstall_appimage_blocking();
         StepOutcome {
-            removed: !report.removed.is_empty() || report.wrapper_removed.is_some(),
             errors: report.errors,
             ..Default::default()
         }
@@ -341,36 +320,10 @@ mod tests {
             run_with(Path::new("/tmp/mprisence.AppImage"), &mut operations),
             Outcome::Failed {
                 reasons: vec!["first failed".into(), "third failed".into()],
-                nothing_deleted: true,
             }
         );
         assert_eq!(operations.calls, 5);
         assert_eq!(operations.trash_calls, 0);
-    }
-
-    #[test]
-    fn partial_removal_is_not_reported_as_nothing_deleted() {
-        let mut operations = FakeOperations::new(
-            vec![
-                StepOutcome {
-                    removed: true,
-                    keep_unit: false,
-                    errors: vec!["later failed".into()],
-                },
-                success(),
-                success(),
-                success(),
-                success(),
-            ],
-            Ok(()),
-        );
-        assert_eq!(
-            run_with(Path::new("/tmp/mprisence.AppImage"), &mut operations),
-            Outcome::Failed {
-                reasons: vec!["later failed".into()],
-                nothing_deleted: false,
-            }
-        );
     }
 
     #[test]

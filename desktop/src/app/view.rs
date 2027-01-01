@@ -55,7 +55,6 @@ pub struct UninstallWindow {
     pub running: bool,
     pub focus_cancel: bool,
     pub reasons: Vec<String>,
-    pub nothing_deleted: bool,
     pub trash_reason: Option<String>,
 }
 
@@ -155,7 +154,6 @@ impl View {
             running: false,
             focus_cancel: true,
             reasons: Vec::new(),
-            nothing_deleted: false,
             trash_reason: None,
         });
     }
@@ -170,7 +168,6 @@ impl View {
         window.running = true;
         window.focus_cancel = false;
         window.reasons.clear();
-        window.nothing_deleted = false;
         window.trash_reason = None;
         true
     }
@@ -182,15 +179,11 @@ impl View {
                 self.skip_close_guard = true;
                 self.close_after_uninstall = true;
             }
-            UninstallOutcome::Failed {
-                reasons,
-                nothing_deleted,
-            } => {
+            UninstallOutcome::Failed { reasons } => {
                 if let Some(window) = self.uninstall.as_mut() {
                     window.running = false;
                     window.focus_cancel = true;
                     window.reasons = reasons;
-                    window.nothing_deleted = nothing_deleted;
                     window.trash_reason = None;
                 }
             }
@@ -201,7 +194,6 @@ impl View {
                     window.focus_cancel = true;
                     window.path = shorten_home(&path.display().to_string());
                     window.reasons.clear();
-                    window.nothing_deleted = false;
                     window.trash_reason = Some(reason);
                 }
             }
@@ -381,7 +373,7 @@ impl View {
         let modal = egui::Modal::new(Id::unique("problem_report")).show(ctx, |ui| {
             ui.set_max_width(width);
             ui.spacing_mut().item_spacing = Vec2::new(SPACE_8, SPACE_4);
-            theme::heading(ui, "Problem report", p);
+            theme::heading(ui, "Logs", p);
             ui.add(
                 egui::Label::new(
                     RichText::new(

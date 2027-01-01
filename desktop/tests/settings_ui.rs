@@ -170,7 +170,7 @@ fn the_page_has_every_setting_it_is_the_home_of() {
         "Restore defaults",
         "Set up",
         "Get the extension",
-        "Make a report",
+        "Show logs",
         "Cover sources",
         "Every player",
         "Allow only some",
@@ -921,18 +921,18 @@ fn a_setup_failure_wins_over_every_browser_state() {
 fn a_problem_report_can_be_copied_opened_and_closed() {
     let (mut harness, actions) = page(snapshot(""), Tab::Settings);
     harness.get_by_label("Help");
-    harness.get_by_label("Report a problem");
-    click(&mut harness, Role::Button, "Make a report");
+    harness.get_by_role_and_label(Role::Label, "Logs");
+    click(&mut harness, Role::Button, "Show logs");
     assert!(actions.borrow().contains(&UiAction::MakeProblemReport));
 
     harness.state_mut().open_problem_report();
     harness
         .state_mut()
-        .problem_report_ready("App version: 1.12.2\nService version: unavailable\n".into());
+        .problem_report_ready("mprisence 1.12.2, /usr/bin/mprisence-desktop\n".into());
     harness.run();
-    harness.get_by_label("Problem report");
+    assert_eq!(harness.query_all_by_label("Logs").count(), 2);
     harness.get_by_label("Read this before you share it. It can contain file names and links.");
-    harness.get_by_label("App version: 1.12.2\nService version: unavailable\n");
+    harness.get_by_label("mprisence 1.12.2, /usr/bin/mprisence-desktop\n");
     click(&mut harness, Role::Button, "Copy");
     harness.get_by_label("Copied. Paste it into your GitHub issue.");
     click(&mut harness, Role::Button, "Open GitHub");
@@ -948,11 +948,16 @@ fn a_problem_report_can_be_copied_opened_and_closed() {
 }
 
 #[test]
-fn settings_search_finds_the_problem_report_button() {
-    let (mut harness, actions) = page(snapshot(""), Tab::Settings);
-    search(&mut harness, "report a problem");
-    click(&mut harness, Role::Button, "Make a report");
-    assert!(actions.borrow().contains(&UiAction::MakeProblemReport));
+fn settings_search_finds_the_logs_button() {
+    for query in ["logs", "report", "problem", "bug"] {
+        let (mut harness, actions) = page(snapshot(""), Tab::Settings);
+        search(&mut harness, query);
+        click(&mut harness, Role::Button, "Show logs");
+        assert!(
+            actions.borrow().contains(&UiAction::MakeProblemReport),
+            "{query}"
+        );
+    }
 }
 
 #[test]
@@ -1087,7 +1092,6 @@ fn uninstall_failures_are_visible_and_can_be_retried() {
         .state_mut()
         .uninstall_finished(UninstallOutcome::Failed {
             reasons: vec!["first failed".into(), "second failed".into()],
-            nothing_deleted: true,
         });
     harness.run();
     harness.get_by_label("Could not finish: first failed");
