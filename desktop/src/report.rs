@@ -5,13 +5,14 @@ use mprisence::{
     web_bridge::{self, BridgeState},
 };
 
-use crate::model::{AppSnapshot, ServiceConnection};
+use crate::model::{without_code, AppSnapshot, RowStatus, ServiceConnection};
 
 pub const ISSUES_URL: &str = "https://github.com/lazykern/mprisence/issues/new";
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReportPlayer {
     pub name: String,
+    pub status: RowStatus,
     pub shown: bool,
 }
 
@@ -116,6 +117,7 @@ impl From<&AppSnapshot> for ReportSnapshot {
                 .filter(|player| player.running)
                 .map(|player| ReportPlayer {
                     name: player.name.clone(),
+                    status: snapshot.row_status(player),
                     shown: player.shown,
                 })
                 .collect(),
@@ -409,6 +411,50 @@ fn redact_always(text: &str, data: &ReportData) -> String {
     redact_query_keys(&text)
 }
 
+fn lowercase_first(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_lowercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+fn format_refusal(raw: &str, data: &ReportData) -> String {
+    let cleaned = without_code(raw);
+    let redacted = redact_always(
+        &redact_values(cleaned.to_string(), &data.sensitive_values, 4),
+        data,
+    );
+    let oneline = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    let capped: String = oneline.chars().take(120).collect();
+    if capped.is_empty() {
+        "refused by Discord".to_string()
+    } else {
+        format!("refused by Discord: {capped}")
+    }
+}
+
+fn player_status_text(player: &ReportPlayer, data: &ReportData) -> String {
+    match &player.status {
+        RowStatus::OnDiscord => "shown".to_string(),
+        RowStatus::None => {
+            if player.shown {
+                "shown".to_string()
+            } else {
+                "hidden".to_string()
+            }
+        }
+        RowStatus::Paused => "shown, paused".to_string(),
+        RowStatus::New => "hidden: new player".to_string(),
+        RowStatus::NotAllowed => "hidden: not on your allowed list".to_string(),
+        RowStatus::WebDisabled => "hidden: website players are off".to_string(),
+        RowStatus::StreamingOff => "not shown: online streams are off".to_string(),
+        RowStatus::NotShown(short, _) => format!("not shown: {}", lowercase_first(short)),
+        RowStatus::Refused(Some(raw)) => format_refusal(raw, data),
+        RowStatus::Refused(None) => "refused by Discord".to_string(),
+    }
+}
+
 pub fn render(data: &ReportData) -> String {
     let mut out = String::new();
     let _ = write!(out, "mprisence {}", data.app_version);
@@ -478,10 +524,7 @@ pub fn render(data: &ReportData) -> String {
             let players: Vec<String> = data
                 .players
                 .iter()
-                .map(|player| {
-                    let state = if player.shown { "shown" } else { "hidden" };
-                    format!("{} ({state})", player.name)
-                })
+                .map(|player| format!("{} ({})", player.name, player_status_text(player, data)))
                 .collect();
             let _ = writeln!(out, "Players: {}", players.join(", "));
         }
@@ -687,10 +730,12 @@ mod tests {
             players: vec![
                 ReportPlayer {
                     name: "VLC Media Player".into(),
+                    status: RowStatus::OnDiscord,
                     shown: true,
                 },
                 ReportPlayer {
                     name: "Spotify".into(),
+                    status: RowStatus::None,
                     shown: false,
                 },
             ],
@@ -746,6 +791,99 @@ mod tests {
         assert!(report.contains("bridge 5"));
         assert!(!report.contains("bridge 4\n"));
         assert!(!report.contains("Service log"));
+    }
+
+    #[test]
+    fn player_status_texts_match_every_row_status() {
+        for (status, shown, expected) in [
+            (RowStatus::OnDiscord, true, "shown"),
+            (RowStatus::None, true, "shown"),
+            (RowStatus::Paused, true, "shown, paused"),
+            (RowStatus::None, false, "hidden"),
+            (RowStatus::New, false, "hidden: new player"),
+            (
+                RowStatus::NotAllowed,
+                false,
+                "hidden: not on your allowed list",
+            ),
+            (
+                RowStatus::WebDisabled,
+                false,
+                "hidden: website players are off",
+            ),
+            (
+                RowStatus::StreamingOff,
+                false,
+                "not shown: online streams are off",
+            ),
+            (
+                RowStatus::NotShown("Cannot reach Discord", ""),
+                true,
+                "not shown: cannot reach Discord",
+            ),
+            (
+                RowStatus::NotShown("Waiting for cover", ""),
+                true,
+                "not shown: waiting for cover",
+            ),
+            (RowStatus::Refused(None), true, "refused by Discord"),
+            (
+                RowStatus::Refused(Some("code 4000: ".into())),
+                true,
+                "refused by Discord",
+            ),
+            (
+                RowStatus::Refused(Some("code 4000: Unknown Application".into())),
+                true,
+                "refused by Discord: Unknown Application",
+            ),
+        ] {
+            let report = render(&ReportData {
+                app_version: "1.12.2".into(),
+                connection: ServiceConnection::Running,
+                players: vec![ReportPlayer {
+                    name: "VLC".into(),
+                    status: status.clone(),
+                    shown,
+                }],
+                ..Default::default()
+            });
+            assert!(
+                report.contains(&format!("Players: VLC ({expected})\n")),
+                "{status:?} (shown={shown}): {report}"
+            );
+        }
+    }
+
+    #[test]
+    fn refusal_message_is_redacted_single_line_and_capped() {
+        let long_tail = "é".repeat(150);
+        let report = render(&ReportData {
+            app_version: "1.12.2".into(),
+            connection: ServiceConnection::Running,
+            sensitive_values: vec!["Secret Song Title".into()],
+            players: vec![ReportPlayer {
+                name: "VLC".into(),
+                status: RowStatus::Refused(Some(format!(
+                    "code 4000: Secret Song Title https://x.test/?key=QUERY_SECRET\nsecond line {long_tail}"
+                ))),
+                shown: true,
+            }],
+            ..Default::default()
+        });
+        assert!(!report.contains("Secret Song Title"), "{report}");
+        assert!(!report.contains("QUERY_SECRET"), "{report}");
+        let players_line = report
+            .lines()
+            .find(|line| line.starts_with("Players: "))
+            .unwrap();
+        let message = players_line
+            .strip_prefix("Players: VLC (refused by Discord: ")
+            .unwrap()
+            .strip_suffix(')')
+            .unwrap();
+        assert_eq!(message.chars().count(), 120);
+        assert!(message.starts_with("[removed] https://x.test/?key=[removed] second line "));
     }
 
     #[test]

@@ -377,7 +377,7 @@ impl View {
             ui.add(
                 egui::Label::new(
                     RichText::new(
-                        "Read this before you share it. It can contain file names and links.",
+                        "Summary and recent warnings or errors. Read before sharing. It can contain file names and links.",
                     )
                     .font(theme::font_regular(13.0))
                     .color(p.dim),

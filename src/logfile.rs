@@ -140,6 +140,12 @@ pub fn state_dir() -> PathBuf {
         .join("mprisence")
 }
 
+/// Writes an error line directly to `service.log` without emitting to stderr,
+/// for callers that already print the message themselves.
+pub fn record_service_error(message: &str) {
+    LogFile::service().append(Level::Error, message);
+}
+
 pub fn init_daemon() {
     let mut builder = env_logger::Builder::from_env(env_logger::Env::default());
     init(&mut builder, LogFile::service());

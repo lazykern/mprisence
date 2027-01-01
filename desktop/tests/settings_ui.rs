@@ -931,7 +931,9 @@ fn a_problem_report_can_be_copied_opened_and_closed() {
         .problem_report_ready("mprisence 1.12.2, /usr/bin/mprisence-desktop\n".into());
     harness.run();
     assert_eq!(harness.query_all_by_label("Logs").count(), 2);
-    harness.get_by_label("Read this before you share it. It can contain file names and links.");
+    harness.get_by_label(
+        "Summary and recent warnings or errors. Read before sharing. It can contain file names and links.",
+    );
     harness.get_by_label("mprisence 1.12.2, /usr/bin/mprisence-desktop\n");
     click(&mut harness, Role::Button, "Copy");
     harness.get_by_label("Copied. Paste it into your GitHub issue.");
@@ -945,6 +947,29 @@ fn a_problem_report_can_be_copied_opened_and_closed() {
     harness.key_press(Key::Escape);
     harness.run();
     assert!(harness.state().problem_report.is_none());
+
+    let mut view = View::new(snapshot(""));
+    view.tab = Tab::Settings;
+    view.open_problem_report();
+    let mut narrow = Harness::builder()
+        .with_size(egui::vec2(480.0, 640.0))
+        .build_ui_state(
+            |ui, view: &mut View| {
+                ui.ctx()
+                    .set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+                let _ = view.show(ui, Instant::now());
+            },
+            view,
+        );
+    narrow.run();
+    let note = narrow.get_by_label(
+        "Summary and recent warnings or errors. Read before sharing. It can contain file names and links.",
+    );
+    let bounds = note.rect();
+    assert!(
+        bounds.max.x <= 480.0 && bounds.height() > 20.0,
+        "Logs note should wrap inside 480px window: {bounds:?}"
+    );
 }
 
 #[test]

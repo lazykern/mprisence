@@ -26,6 +26,9 @@ async fn main() {
 
     mprisence::logfile::init_daemon();
     if let Err(err) = mprisence::daemon::run_service().await {
+        // Write to service.log directly so stderr gets the message once for
+        // every RUST_LOG setting.
+        mprisence::logfile::record_service_error(&err.to_string());
         eprintln!("{err}");
         std::process::exit(1);
     }

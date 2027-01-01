@@ -142,7 +142,7 @@ pub fn not_shown_text(reason: Option<&str>) -> &'static str {
     not_shown_words(reason).map_or("It is not on Discord yet.", |(_, sentence)| sentence)
 }
 
-fn without_code(reason: &str) -> &str {
+pub(crate) fn without_code(reason: &str) -> &str {
     let Some(rest) = reason.trim().strip_prefix("code ") else {
         return reason.trim();
     };
