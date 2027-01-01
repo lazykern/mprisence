@@ -355,9 +355,9 @@ exit 0
         );
         let wrapper = format!("#!/bin/sh\nexec {escaped} mprisence \"$@\"\n");
         write_parented(&self.wrapper_path(), &wrapper);
-        let mut perms = fs::metadata(&self.wrapper_path()).unwrap().permissions();
+        let mut perms = fs::metadata(self.wrapper_path()).unwrap().permissions();
         perms.set_mode(0o755);
-        fs::set_permissions(&self.wrapper_path(), perms).unwrap();
+        fs::set_permissions(self.wrapper_path(), perms).unwrap();
         let manifest = serde_json::json!({
             "name": "mprisence.web.bridge",
             "path": self.wrapper_path().to_string_lossy(),
@@ -631,7 +631,10 @@ fn private_bus_runner() {
             assert!(!fixture.wrapper_path().exists());
             assert!(!fixture.firefox_manifest_path().exists());
             fixture.assert_kept_user_files();
-            assert_eq!(seen.lock().unwrap().as_slice(), &[fixture.appimage.clone()]);
+            assert_eq!(
+                seen.lock().unwrap().as_slice(),
+                std::slice::from_ref(&fixture.appimage)
+            );
             assert!(fixture.gio_log_text().is_empty());
             let sc = fixture.systemctl_log_text();
             assert!(sc.contains("disable mprisence.service"), "{sc}");
@@ -669,7 +672,10 @@ fn private_bus_runner() {
             assert!(!sc.contains("disable "), "{sc}");
             assert!(!sc.contains("stop "), "{sc}");
             assert!(foreign_daemon.0.try_wait().unwrap().is_none());
-            assert_eq!(seen.lock().unwrap().as_slice(), &[fixture.appimage.clone()]);
+            assert_eq!(
+                seen.lock().unwrap().as_slice(),
+                std::slice::from_ref(&fixture.appimage)
+            );
         }
         "cargo_beside_appimage" => {
             let cargo_bin = fixture.home.join(".cargo/bin");
@@ -699,7 +705,10 @@ fn private_bus_runner() {
             let sc = fixture.systemctl_log_text();
             assert!(!sc.contains("disable "), "{sc}");
             assert!(!sc.contains("stop "), "{sc}");
-            assert_eq!(seen.lock().unwrap().as_slice(), &[fixture.appimage.clone()]);
+            assert_eq!(
+                seen.lock().unwrap().as_slice(),
+                std::slice::from_ref(&fixture.appimage)
+            );
         }
         "second_appimage_beside_current" => {
             let other = fixture.home.join("Applications/other.AppImage");
@@ -726,7 +735,10 @@ fn private_bus_runner() {
             let sc = fixture.systemctl_log_text();
             assert!(!sc.contains("disable "), "{sc}");
             assert!(!sc.contains("stop "), "{sc}");
-            assert_eq!(seen.lock().unwrap().as_slice(), &[fixture.appimage.clone()]);
+            assert_eq!(
+                seen.lock().unwrap().as_slice(),
+                std::slice::from_ref(&fixture.appimage)
+            );
         }
         "portal_refuses_gio_works" => {
             let (seen, stop, handle) = spawn_mock_portal(0);
@@ -735,7 +747,10 @@ fn private_bus_runner() {
             handle.join().unwrap();
 
             assert_eq!(outcome, Outcome::Closed);
-            assert_eq!(seen.lock().unwrap().as_slice(), &[fixture.appimage.clone()]);
+            assert_eq!(
+                seen.lock().unwrap().as_slice(),
+                std::slice::from_ref(&fixture.appimage)
+            );
             let gio = fixture.gio_log_text();
             assert!(
                 gio.contains(&format!("trash {}", fixture.appimage.display())),
@@ -804,7 +819,10 @@ fn private_bus_runner() {
             assert_eq!(second, Outcome::Closed);
             assert!(!fixture.unit_path().exists());
             assert!(!fixture.autostart_path().exists());
-            assert_eq!(seen.lock().unwrap().as_slice(), &[fixture.appimage.clone()]);
+            assert_eq!(
+                seen.lock().unwrap().as_slice(),
+                std::slice::from_ref(&fixture.appimage)
+            );
         }
         other => panic!("unknown scenario {other}"),
     }
