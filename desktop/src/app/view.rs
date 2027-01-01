@@ -17,6 +17,7 @@ use crate::cover::CoverCache;
 use crate::model::{shorten_home, AppSnapshot, ServiceConnection, TrayStatus, UiAction};
 use crate::report::ReportSnapshot;
 use crate::theme::{self, Palette, SPACE_12, SPACE_4, SPACE_8};
+use crate::uninstall::Outcome as UninstallOutcome;
 
 pub const HEADING_ROW: f32 = 28.0;
 const WIDE_FROM: f32 = 820.0;
@@ -48,6 +49,16 @@ pub struct ProblemReportWindow {
     pub copied: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UninstallWindow {
+    pub path: String,
+    pub running: bool,
+    pub focus_cancel: bool,
+    pub reasons: Vec<String>,
+    pub nothing_deleted: bool,
+    pub trash_reason: Option<String>,
+}
+
 pub struct View {
     pub snapshot: AppSnapshot,
     pub selected_player: Option<String>,
@@ -58,6 +69,9 @@ pub struct View {
     pub players: PlayersPage,
     pub card: CardEditor,
     pub problem_report: Option<ProblemReportWindow>,
+    pub uninstall: Option<UninstallWindow>,
+    pub(crate) skip_close_guard: bool,
+    pub(crate) close_after_uninstall: bool,
     pub(super) asked: Option<Asked>,
     /// Where the last frame put the things that have to line up.
     pub layout: BTreeMap<String, Rect>,
@@ -109,6 +123,9 @@ impl View {
             players: PlayersPage::default(),
             card: CardEditor::default(),
             problem_report: None,
+            uninstall: None,
+            skip_close_guard: false,
+            close_after_uninstall: false,
             asked: None,
             layout: BTreeMap::new(),
         }
@@ -125,6 +142,68 @@ impl View {
     pub fn problem_report_ready(&mut self, text: String) {
         if let Some(report) = &mut self.problem_report {
             report.text = text;
+        }
+    }
+
+    pub fn open_uninstall(&mut self) {
+        let Some(path) = self.snapshot.appimage.as_ref() else {
+            return;
+        };
+        self.problem_report = None;
+        self.uninstall = Some(UninstallWindow {
+            path: shorten_home(&path.display().to_string()),
+            running: false,
+            focus_cancel: true,
+            reasons: Vec::new(),
+            nothing_deleted: false,
+            trash_reason: None,
+        });
+    }
+
+    pub fn begin_uninstall(&mut self) -> bool {
+        let Some(window) = self.uninstall.as_mut() else {
+            return false;
+        };
+        if window.running {
+            return false;
+        }
+        window.running = true;
+        window.focus_cancel = false;
+        window.reasons.clear();
+        window.nothing_deleted = false;
+        window.trash_reason = None;
+        true
+    }
+
+    pub fn uninstall_finished(&mut self, outcome: UninstallOutcome) {
+        match outcome {
+            UninstallOutcome::Closed => {
+                self.uninstall = None;
+                self.skip_close_guard = true;
+                self.close_after_uninstall = true;
+            }
+            UninstallOutcome::Failed {
+                reasons,
+                nothing_deleted,
+            } => {
+                if let Some(window) = self.uninstall.as_mut() {
+                    window.running = false;
+                    window.focus_cancel = true;
+                    window.reasons = reasons;
+                    window.nothing_deleted = nothing_deleted;
+                    window.trash_reason = None;
+                }
+            }
+            UninstallOutcome::TrashFailed { reason, path } => {
+                if let Some(window) = self.uninstall.as_mut() {
+                    window.running = false;
+                    window.focus_cancel = true;
+                    window.path = shorten_home(&path.display().to_string());
+                    window.reasons.clear();
+                    window.nothing_deleted = false;
+                    window.trash_reason = Some(reason);
+                }
+            }
         }
     }
 
@@ -163,7 +242,7 @@ impl View {
         let ctx = ui.ctx().clone();
         // An open menu takes Escape for itself.
         let menu_open = egui::Popup::is_any_open(&ctx);
-        let report_open = self.problem_report.is_some();
+        let modal_open = self.problem_report.is_some() || self.uninstall.is_some();
         let palette = theme::apply_theme(&ctx, self.snapshot.theme);
         // This ui was made before the theme was set, and its panels copy its style.
         ui.set_style(ctx.global_style());
@@ -200,7 +279,15 @@ impl View {
             self.players.mended();
         }
         self.request_preview(&mut actions);
-        self.guard_close(&ctx, &palette, &mut actions);
+        if self.skip_close_guard {
+            // The successful uninstall closes without saving drafts or restarting anything.
+        } else if self.uninstall.as_ref().is_some_and(|window| window.running) {
+            if ctx.input(|input| input.viewport().close_requested()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+        } else {
+            self.guard_close(&ctx, &palette, &mut actions);
+        }
         self.draw_notices(ui, edge, &palette, &mut actions);
 
         let status = self.tab == Tab::Status && !self.search.open;
@@ -273,8 +360,9 @@ impl View {
             });
 
         self.draw_problem_report(&ctx, &palette, &mut actions);
+        self.draw_uninstall(&ctx, &palette, &mut actions);
         self.open_asked(&mut actions);
-        if !menu_open && !report_open {
+        if !menu_open && !modal_open {
             self.close_search_on_escape(&ctx, &mut actions);
         }
         actions
@@ -337,6 +425,91 @@ impl View {
         }
         if close || modal.should_close() || ctx.input(|input| input.key_pressed(Key::Escape)) {
             self.problem_report = None;
+        }
+    }
+
+    fn draw_uninstall(&mut self, ctx: &Context, p: &Palette, actions: &mut Vec<UiAction>) {
+        let Some(window) = self.uninstall.as_ref() else {
+            return;
+        };
+        let path = window.path.clone();
+        let running = window.running;
+        let focus_cancel = window.focus_cancel;
+        let reasons = window.reasons.clone();
+        let nothing_deleted = window.nothing_deleted;
+        let trash_reason = window.trash_reason.clone();
+        let mut cancel = false;
+        let mut confirm = false;
+        let width = (ctx.content_rect().width() - 32.0).max(240.0);
+        let modal = egui::Modal::new(Id::unique("uninstall")).show(ctx, |ui| {
+            ui.set_max_width(width);
+            ui.spacing_mut().item_spacing = Vec2::new(SPACE_8, SPACE_4);
+            theme::heading(ui, "Uninstall mprisence?", p);
+            if let Some(reason) = &trash_reason {
+                ui.add(egui::Label::new("mprisence is turned off. Delete this file yourself:").wrap());
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&path)
+                            .font(egui::FontId::monospace(12.0))
+                            .color(p.ink),
+                    )
+                    .wrap(),
+                );
+                controls::error_line(ui, reason, p);
+            } else {
+                ui.add(
+                    egui::Label::new(
+                        "This stops mprisence and removes it from login, the app menu and your browser. It also moves this file to the trash:",
+                    )
+                    .wrap(),
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&path)
+                            .font(egui::FontId::monospace(12.0))
+                            .color(p.ink),
+                    )
+                    .wrap(),
+                );
+                ui.add(egui::Label::new("Your settings are kept.").wrap());
+                if let Some((first, rest)) = reasons.split_first() {
+                    controls::error_line(ui, &format!("Could not finish: {first}"), p);
+                    for reason in rest {
+                        controls::error_line(ui, reason, p);
+                    }
+                    if nothing_deleted {
+                        controls::hint(ui, "Nothing was deleted.", p);
+                    }
+                }
+            }
+            if running {
+                controls::hint(ui, "Uninstalling...", p);
+            }
+            ui.add_space(SPACE_8);
+            ui.horizontal_wrapped(|ui| {
+                let cancel_button = theme::action_button(ui, "Cancel", false, false, !running, p);
+                controls::named(ui, &cancel_button, "Cancel");
+                let uninstall_button =
+                    theme::action_button(ui, "Uninstall", false, false, !running, p);
+                controls::named(ui, &uninstall_button, "Uninstall");
+                if focus_cancel && !running {
+                    cancel_button.request_focus();
+                }
+                cancel = cancel_button.clicked();
+                confirm = uninstall_button.clicked();
+            });
+        });
+        if focus_cancel {
+            if let Some(window) = self.uninstall.as_mut() {
+                window.focus_cancel = false;
+            }
+        }
+        if confirm && !running {
+            actions.push(UiAction::Uninstall);
+        } else if !running
+            && (cancel || modal.should_close() || ctx.input(|input| input.key_pressed(Key::Escape)))
+        {
+            self.uninstall = None;
         }
     }
 
@@ -696,7 +869,7 @@ impl View {
                             self.forms.hit = Some(path);
                         }
                     } else {
-                        match settings::show(ui, &mut rows) {
+                        match settings::show(ui, &mut rows, self.uninstall.is_some()) {
                             Some(settings::Leads::Card(part)) => self.open_card(part, actions),
                             Some(settings::Leads::Every { website }) => {
                                 self.open_tab(Tab::Players, actions);

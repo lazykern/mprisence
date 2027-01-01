@@ -158,6 +158,47 @@ cargo install --path desktop   # the desktop app, optional
 > [!TIP]
 > The [desktop app](#6-desktop-app-optional) does the same from a window. Open it from your application menu and turn on "Show on Discord".
 
+### Uninstall
+
+For an AppImage, open **Settings**, go to **Help**, and press **Uninstall** beside **Uninstall mprisence**. Confirm the dialog. The app stops mprisence, removes its login, app menu and browser entries, and moves the AppImage to the trash. Your settings stay on disk.
+
+For every other install, turn off the tray icon in the app, then run:
+
+```bash
+mprisence autostart disable
+mprisence web uninstall
+```
+
+Remove the package with your package manager:
+
+```bash
+# Debian / Ubuntu
+sudo apt remove mprisence
+
+# Arch Linux / AUR
+yay -R mprisence
+# or: yay -R mprisence-bin
+yay -R mprisence-desktop
+# or: yay -R mprisence-desktop-bin
+
+# crates.io
+cargo uninstall mprisence
+cargo uninstall mprisence-desktop
+```
+
+For the prebuilt archive, delete the files you copied from it.
+
+If you want your settings gone too, delete these folders after uninstalling:
+
+- `~/.config/mprisence`
+- `~/.cache/mprisence/cover_art`
+- `~/.cache/mprisence-desktop/icons`
+- `~/.local/share/mprisence`
+- `~/.local/state/mprisence`
+- `~/.local/state/mprisence-desktop`
+
+These are the default paths. `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME` and `XDG_STATE_HOME` change their parent folders.
+
 ### 2. Start it
 
 ```bash

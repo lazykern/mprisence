@@ -79,6 +79,13 @@ pub struct UninstallReport {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppImageUninstallReport {
+    pub removed: Vec<PathBuf>,
+    pub wrapper_removed: Option<PathBuf>,
+    pub errors: Vec<String>,
+}
+
 pub fn wrapper_path() -> Option<PathBuf> {
     dirs::data_dir().map(|dir| dir.join("mprisence").join(WRAPPER_FILENAME))
 }
@@ -526,6 +533,142 @@ pub fn uninstall_blocking(browsers: &[String]) -> UninstallReport {
     report
 }
 
+pub fn uninstall_appimage_blocking() -> AppImageUninstallReport {
+    let Some(appimage) = crate::appimage::path() else {
+        return AppImageUninstallReport {
+            errors: vec!["not running from an AppImage".to_string()],
+            ..Default::default()
+        };
+    };
+    let targets = match manifest_targets() {
+        Ok(targets) => targets,
+        Err(error) => {
+            return AppImageUninstallReport {
+                errors: vec![error],
+                ..Default::default()
+            };
+        }
+    };
+    uninstall_appimage_at(targets, wrapper_path().as_deref(), &appimage)
+}
+
+fn uninstall_appimage_at(
+    targets: Vec<(String, PathBuf)>,
+    wrapper: Option<&Path>,
+    appimage: &Path,
+) -> AppImageUninstallReport {
+    let mut report = AppImageUninstallReport::default();
+    let Some(wrapper) = wrapper else {
+        report
+            .errors
+            .push("could not resolve the browser wrapper path".to_string());
+        return report;
+    };
+    if fs::symlink_metadata(wrapper).is_ok() && !appimage_wrapper_is_ours(wrapper, appimage) {
+        return report;
+    }
+
+    for (browser, dir) in &targets {
+        let path = dir.join(HOST_MANIFEST_FILENAME);
+        let content = match fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                report.errors.push(format!(
+                    "could not read the {browser} manifest {}: {error}",
+                    path.display()
+                ));
+                continue;
+            }
+        };
+        let manifest = match serde_json::from_str::<serde_json::Value>(&content) {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                report.errors.push(format!(
+                    "could not read the {browser} manifest {}: {error}",
+                    path.display()
+                ));
+                continue;
+            }
+        };
+        let Some(binary) = manifest.get("path").and_then(|path| path.as_str()) else {
+            continue;
+        };
+        if !same_path(Path::new(binary), wrapper) {
+            continue;
+        }
+        if fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.file_type().is_file()) {
+            continue;
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => report.removed.push(path),
+            Err(error) => report.errors.push(format!(
+                "could not remove the {browser} manifest {}: {error}",
+                path.display()
+            )),
+        }
+    }
+
+    if !appimage_wrapper_is_ours(wrapper, appimage) || manifest_uses_path(&targets, wrapper) {
+        return report;
+    }
+    match fs::remove_file(wrapper) {
+        Ok(()) => report.wrapper_removed = Some(wrapper.to_path_buf()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => report.errors.push(format!(
+            "could not remove the browser wrapper {}: {error}",
+            wrapper.display()
+        )),
+    }
+    report
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    left == right
+        || match (fs::canonicalize(left), fs::canonicalize(right)) {
+            (Ok(left), Ok(right)) => left == right,
+            _ => false,
+        }
+}
+
+fn appimage_wrapper_is_ours(wrapper: &Path, appimage: &Path) -> bool {
+    let Ok(metadata) = fs::symlink_metadata(wrapper) else {
+        return false;
+    };
+    if !metadata.file_type().is_file() {
+        return false;
+    }
+    let Ok(content) = fs::read_to_string(wrapper) else {
+        return false;
+    };
+    let Some(target) = parse_wrapper_target(&content) else {
+        return false;
+    };
+    same_path(&target, appimage)
+        || target
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("appimage"))
+}
+
+fn manifest_uses_path(targets: &[(String, PathBuf)], binary: &Path) -> bool {
+    targets.iter().any(|(_, dir)| {
+        let path = dir.join(HOST_MANIFEST_FILENAME);
+        let content = match fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(_) => return true,
+        };
+        let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&content) else {
+            return true;
+        };
+        manifest
+            .get("path")
+            .and_then(|path| path.as_str())
+            .is_some_and(|path| same_path(Path::new(path), binary))
+    })
+}
+
 pub async fn uninstall(browsers: Vec<String>) -> UninstallReport {
     uninstall_blocking(&browsers)
 }
@@ -731,6 +874,96 @@ mod tests {
         let results = install_targets(&[], &binary, targets);
         assert!(results[0].result.is_err());
         assert!(results[1].result.is_ok());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn appimage_uninstall_removes_only_our_manifests_and_wrapper() {
+        let dir = temp_dir("appimage-uninstall");
+        let appimage = dir.join("current.AppImage");
+        let wrapper = dir.join("wrapper");
+        fs::write(&appimage, b"appimage").unwrap();
+        fs::write(&wrapper, render_wrapper(&appimage).unwrap()).unwrap();
+        let ours = dir.join("ours");
+        let other = dir.join("other");
+        write_manifest("Firefox", &ours, &wrapper).unwrap();
+        write_manifest("Chromium", &other, Path::new("/usr/bin/mprisence")).unwrap();
+        let other_manifest = other.join(HOST_MANIFEST_FILENAME);
+        let targets = vec![
+            ("Firefox".to_string(), ours.clone()),
+            ("Chromium".to_string(), other.clone()),
+        ];
+
+        let report = uninstall_appimage_at(targets.clone(), Some(&wrapper), &appimage);
+        assert!(report.errors.is_empty());
+        assert_eq!(report.removed, vec![ours.join(HOST_MANIFEST_FILENAME)]);
+        assert_eq!(report.wrapper_removed, Some(wrapper.clone()));
+        assert!(!ours.join(HOST_MANIFEST_FILENAME).exists());
+        assert!(other_manifest.exists());
+        assert!(!wrapper.exists());
+
+        let second = uninstall_appimage_at(targets, Some(&wrapper), &appimage);
+        assert!(second.errors.is_empty());
+        assert!(second.removed.is_empty());
+        assert!(other_manifest.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn appimage_uninstall_leaves_a_foreign_wrapper_and_its_manifest() {
+        let dir = temp_dir("foreign-wrapper");
+        let appimage = dir.join("current.AppImage");
+        let wrapper = dir.join("wrapper");
+        let manifests = dir.join("manifests");
+        fs::write(&appimage, b"appimage").unwrap();
+        fs::write(&wrapper, "not our wrapper").unwrap();
+        write_manifest("Firefox", &manifests, &wrapper).unwrap();
+        let manifest = manifests.join(HOST_MANIFEST_FILENAME);
+        let targets = vec![("Firefox".to_string(), manifests)];
+
+        let report = uninstall_appimage_at(targets, Some(&wrapper), &appimage);
+        assert!(report.errors.is_empty());
+        assert!(report.removed.is_empty());
+        assert!(wrapper.exists());
+        assert!(manifest.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_missing_wrapper_path_is_an_error_and_preserves_manifests() {
+        let dir = temp_dir("missing-wrapper-path");
+        let appimage = dir.join("current.AppImage");
+        let manifests = dir.join("manifests");
+        let wrapper = dir.join("wrapper");
+        fs::write(&appimage, b"appimage").unwrap();
+        write_manifest("Firefox", &manifests, &wrapper).unwrap();
+        let manifest = manifests.join(HOST_MANIFEST_FILENAME);
+        let targets = vec![("Firefox".to_string(), manifests)];
+
+        let report = uninstall_appimage_at(targets, None, &appimage);
+        assert_eq!(
+            report.errors,
+            vec!["could not resolve the browser wrapper path".to_string()]
+        );
+        assert!(manifest.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_manifest_keeps_the_wrapper_and_reports_the_error() {
+        let dir = temp_dir("unreadable-manifest");
+        let appimage = dir.join("current.AppImage");
+        let wrapper = dir.join("wrapper");
+        let manifests = dir.join("manifests");
+        fs::write(&appimage, b"appimage").unwrap();
+        fs::write(&wrapper, render_wrapper(&appimage).unwrap()).unwrap();
+        fs::create_dir_all(&manifests).unwrap();
+        fs::write(manifests.join(HOST_MANIFEST_FILENAME), "not json").unwrap();
+        let targets = vec![("Firefox".to_string(), manifests)];
+
+        let report = uninstall_appimage_at(targets, Some(&wrapper), &appimage);
+        assert_eq!(report.errors.len(), 1);
+        assert!(wrapper.exists());
         fs::remove_dir_all(dir).unwrap();
     }
 }

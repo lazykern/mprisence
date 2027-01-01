@@ -15,6 +15,7 @@ use mprisence_desktop::model::{
     AppSnapshot, BrokenConfig, ServiceConnection, ServiceState, UiAction,
 };
 use mprisence_desktop::store::{key, read_file, Change, Settings};
+use mprisence_desktop::uninstall::Outcome as UninstallOutcome;
 use serde_json::json;
 
 fn settings_from(text: &str) -> Settings {
@@ -994,4 +995,107 @@ fn the_app_menu_row_shows_the_failure_reason() {
     harness.get_by_label(
         "Could not change the app menu: another menu entry with this name already exists",
     );
+}
+
+fn appimage_snapshot() -> AppSnapshot {
+    let mut snap = snapshot("");
+    snap.appimage = Some(
+        std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| "/tmp".into())
+            .join("Apps/mprisence.AppImage"),
+    );
+    snap
+}
+
+#[test]
+fn the_uninstall_row_is_only_present_for_an_appimage() {
+    let (harness, _) = page(snapshot(""), Tab::Settings);
+    assert!(harness.query_by_label("Uninstall mprisence").is_none());
+    let (mut harness, actions) = page(appimage_snapshot(), Tab::Settings);
+    harness.get_by_label("Uninstall mprisence");
+    click(&mut harness, Role::Button, "Uninstall");
+    assert!(actions.borrow().contains(&UiAction::OpenUninstall));
+}
+
+#[test]
+fn uninstall_cancel_and_escape_change_nothing() {
+    let (mut harness, actions) = page(appimage_snapshot(), Tab::Settings);
+    harness.state_mut().open_uninstall();
+    harness.run();
+    harness.get_by_label("Uninstall mprisence?");
+    harness.get_by_label("Your settings are kept.");
+    harness.get_by_label("~/Apps/mprisence.AppImage");
+    assert!(harness
+        .get_by_role_and_label(Role::Button, "Cancel")
+        .is_focused());
+    click(&mut harness, Role::Button, "Cancel");
+    assert!(harness.state().uninstall.is_none());
+    assert!(!actions.borrow().contains(&UiAction::Uninstall));
+
+    harness.state_mut().open_uninstall();
+    harness.run();
+    harness.key_press(Key::Escape);
+    harness.run();
+    assert!(harness.state().uninstall.is_none());
+    assert!(!actions.borrow().contains(&UiAction::Uninstall));
+}
+
+#[test]
+fn uninstall_enter_requires_the_uninstall_button_focus() {
+    let (mut harness, actions) = page(appimage_snapshot(), Tab::Settings);
+    harness.state_mut().open_uninstall();
+    harness.run();
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert!(!actions.borrow().contains(&UiAction::Uninstall));
+
+    harness.state_mut().open_uninstall();
+    harness.run();
+    harness
+        .get_by_role_and_label(Role::Button, "Uninstall")
+        .focus();
+    harness.run();
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert!(actions.borrow().contains(&UiAction::Uninstall));
+}
+
+#[test]
+fn uninstall_failures_are_visible_and_can_be_retried() {
+    let (mut harness, _) = page(appimage_snapshot(), Tab::Settings);
+    harness.state_mut().open_uninstall();
+    harness
+        .state_mut()
+        .uninstall_finished(UninstallOutcome::Failed {
+            reasons: vec!["first failed".into(), "second failed".into()],
+            nothing_deleted: true,
+        });
+    harness.run();
+    harness.get_by_label("Could not finish: first failed");
+    harness.get_by_label("second failed");
+    harness.get_by_label("Nothing was deleted.");
+    assert!(harness.state_mut().begin_uninstall());
+
+    harness
+        .state_mut()
+        .uninstall_finished(UninstallOutcome::TrashFailed {
+            reason: "gio refused".into(),
+            path: std::path::PathBuf::from("/tmp/mprisence.AppImage"),
+        });
+    harness.run();
+    harness.get_by_label("mprisence is turned off. Delete this file yourself:");
+    harness.get_by_label("/tmp/mprisence.AppImage");
+    harness.get_by_label("gio refused");
+}
+
+#[test]
+fn a_successful_uninstall_closes_the_dialog() {
+    let (mut harness, _) = page(appimage_snapshot(), Tab::Settings);
+    harness.state_mut().open_uninstall();
+    harness
+        .state_mut()
+        .uninstall_finished(UninstallOutcome::Closed);
+    harness.run();
+    assert!(harness.state().uninstall.is_none());
 }

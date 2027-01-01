@@ -237,6 +237,10 @@ pub fn remove() -> Result<(), String> {
     remove_at(&paths()?, true, true).map(|_| ())
 }
 
+pub fn remove_if_managed() -> Result<bool, String> {
+    remove_at(&paths()?, false, true)
+}
+
 fn entry_value<'a>(content: &'a str, key: &str) -> Option<&'a str> {
     content.lines().find_map(|line| {
         let (candidate, value) = line.split_once('=')?;

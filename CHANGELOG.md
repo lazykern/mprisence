@@ -9,6 +9,7 @@
 - Add a local problem report with private values removed.
 - Allow the AppImage to run the `mprisence` command with arguments.
 - Add an AppImage app-menu button in Settings.
+- Add an AppImage uninstall button in Settings.
 
 ## [1.12.1] - 2026-12-31
 

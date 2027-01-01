@@ -411,7 +411,18 @@ pub fn start() -> Result<String, String> {
 }
 
 pub fn stop() -> Result<String, String> {
+    stop_inner(false)
+}
+
+pub fn stop_for_uninstall() -> Result<String, String> {
+    stop_inner(true)
+}
+
+fn stop_inner(protect_foreign_unit: bool) -> Result<String, String> {
     let st = autostart::status();
+    if protect_foreign_unit && st.systemd.active == Some(true) && !st.systemd.managed {
+        return Ok("mprisence is managed by a unit this AppImage did not write".to_string());
+    }
     let use_systemd = st.systemd.available && st.systemd.active == Some(true);
     let mut stopped_any = false;
 

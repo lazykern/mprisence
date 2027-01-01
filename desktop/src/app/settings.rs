@@ -117,7 +117,7 @@ fn browser_presentation(snapshot: &AppSnapshot) -> BrowserPresentation {
     }
 }
 
-pub fn show(ui: &mut Ui, rows: &mut Rows) -> Option<Leads> {
+pub fn show(ui: &mut Ui, rows: &mut Rows, uninstall_open: bool) -> Option<Leads> {
     let mut leads = None;
     ui.set_max_width(ui.available_width().min(WIDTH));
     ui.spacing_mut().item_spacing = egui::Vec2::new(SPACE_8, SPACE_4);
@@ -250,5 +250,12 @@ pub fn show(ui: &mut Ui, rows: &mut Rows) -> Option<Leads> {
             rows.actions.push(UiAction::MakeProblemReport);
         }
     });
+    if rows.snapshot.appimage.is_some() && !uninstall_open {
+        labelled(ui, "Uninstall mprisence", |ui| {
+            if controls::button(ui, "Uninstall", "Uninstall", true, &p) {
+                rows.actions.push(UiAction::OpenUninstall);
+            }
+        });
+    }
     leads
 }

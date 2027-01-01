@@ -40,6 +40,9 @@ fn tray_note_marker() -> Option<PathBuf> {
 /// Nothing announces an older mprisence that starts while this says Off, so the
 /// app asks again when the person looks.
 fn look_again(view: &View, backend: &BackendClient) {
+    if view.skip_close_guard {
+        return;
+    }
     if view.snapshot.connection == ServiceConnection::Stopped {
         backend.send(BackendCommand::Refresh);
     }
@@ -82,6 +85,7 @@ impl DesktopApp {
         let mut snapshot = AppSnapshot {
             status_message: message,
             tray_note_closed: tray_note_marker().is_some_and(|p| p.exists()),
+            appimage: mprisence::appimage::path(),
             ..Default::default()
         };
         snapshot.theme = Connection::new_session()
@@ -245,6 +249,9 @@ impl DesktopApp {
                 BackendEvent::ProblemReport(text) => {
                     self.view.problem_report_ready(text);
                 }
+                BackendEvent::UninstallFinished(outcome) => {
+                    self.view.uninstall_finished(outcome);
+                }
                 BackendEvent::Card(reply) => self.view.card.reply(reply),
                 BackendEvent::Players(reply) => {
                     if let players::Reply::Picture { url, result } = &reply {
@@ -262,6 +269,9 @@ impl DesktopApp {
     }
 
     fn handle_actions(&mut self, actions: Vec<UiAction>) {
+        if self.view.skip_close_guard {
+            return;
+        }
         for action in actions {
             match action {
                 UiAction::TogglePower(start) => {
@@ -356,6 +366,14 @@ impl DesktopApp {
                         crate::report::ISSUES_URL.to_string(),
                     ));
                 }
+                UiAction::OpenUninstall => {
+                    self.view.open_uninstall();
+                }
+                UiAction::Uninstall => {
+                    if self.view.begin_uninstall() {
+                        self.backend.send(BackendCommand::Uninstall);
+                    }
+                }
                 UiAction::Players(request) => {
                     self.backend.send(BackendCommand::Players(request));
                 }
@@ -373,6 +391,10 @@ impl eframe::App for DesktopApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.drain_events();
+        if self.view.close_after_uninstall {
+            self.view.close_after_uninstall = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         let now = Instant::now();
         let actions = self.view.show(ui, now);
         self.handle_actions(actions);

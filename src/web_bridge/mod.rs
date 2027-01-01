@@ -7,8 +7,9 @@ mod setup;
 pub use setup::{
     check_manifest_target, doctor, install, install_blocking, manifest_binary, manifest_targets,
     parse_wrapper_target, render_wrapper, repair_appimage_wrapper, status, uninstall,
-    uninstall_blocking, wrapper_path, BridgeState, BridgeStatus, BrowserStatus, DoctorReport,
-    InstallReport, InstallResult, UninstallReport,
+    uninstall_appimage_blocking, uninstall_blocking, wrapper_path, AppImageUninstallReport,
+    BridgeState, BridgeStatus, BrowserStatus, DoctorReport, InstallReport, InstallResult,
+    UninstallReport,
 };
 
 use active_source::SourceRegistry;

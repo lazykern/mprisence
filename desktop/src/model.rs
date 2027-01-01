@@ -1,7 +1,7 @@
 use mprisence::appmenu::Status as AppMenuStatus;
 use mprisence::config::load_config_from_file;
 use mprisence::web_bridge::BridgeStatus;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::store::{Change, Settings};
@@ -377,6 +377,7 @@ pub struct AppSnapshot {
     pub bridge: Option<BridgeStatus>,
     pub bridge_setup_error: Option<String>,
     pub app_menu: Option<AppMenuStatus>,
+    pub appimage: Option<PathBuf>,
 }
 
 impl Default for AppSnapshot {
@@ -406,6 +407,7 @@ impl Default for AppSnapshot {
             bridge: None,
             bridge_setup_error: None,
             app_menu: None,
+            appimage: None,
         }
     }
 }
@@ -560,6 +562,8 @@ pub enum UiAction {
     SetAppMenu(bool),
     MakeProblemReport,
     OpenGitHubIssue,
+    OpenUninstall,
+    Uninstall,
     Players(crate::app::players::Action),
     Card(crate::app::card::Action),
 }

@@ -41,6 +41,12 @@ pub struct Status {
     pub desktop: BackendStatus,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UpdateReport {
+    pub removed: bool,
+    pub errors: Vec<String>,
+}
+
 impl Status {
     pub fn enabled(&self) -> bool {
         self.systemd.enabled || self.desktop.enabled
@@ -128,6 +134,171 @@ pub fn disable(login_only: bool) -> Result<Status, Error> {
     } else {
         Err(autostart_error(failures.join("; ")))
     }
+}
+
+pub fn disable_managed_for_uninstall() -> UpdateReport {
+    let before = status();
+    let mut report = UpdateReport::default();
+
+    if before.systemd.available
+        && before.systemd.managed
+        && (before.systemd.installed || before.systemd.active == Some(true))
+    {
+        if let Err(error) = disable_systemd(true) {
+            report.errors.push(error.to_string());
+        }
+    }
+
+    let user_path = desktop_user_path();
+    if before.desktop.installed
+        && before.desktop.managed
+        && before.desktop.path.as_ref() == Some(&user_path)
+    {
+        if let Err(error) = disable_desktop_for_uninstall(&user_path) {
+            report.errors.push(error.to_string());
+        }
+    }
+
+    report
+}
+
+pub fn remove_appimage_entries_for_uninstall() -> UpdateReport {
+    let current = crate::appimage::path();
+    remove_appimage_entries_at(
+        &systemd_user_path(),
+        &desktop_user_path(),
+        current.as_deref(),
+        || checked_systemctl(&["daemon-reload"]).map_err(|error| error.to_string()),
+    )
+}
+
+fn remove_appimage_entries_at(
+    unit_path: &Path,
+    desktop_path: &Path,
+    current_appimage: Option<&Path>,
+    mut reload: impl FnMut() -> Result<(), String>,
+) -> UpdateReport {
+    let mut report = UpdateReport::default();
+    let unit_content = fs::read_to_string(unit_path).ok();
+    let unit_removed = match remove_managed_appimage_file(unit_path, "ExecStart", current_appimage)
+    {
+        Ok(removed) => removed,
+        Err(error) => {
+            report.errors.push(error);
+            false
+        }
+    };
+    let desktop_removed = match remove_managed_appimage_file(desktop_path, "Exec", current_appimage)
+    {
+        Ok(removed) => removed,
+        Err(error) => {
+            report.errors.push(error);
+            false
+        }
+    };
+    let mut unit_restored = false;
+
+    if unit_removed {
+        if let Err(error) = reload() {
+            report.errors.push(error);
+            if let Some(content) = unit_content {
+                match write_atomic(unit_path, &content) {
+                    Ok(()) => unit_restored = true,
+                    Err(error) => report.errors.push(format!(
+                        "could not restore {}: {error}",
+                        unit_path.display()
+                    )),
+                }
+            }
+        }
+    }
+    report.removed = (unit_removed && !unit_restored) || desktop_removed;
+    report
+}
+
+fn remove_managed_appimage_file(
+    path: &Path,
+    exec_key: &str,
+    current_appimage: Option<&Path>,
+) -> Result<bool, String> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(format!("could not read {}: {error}", path.display())),
+    };
+    if !metadata.file_type().is_file() {
+        return Ok(false);
+    }
+    let content = fs::read_to_string(path)
+        .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+    if !content.contains(MANAGED_MARKER)
+        || !entry_points_at_appimage(&content, exec_key, current_appimage)
+    {
+        return Ok(false);
+    }
+    fs::remove_file(path)
+        .map_err(|error| format!("could not remove {}: {error}", path.display()))?;
+    Ok(true)
+}
+
+fn entry_points_at_appimage(
+    content: &str,
+    exec_key: &str,
+    current_appimage: Option<&Path>,
+) -> bool {
+    let Some(value) = content.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        (key.trim() == exec_key).then_some(value)
+    }) else {
+        return false;
+    };
+    let Some(executable) = first_exec_word(value) else {
+        return false;
+    };
+    let executable = executable.replace("%%", "%");
+    let path = PathBuf::from(&executable);
+    if current_appimage.is_some_and(|current| same_file(&path, current)) {
+        return true;
+    }
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("appimage"))
+}
+
+fn first_exec_word(value: &str) -> Option<String> {
+    let mut chars = value.trim_start().chars();
+    let first = chars.next()?;
+    let quote = (first == '"' || first == '\'').then_some(first);
+    let mut word = String::new();
+    let mut escaped = false;
+    if quote.is_none() {
+        if first == '\\' {
+            escaped = true;
+        } else {
+            word.push(first);
+        }
+    }
+    for character in chars {
+        if escaped {
+            word.push(character);
+            escaped = false;
+        } else if character == '\\' {
+            escaped = true;
+        } else if quote == Some(character) || (quote.is_none() && character.is_whitespace()) {
+            break;
+        } else {
+            word.push(character);
+        }
+    }
+    Some(word)
+}
+
+fn same_file(left: &Path, right: &Path) -> bool {
+    left == right
+        || match (fs::canonicalize(left), fs::canonicalize(right)) {
+            (Ok(left), Ok(right)) => left == right,
+            _ => false,
+        }
 }
 
 pub fn restart() -> Result<Status, Error> {
@@ -384,6 +555,11 @@ fn enable_desktop(login_only: bool) -> Result<(), Error> {
             .spawn()?;
     }
     Ok(())
+}
+
+fn disable_desktop_for_uninstall(path: &Path) -> Result<(), Error> {
+    let content = fs::read_to_string(path)?;
+    write_atomic(path, &set_desktop_hidden(&content, true))
 }
 
 fn disable_desktop(current: &BackendStatus) -> Result<(), Error> {
@@ -730,5 +906,108 @@ mod tests {
             "Exec=\"/home/My Apps/mprisence %%1 \\\\$HOME \\\\\"q\\\\\".AppImage\" mprisenced"
         ));
         assert!(!entry.contains("/tmp/.mount_"));
+    }
+
+    fn scratch_dir(label: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = env::temp_dir().join(format!(
+            "mprisence-autostart-uninstall-{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn uninstall_removes_only_managed_appimage_entries() {
+        let root = scratch_dir("owned");
+        let current = root.join("mprisence");
+        fs::write(&current, b"appimage").unwrap();
+        let unit = root.join("mprisence.service");
+        let desktop = root.join("mprisence.desktop");
+        fs::write(
+            &unit,
+            render_systemd_unit_with_args(&current, &["mprisenced"], true).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            &desktop,
+            render_desktop_entry_with_args(&current, &["mprisenced"]).unwrap(),
+        )
+        .unwrap();
+        let mut reloads = 0;
+        let report = remove_appimage_entries_at(&unit, &desktop, Some(&current), || {
+            reloads += 1;
+            Ok(())
+        });
+        assert!(report.removed);
+        assert!(report.errors.is_empty());
+        assert_eq!(reloads, 1);
+        assert!(!unit.exists());
+        assert!(!desktop.exists());
+
+        let foreign_unit = root.join("foreign.service");
+        let foreign_desktop = root.join("foreign.desktop");
+        let normal_unit = root.join("normal.service");
+        fs::write(&foreign_unit, "[Service]\nExecStart=/usr/bin/mprisenced\n").unwrap();
+        fs::write(
+            &foreign_desktop,
+            "[Desktop Entry]\nExec=/usr/bin/mprisenced\n",
+        )
+        .unwrap();
+        fs::write(
+            &normal_unit,
+            render_systemd_unit(Path::new("/usr/bin/mprisenced")).unwrap(),
+        )
+        .unwrap();
+        let report =
+            remove_appimage_entries_at(&foreign_unit, &foreign_desktop, Some(&current), || {
+                panic!("a foreign unit must not reload systemd")
+            });
+        assert!(!report.removed);
+        assert!(foreign_unit.exists());
+        assert!(foreign_desktop.exists());
+        let report = remove_appimage_entries_at(
+            &normal_unit,
+            &root.join("missing.desktop"),
+            Some(&current),
+            || panic!("a non-AppImage unit must not reload systemd"),
+        );
+        assert!(!report.removed);
+        assert!(normal_unit.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn uninstall_restores_the_unit_after_a_reload_failure_and_retries() {
+        let root = scratch_dir("reload");
+        let current = root.join("current.AppImage");
+        fs::write(&current, b"appimage").unwrap();
+        let unit = root.join("mprisence.service");
+        let desktop = root.join("mprisence.desktop");
+        let entry = render_desktop_entry_with_args(&current, &["mprisenced"]).unwrap();
+        fs::write(&desktop, &entry).unwrap();
+        disable_desktop_for_uninstall(&desktop).unwrap();
+        let disabled = fs::read_to_string(&desktop).unwrap();
+        assert!(disabled.contains("Hidden=true"));
+        assert!(disabled.contains("Exec="));
+        let unit_content = render_systemd_unit_with_args(&current, &["mprisenced"], true).unwrap();
+        fs::write(&unit, &unit_content).unwrap();
+        let report = remove_appimage_entries_at(&unit, &desktop, Some(&current), || {
+            Err("reload failed".to_string())
+        });
+        assert!(report.removed);
+        assert_eq!(report.errors, vec!["reload failed"]);
+        assert_eq!(fs::read_to_string(&unit).unwrap(), unit_content);
+        assert!(!desktop.exists());
+
+        let report = remove_appimage_entries_at(&unit, &desktop, Some(&current), || Ok(()));
+        assert!(report.removed);
+        assert!(report.errors.is_empty());
+        assert!(!unit.exists());
+        assert!(!desktop.exists());
+        fs::remove_dir_all(root).unwrap();
     }
 }

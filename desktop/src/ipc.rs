@@ -483,6 +483,7 @@ pub enum BackendEvent {
         result: Result<(), String>,
         status: Option<appmenu::Status>,
     },
+    UninstallFinished(crate::uninstall::Outcome),
     ProblemReport(String),
     Card(card::Reply),
     Error(String),
@@ -518,6 +519,7 @@ pub enum BackendCommand {
     RepairAppMenu,
     SetAppMenu(bool),
     MakeProblemReport(ReportSnapshot),
+    Uninstall,
     SetLogin(bool),
     SetTray(bool),
     Card(card::Action),
@@ -540,6 +542,7 @@ fn merge_refreshes(queued: Vec<BackendCommand>) -> (Vec<BackendCommand>, bool) {
             | BackendCommand::RepairAppMenu
             | BackendCommand::SetAppMenu(_)
             | BackendCommand::MakeProblemReport(_)
+            | BackendCommand::Uninstall
             | BackendCommand::Card(_) => false,
             BackendCommand::Players(request) => request.writes(),
             _ => true,
@@ -598,6 +601,7 @@ struct Worker {
     /// What the file looked like at the last read without a service.
     stamp: Option<(SystemTime, u64)>,
     discord_closed: Arc<AtomicBool>,
+    uninstalling: bool,
 }
 
 impl Worker {
@@ -649,6 +653,9 @@ impl Worker {
     }
 
     fn run(&mut self, command: BackendCommand) {
+        if self.uninstalling && !matches!(&command, BackendCommand::Uninstall) {
+            return;
+        }
         let no_bus = || "Session D-Bus is unavailable.".to_string();
         match command {
             BackendCommand::Refresh => {}
@@ -768,6 +775,18 @@ impl Worker {
                 let data = crate::report::collect(snapshot);
                 self.send(BackendEvent::ProblemReport(crate::report::render(&data)));
             }
+            BackendCommand::Uninstall => {
+                self.uninstalling = true;
+                let outcome = crate::uninstall::run(self.conn.as_ref());
+                let closed = outcome.closes_app();
+                self.send(BackendEvent::UninstallFinished(outcome));
+                if !closed {
+                    self.uninstalling = false;
+                    self.send_startup(None);
+                    self.send(BackendEvent::BridgeStatus(web_bridge::status()));
+                    self.send(BackendEvent::AppMenuStatus(appmenu::status()));
+                }
+            }
             BackendCommand::Card(action) => {
                 self.send(BackendEvent::Card(card::run(self.conn.as_ref(), action)));
             }
@@ -813,6 +832,7 @@ impl BackendClient {
                     undo: None,
                     stamp: None,
                     discord_closed,
+                    uninstalling: false,
                 };
                 let mut retry_in = worker.refresh();
                 loop {
@@ -834,7 +854,7 @@ impl BackendClient {
                     for command in commands {
                         worker.run(command);
                     }
-                    if refresh {
+                    if refresh && !worker.uninstalling {
                         retry_in = worker.refresh();
                     }
                 }
