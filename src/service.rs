@@ -201,13 +201,23 @@ impl Ours {
     }
 }
 
+fn is_appimage_exe(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 11];
+    file.read_exact(&mut header).is_ok() && &header[8..11] == b"AI\x02"
+}
+
 /// `process` is a `/proc/PID` folder. Anything that cannot be read is not a match.
 fn is_old_daemon(process: &Path, ours: &Ours) -> bool {
     let matches = || -> Option<bool> {
         let cmdline = fs::read(process.join("cmdline")).ok()?;
         // Only the service runs without arguments.
         let argv0 = cmdline.strip_suffix(b"\0").filter(|a| !a.contains(&0))?;
-        let exe = fs::read_link(process.join("exe")).ok()?;
+        let exe_link = process.join("exe");
+        let exe = fs::read_link(&exe_link).ok()?;
         let exe = exe.as_os_str().as_bytes();
         let exe = Path::new(OsStr::from_bytes(
             exe.strip_suffix(b" (deleted)").unwrap_or(exe),
@@ -215,7 +225,7 @@ fn is_old_daemon(process: &Path, ours: &Ours) -> bool {
         let exe_name = exe.file_name()?;
         let named = exe_name == OLD_DAEMON_NAME
             || Path::new(OsStr::from_bytes(argv0)).file_name()? == OLD_DAEMON_NAME;
-        if !named || exe_name == DAEMON_NAME {
+        if !named || exe_name == DAEMON_NAME || is_appimage_exe(&exe_link) {
             return Some(false);
         }
         let environ = fs::read(process.join("environ")).ok()?;
@@ -689,6 +699,22 @@ mod old_daemon_tests {
         let mut other = ours();
         other.pid_namespace = "pid:[2]".into();
         assert!(!is_old_daemon(&process.0, &other));
+    }
+
+    #[test]
+    fn an_appimage_named_mprisence_is_not_the_old_service() {
+        let dir = env::temp_dir().join(format!("mprisence-appimage-old-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let appimage = dir.join("mprisence");
+        fs::write(&appimage, b"\x7fELF\x02\x01\x01\x00AI\x02\x00\x00").unwrap();
+        assert!(!Process::new(appimage.to_str().unwrap(), "mprisence\0", BUS).matches());
+
+        let plain = dir.join("plain/mprisence");
+        fs::create_dir_all(plain.parent().unwrap()).unwrap();
+        fs::write(&plain, b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00").unwrap();
+        assert!(Process::new(plain.to_str().unwrap(), "mprisence\0", BUS).matches());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
