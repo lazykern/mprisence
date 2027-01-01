@@ -196,7 +196,7 @@ Content logs:
 Native host log:
 
 ```bash
-tail -f /tmp/bridge-stderr.log
+tail -f ~/.local/state/mprisence/bridge.log
 ```
 
 Check bridge player:

@@ -442,7 +442,7 @@ Reloading the extension kills content scripts on existing tabs. Refresh media ta
 
 ```bash
 playerctl -l | grep mprisence_web
-tail -f /tmp/bridge-stderr.log
+tail -f ~/.local/state/mprisence/bridge.log
 ```
 
 For full detail: [`extension/README.md`](./extension/README.md)
@@ -557,7 +557,7 @@ Useful checks:
 playerctl -l
 playerctl -l | grep mprisence_web
 ./target/release/mprisence web doctor
-tail -f /tmp/bridge-stderr.log
+tail -f ~/.local/state/mprisence/bridge.log
 ```
 
 ### Tray icon missing

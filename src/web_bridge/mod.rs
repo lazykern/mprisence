@@ -31,19 +31,8 @@ const WRAPPER_FILENAME: &str = "mprisence-web-host";
 const WRAPPER_HEADER: &str = "#!/bin/sh\n";
 const WRAPPER_PREFIX: &str = "exec ";
 const WRAPPER_SUFFIX: &str = " mprisence \"$@\"\n";
-const BRIDGE_LOG_PATH: &str = "/tmp/bridge-stderr.log";
-
 pub fn init_host_logging() {
-    let _ = std::fs::create_dir_all("/tmp");
-    let log_file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(BRIDGE_LOG_PATH)
-        .expect("open bridge log file");
-
-    let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("debug"))
-        .target(env_logger::Target::Pipe(Box::new(log_file)))
-        .try_init();
+    crate::logfile::init_bridge();
 }
 
 pub fn looks_like_native_host_invocation(args: &[String]) -> bool {
@@ -96,7 +85,7 @@ async fn run_host_inner() {
                                 handle_extension_message(ext_msg, &mut registry,
                                     &mut players, &mut stdout(), &cmd_tx).await;
                             }
-                            Err(e) => warn!("Failed to parse: {e}"),
+                            Err(_) => warn!("Failed to parse a browser message"),
                         }
                     }
                     Ok(None) => { info!("Browser disconnected (EOF)"); break; }
@@ -230,7 +219,7 @@ async fn handle_extension_message(
                     }
                 }
                 None => {
-                    warn!("No MPRIS player for {source_id} (ensure_player returned None)");
+                    warn!("No MPRIS player could be created");
                 }
             }
         }

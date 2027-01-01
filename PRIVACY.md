@@ -89,7 +89,9 @@ This is the **only** data the extension ever transmits. No cookies, no history, 
 
 ## Data storage
 
-Data is processed in real-time and is not persistently stored by the Extension or the native messaging host.
+Data is processed in real-time and is not persistently stored by the Extension or the native messaging host. Song data is not stored.
+
+Warnings and errors are written to a local log file in `~/.local/state/mprisence` (or `$XDG_STATE_HOME/mprisence`). The file has a size limit and is never sent anywhere.
 
 ## Data sharing
 

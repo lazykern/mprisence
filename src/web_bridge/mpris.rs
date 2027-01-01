@@ -183,10 +183,8 @@ impl PlayerManager {
                                 .publisher,
                         )
                     }
-                    Err(e) => {
-                        warn!(
-                            "Failed to create MPRIS player for {source_id} (suffix={suffix}): {e}"
-                        );
+                    Err(_) => {
+                        warn!("Failed to create MPRIS player");
                         None
                     }
                 }

@@ -9,6 +9,7 @@ mod dbus_io;
 pub mod discord;
 pub mod error;
 pub mod image_check;
+pub mod logfile;
 pub mod metadata;
 pub mod pattern_test;
 pub mod player;

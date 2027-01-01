@@ -24,7 +24,7 @@ async fn main() {
         }
     }
 
-    env_logger::init();
+    mprisence::logfile::init_daemon();
     if let Err(err) = mprisence::daemon::run_service().await {
         eprintln!("{err}");
         std::process::exit(1);
