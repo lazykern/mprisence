@@ -256,7 +256,7 @@ pub fn remove() -> Result<(), String> {
 
 pub fn remove_if_managed() -> Result<bool, String> {
     let paths = paths()?;
-    if !entry_targets_our_appimage(&paths) {
+    if !entry_targets_our_appimage(&paths)? {
         return Ok(false);
     }
     remove_at(&paths, false, true)
@@ -264,12 +264,12 @@ pub fn remove_if_managed() -> Result<bool, String> {
 
 /// The menu entry names this AppImage or a file that is gone, so Uninstall
 /// may remove it. Entries pointing at another existing program stay.
-fn entry_targets_our_appimage(paths: &Paths) -> bool {
-    let Ok(Entry::File(content)) = read_entry(&paths.desktop()) else {
-        return false;
+fn entry_targets_our_appimage(paths: &Paths) -> Result<bool, String> {
+    let Entry::File(content) = read_entry(&paths.desktop())? else {
+        return Ok(false);
     };
     if !managed(&content) {
-        return false;
+        return Ok(false);
     }
     let program = entry_value(&content, "TryExec")
         .map(unescape_desktop_string)
@@ -281,9 +281,12 @@ fn entry_targets_our_appimage(paths: &Paths) -> bool {
             })
         });
     let Some(program) = program else {
-        return false;
+        return Ok(false);
     };
-    autostart::entry_file_is_ours(Path::new(&program), Some(&paths.appimage))
+    Ok(autostart::entry_file_is_ours(
+        Path::new(&program),
+        Some(&paths.appimage),
+    ))
 }
 
 fn entry_value<'a>(content: &'a str, key: &str) -> Option<&'a str> {
@@ -460,6 +463,28 @@ mod tests {
         assert_eq!(add_at(&paths, false), Err(FOREIGN_ENTRY.to_string()));
         assert!(target.exists());
         assert!(paths.desktop().exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_entry_returns_an_error() {
+        let root = scratch_dir("unreadable");
+        let appimage = root.join("current.AppImage");
+        fs::write(&appimage, b"appimage").unwrap();
+        let paths = paths(&root, &appimage);
+        fs::create_dir_all(paths.desktop().parent().unwrap()).unwrap();
+        fs::write(paths.desktop(), b"not readable").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(paths.desktop()).unwrap().permissions();
+        perms.set_mode(0o000);
+        fs::set_permissions(paths.desktop(), perms).unwrap();
+        let result = entry_targets_our_appimage(&paths);
+        let mut restore = fs::metadata(paths.desktop()).unwrap().permissions();
+        restore.set_mode(0o644);
+        fs::set_permissions(paths.desktop(), restore).unwrap();
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(result.is_err());
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
