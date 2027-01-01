@@ -38,6 +38,17 @@ pub enum ClientError {
 }
 
 impl ClientError {
+    pub fn safe_reason(&self) -> String {
+        match self {
+            Self::DBus(error) => {
+                format!("D-Bus error ({})", error.name().unwrap_or("unknown name"))
+            }
+            Self::Message(_) => "invalid D-Bus message".to_string(),
+            Self::PlaybackStatus(_) => "invalid playback status".to_string(),
+            Self::Stalled => "the player is not answering".to_string(),
+        }
+    }
+
     pub fn name(&self) -> Option<&str> {
         match self {
             Self::DBus(error) => error.name(),

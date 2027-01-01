@@ -212,9 +212,10 @@ fn warn_if_invalid_icon(icon: &str, player_identity: &str) {
     }
     drop(set);
     warn!(
-        "Player icon for {} may not display in Discord ({}): {}",
-        player_identity, reason, icon
+        "Player icon for {} may not display in Discord ({})",
+        player_identity, reason
     );
+    debug!("Player icon {icon} may not display in Discord: {reason}");
 }
 
 /// Why a player has no activity, for the causes that outlast a moment.
@@ -978,7 +979,8 @@ impl Presence {
                 }
 
                 discord_client.close().map_err(|err| {
-                    error!("Failed to close Discord connection: {}", err);
+                    error!("Failed to close Discord connection");
+                    debug!("Failed to close Discord connection: {err}");
                     DiscordError::CloseError(err.to_string())
                 })?;
             }
@@ -1045,13 +1047,15 @@ impl Presence {
         self.ensure_connection()?;
 
         let playback_status = self.player.get_playback_status().map_err(|err| {
-            error!("Failed to get playback status: {}", err);
+            error!("Failed to get playback status: {}", err.safe_reason());
+            debug!("Failed to get playback status: {err}");
             DiscordError::ActivityError(format!("Failed to get playback status: {}", err))
         })?;
         let metadata = match self.read_metadata() {
             Ok(m) => m,
             Err(e) => {
-                warn!("Failed to get metadata for player: {}", e);
+                warn!("Failed to get metadata for player: {}", e.safe_reason());
+                debug!("Failed to get metadata for player: {e}");
                 return Ok(());
             }
         };
@@ -1311,7 +1315,8 @@ impl Presence {
             debug!("Establishing initial Discord connection");
             discord_client.lock().connect().map_err(|err| {
                 if !self.error_logged.load(Ordering::Relaxed) {
-                    error!("Failed to establish Discord connection: {}", err);
+                    error!("Failed to establish Discord connection");
+                    debug!("Failed to establish Discord connection: {err}");
                     self.error_logged.store(true, Ordering::Relaxed);
                 }
                 *self.last_reconnect_attempt.lock() = Instant::now();
@@ -1342,7 +1347,8 @@ impl Presence {
                 // Discord no longer has the activity, so it must not look published.
                 self.last_published = None;
                 if !self.error_logged.load(Ordering::Relaxed) {
-                    error!("Failed to reconnect to Discord: {}", err);
+                    error!("Failed to reconnect to Discord");
+                    debug!("Failed to reconnect to Discord: {err}");
                     self.error_logged.store(true, Ordering::Relaxed);
                 }
                 DiscordError::ReconnectionError(err.to_string())
@@ -1410,8 +1416,10 @@ impl Presence {
             Err(err) => {
                 warn!(
                     "{}: failed to re-check playback status; discarding stale-safe update: {}",
-                    checkpoint, err
+                    checkpoint,
+                    err.safe_reason()
                 );
+                debug!("{checkpoint}: failed to re-check playback status: {err}");
                 return false;
             }
         };
@@ -1431,8 +1439,10 @@ impl Presence {
             Err(err) => {
                 warn!(
                     "{}: failed to re-check metadata; discarding stale-safe update: {}",
-                    checkpoint, err
+                    checkpoint,
+                    err.safe_reason()
                 );
+                debug!("{checkpoint}: failed to re-check metadata: {err}");
                 return false;
             }
         };
@@ -1468,7 +1478,8 @@ impl Presence {
                 .clear_activity_tracked()
                 .map_err(|err| {
                     if !self.error_logged.load(Ordering::Relaxed) {
-                        error!("Failed to clear Discord activity: {}", err);
+                        error!("Failed to clear Discord activity");
+                        debug!("Failed to clear Discord activity: {err}");
                         self.error_logged.store(true, Ordering::Relaxed);
                     }
                     DiscordError::ActivityError(err.to_string())
@@ -1509,7 +1520,8 @@ impl Presence {
         let playback_status = match playback_status {
             Some(s) => s,
             None => self.player.get_playback_status().map_err(|err| {
-                error!("Failed to get playback status: {}", err);
+                error!("Failed to get playback status: {}", err.safe_reason());
+                debug!("Failed to get playback status: {err}");
                 DiscordError::ActivityError(format!("Failed to get playback status: {}", err))
             })?,
         };
@@ -1539,7 +1551,8 @@ impl Presence {
         let metadata = match self.read_metadata() {
             Ok(metadata) => metadata,
             Err(e) => {
-                warn!("Failed to get metadata for player: {}", e);
+                warn!("Failed to get metadata for player: {}", e.safe_reason());
+                debug!("Failed to get metadata for player: {e}");
                 return Ok(());
             }
         };
@@ -1760,7 +1773,8 @@ impl Presence {
             );
             discord_client.lock().clear_activity().map_err(|err| {
                 if !self.error_logged.load(Ordering::Relaxed) {
-                    error!("Failed to clear Discord activity: {}", err);
+                    error!("Failed to clear Discord activity");
+                    debug!("Failed to clear Discord activity: {err}");
                     self.error_logged.store(true, Ordering::Relaxed);
                 }
                 DiscordError::ActivityError(err.to_string())
@@ -1888,7 +1902,8 @@ impl Presence {
                         {
                             Ok(url) => url,
                             Err(err) => {
-                                warn!("Artwork lookup failed: {}", err);
+                                warn!("Artwork lookup failed: {}", err.safe_reason());
+                                debug!("Artwork lookup failed: {err}");
                                 None
                             }
                         }
@@ -1973,7 +1988,8 @@ impl Presence {
         .map_err(|err| DiscordError::TaskJoin(err.to_string()))?
         .map_err(|err| {
             if !self.error_logged.load(Ordering::Relaxed) {
-                error!("Failed to set Discord activity: {}", err);
+                error!("Failed to set Discord activity: {}", err.safe_reason());
+                debug!("Failed to set Discord activity: {err}");
                 self.error_logged.store(true, Ordering::Relaxed);
             }
             err
@@ -2192,7 +2208,8 @@ impl Presence {
                 return Ok(EventOutcome::ShouldRemove);
             }
             PlayerEventKind::ListenerError(msg) => {
-                warn!("listener error for {}: {}", self.player.identity(), msg);
+                warn!("listener error for {}", self.player.identity());
+                debug!("listener error for {}: {msg}", self.player.identity());
                 return Ok(EventOutcome::Continue);
             }
             PlayerEventKind::Refresh => {}
@@ -2208,7 +2225,11 @@ impl Presence {
         let metadata = match self.read_metadata() {
             Ok(metadata) => metadata,
             Err(err) => {
-                warn!("Failed to get metadata in handle_event: {}", err);
+                warn!(
+                    "Failed to get metadata in handle_event: {}",
+                    err.safe_reason()
+                );
+                debug!("Failed to get metadata in handle_event: {err}");
                 return Ok(EventOutcome::Continue);
             }
         };

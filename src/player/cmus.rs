@@ -64,7 +64,8 @@ impl CmusState {
                 Ok(None) => {}
                 Err(err) => {
                     if !self.error_logged.load(Ordering::Relaxed) {
-                        log::warn!("cmus-remote failed: {}", err);
+                        log::warn!("cmus-remote failed: {}", err.safe_reason());
+                        log::debug!("cmus-remote failed: {err}");
                         self.error_logged.store(true, Ordering::Relaxed);
                     }
                 }
@@ -77,7 +78,7 @@ impl CmusState {
                 Ok(url) => Some(url.to_string()),
                 Err(_) => {
                     if !self.error_logged.load(Ordering::Relaxed) {
-                        log::warn!("cmus-remote returned non-file path: {:?}", path);
+                        log::warn!("cmus-remote returned a path that is not a file URL");
                         self.error_logged.store(true, Ordering::Relaxed);
                     }
                     None
@@ -99,6 +100,16 @@ pub enum CmusRemoteError {
     Launch(#[from] std::io::Error),
     #[error("cmus-remote exited with status {status:?}: {stderr}")]
     NonZeroExit { status: Option<i32>, stderr: String },
+}
+
+impl CmusRemoteError {
+    fn safe_reason(&self) -> String {
+        match self {
+            Self::Timeout(duration) => format!("timed out after {duration:?}"),
+            Self::Launch(error) => format!("failed to launch ({:?})", error.kind()),
+            Self::NonZeroExit { status, .. } => format!("exited with status {status:?}"),
+        }
+    }
 }
 
 pub async fn get_current_track_path() -> Result<Option<PathBuf>, CmusRemoteError> {

@@ -211,7 +211,8 @@ impl ReplyState {
                 self.status = DiscordActivityStatus::Refused(reason.clone());
                 self.delivery.unanswered = false;
                 if self.last_logged_refusal.as_deref() != Some(reason.as_str()) {
-                    warn!("Discord refused activity update: {}", reason);
+                    warn!("Discord refused activity update");
+                    debug!("Discord refused activity update: {reason}");
                     self.last_logged_refusal = Some(reason);
                 }
             }

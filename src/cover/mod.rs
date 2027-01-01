@@ -484,7 +484,10 @@ impl CoverManager {
                             source_for_providers = Some(ArtSource::Bytes(bytes.to_vec()));
                         }
                         Err(e) => {
-                            warn!("Failed to read bytes from source URL response: {}", e);
+                            warn!(
+                                "Failed to read bytes from source URL response: {}",
+                                e.without_url()
+                            );
                         }
                     },
                     Ok(resp) => {
@@ -494,7 +497,7 @@ impl CoverManager {
                         );
                     }
                     Err(e) => {
-                        warn!("Failed to fetch source URL: {}", e);
+                        warn!("Failed to fetch source URL: {}", e.without_url());
                     }
                 }
             } else if self.validate_cover_url(url).await {
@@ -515,10 +518,8 @@ impl CoverManager {
                 .await?;
                 return Ok(Some(url.clone()));
             } else {
-                warn!(
-                    "Direct cover art URL {} failed validation; trying configured providers",
-                    url
-                );
+                warn!("Direct cover art URL failed validation; trying configured providers");
+                debug!("Direct cover art URL {url} failed validation");
             }
         }
         if source_for_providers.is_none() {
@@ -627,10 +628,8 @@ impl CoverManager {
         match result {
             Ok(source) => Ok(source),
             Err(err) => {
-                warn!(
-                    "Failed to read embedded cover art from {:?}: {}",
-                    display_path, err
-                );
+                warn!("Failed to read embedded cover art: invalid or unreadable audio file");
+                debug!("Failed to read embedded cover art from {display_path:?}: {err}");
                 Ok(None)
             }
         }
@@ -681,7 +680,11 @@ impl CoverManager {
                                 match self.normalize_upload_source(source, cancel).await {
                                     Ok(source) => source,
                                     Err(err) => {
-                                        warn!("Skipping invalid upload artwork: {err}");
+                                        warn!(
+                                            "Skipping invalid upload artwork: {}",
+                                            err.safe_reason()
+                                        );
+                                        debug!("Skipping invalid upload artwork: {err}");
                                         None
                                     }
                                 }
@@ -781,7 +784,8 @@ impl CoverManager {
                 return Ok(None);
             }
             Ok(Err(e)) => {
-                warn!("Provider {} failed: {}", provider.name(), e);
+                warn!("Provider {} failed: {}", provider.name(), e.safe_reason());
+                debug!("Provider {} failed: {e}", provider.name());
                 return Ok(None);
             }
         };
@@ -833,8 +837,10 @@ impl CoverManager {
         {
             warn!(
                 "Failed to cache cover art URL from {}: {}",
-                provider_name, e
+                provider_name,
+                e.safe_reason()
             );
+            debug!("Failed to cache cover art URL from {provider_name}: {e}");
         }
         Ok(Some(url))
     }
@@ -882,7 +888,11 @@ impl CoverManager {
         match source.cache_key() {
             Ok(key) => Some(key),
             Err(err) => {
-                warn!("Failed to generate content cache key: {}", err);
+                warn!(
+                    "Failed to generate content cache key: {}",
+                    err.safe_reason()
+                );
+                debug!("Failed to generate content cache key: {err}");
                 None
             }
         }
@@ -1019,9 +1029,10 @@ impl CoverManager {
 
         let reason = drop_reason.unwrap_or("url_gone");
         warn!(
-            "Cached cover art URL {} is no longer eligible (provider: {}, reason: {}); removing entry",
-            url, entry.provider, reason
+            "Cached cover art is no longer eligible (provider: {}, reason: {}); removing entry",
+            entry.provider, reason
         );
+        debug!("Cached cover art URL {url} is no longer eligible");
         self.cache_remove_entry(cache_key, &url).await?;
         Ok(CacheLookup::Miss)
     }
@@ -1164,22 +1175,18 @@ impl CoverManager {
 
     fn judge_failed_status(url: &str, status: StatusCode) -> (UrlCheck, Option<u64>) {
         if matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE) {
-            warn!("Cover art URL is gone (status {}): {}", status, url);
+            warn!("Cover art URL is gone (status {status})");
+            debug!("Cover art URL {url} is gone");
             return (UrlCheck::Gone, None);
         }
-        warn!(
-            "Could not verify cover art URL (status {}): {}",
-            status, url
-        );
+        warn!("Could not verify cover art URL (status {status})");
+        debug!("Could not verify cover art URL {url} (status {status})");
         (UrlCheck::Unknown, None)
     }
 
     fn unverifiable(url: &str, error: reqwest::Error) -> (UrlCheck, Option<u64>) {
-        warn!(
-            "Could not verify cover art URL {}: {}",
-            url,
-            error.without_url()
-        );
+        debug!("Could not verify cover art URL {url}: {error}");
+        warn!("Could not verify cover art URL: {}", error.without_url());
         (UrlCheck::Unknown, None)
     }
 
@@ -1209,16 +1216,18 @@ impl CoverManager {
         };
         match (served_len, recorded_len) {
             (Some(0), _) => {
-                warn!("Cover art URL serves an empty file: {}", url);
+                warn!("Cover art URL serves an empty file");
+                debug!("Cover art URL {url} serves an empty file");
                 (UrlCheck::Gone, served_len)
             }
             // Logged only: dropping the entry would upload the cover again
             // whenever a host re-optimises its files.
             (Some(served), Some(recorded)) if served != recorded => {
                 warn!(
-                    "Cover art URL serves {} bytes, {} when uploaded: {}",
-                    served, recorded, url
+                    "Cover art URL serves {} bytes, {} when uploaded",
+                    served, recorded
                 );
+                debug!("Cover art URL {url} serves {served} bytes, {recorded} when uploaded");
                 (UrlCheck::Alive, served_len)
             }
             _ => (UrlCheck::Alive, served_len),
@@ -1291,6 +1300,45 @@ pub async fn clean_cache() -> Result<(), CoverArtError> {
 mod tests {
     use super::{CacheEntry, CoverManager};
     use std::time::SystemTime;
+
+    #[tokio::test]
+    async fn embedded_art_warnings_never_contain_the_playing_title() {
+        use crate::config::{Config, ConfigManager};
+        use crate::logfile::test_support::install_file_logger;
+        use crate::metadata::MetadataSource;
+        use mpris::Metadata;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use tokio_util::sync::CancellationToken;
+        use url::Url;
+
+        const TITLE: &str = "PLANTED SECRET SONG TITLE 9f3a2b";
+        let log_path = install_file_logger();
+        let dir = log_path.parent().unwrap().to_path_buf();
+
+        let audio = dir.join(format!("{TITLE}.flac"));
+        std::fs::write(&audio, b"not really audio").unwrap();
+        let mut values = HashMap::new();
+        values.insert(
+            "xesam:url".to_string(),
+            Url::from_file_path(&audio).unwrap().to_string().into(),
+        );
+        values.insert("xesam:title".to_string(), TITLE.into());
+        let source = MetadataSource::new(Some(Metadata::from(values)), None);
+
+        let config = Arc::new(ConfigManager::new_with_config(Config::default()));
+        let manager = CoverManager::new(&config).unwrap();
+        let found = manager
+            .load_embedded_art(&source, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(found.is_none());
+
+        let text = std::fs::read_to_string(&log_path).unwrap();
+        assert!(text.contains("Failed to read embedded cover art"));
+        assert!(!text.contains(TITLE), "log file leaked the title: {text}");
+        std::fs::remove_file(&audio).unwrap();
+    }
 
     #[test]
     fn raw_and_normalized_uploads_use_distinct_cache_keys() {

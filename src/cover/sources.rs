@@ -63,7 +63,8 @@ impl ArtSource {
             Self::File(path) => match tokio::fs::read(path).await {
                 Ok(bytes) => Ok(Some(bytes)),
                 Err(e) => {
-                    warn!("Failed to read art file {:?}: {}", path, e);
+                    warn!("Failed to read art file: {e}");
+                    debug!("Failed to read art file {path:?}: {e}");
                     Ok(None)
                 }
             },

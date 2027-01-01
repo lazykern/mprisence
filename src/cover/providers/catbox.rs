@@ -6,9 +6,17 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::fs;
+use url::Url;
 
 use crate::config::schema::CatboxConfig;
 use crate::cover::error::CoverArtError;
+
+fn host_of(url: &str) -> String {
+    Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_owned))
+        .unwrap_or_else(|| "unknown".to_string())
+}
 use crate::cover::sources::ArtSource;
 use crate::cover::{check_fresh_url, Expect, Timeouts, UrlCheck};
 use crate::metadata::MetadataSource;
@@ -139,9 +147,13 @@ impl CatboxProvider {
             )));
         };
         warn!(
-            "{} returned {} but the file is empty or missing; retrying with altered bytes",
+            "{} returned a file that is empty or missing (host {}); retrying with altered bytes",
             self.provider_label(),
-            url
+            host_of(&url)
+        );
+        debug!(
+            "{} returned {url} but the file is empty or missing; retrying with altered bytes",
+            self.provider_label()
         );
         let url = upload(altered).await?;
         if self.hosted_file_is_usable(&url).await {
@@ -158,9 +170,13 @@ impl CatboxProvider {
             UrlCheck::Alive => true,
             UrlCheck::Unknown => {
                 warn!(
-                    "Could not check {} upload {} yet; using it unverified",
+                    "Could not check {} upload on host {} yet; using it unverified",
                     self.provider_label(),
-                    url
+                    host_of(url)
+                );
+                debug!(
+                    "Could not check {} upload {url} yet; using it unverified",
+                    self.provider_label()
                 );
                 true
             }

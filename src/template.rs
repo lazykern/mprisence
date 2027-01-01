@@ -340,25 +340,29 @@ impl TemplateManager {
         handlebars
             .register_template_string("details", &template_config.details)
             .map_err(|e| {
-                error!("Failed to register 'details' template: {}", e);
+                error!("Failed to register 'details' template");
+                debug!("Failed to register 'details' template: {e}");
                 e
             })?;
         handlebars
             .register_template_string("state", &template_config.state)
             .map_err(|e| {
-                error!("Failed to register 'state' template: {}", e);
+                error!("Failed to register 'state' template");
+                debug!("Failed to register 'state' template: {e}");
                 e
             })?;
         handlebars
             .register_template_string("large_text", &template_config.large_text)
             .map_err(|e| {
-                error!("Failed to register 'large_text' template: {}", e);
+                error!("Failed to register 'large_text' template");
+                debug!("Failed to register 'large_text' template: {e}");
                 e
             })?;
         handlebars
             .register_template_string("small_text", &template_config.small_text)
             .map_err(|e| {
-                error!("Failed to register 'small_text' template: {}", e);
+                error!("Failed to register 'small_text' template");
+                debug!("Failed to register 'small_text' template: {e}");
                 e
             })?;
 
@@ -400,7 +404,8 @@ impl TemplateManager {
     ) -> Result<String, TemplateError> {
         trace!("Rendering template: {}", template_name);
         self.handlebars.render(template_name, context).map_err(|e| {
-            error!("Failed to render template '{}': {}", template_name, e);
+            error!("Failed to render template '{template_name}'");
+            debug!("Failed to render template '{template_name}': {e}");
             e.into()
         })
     }
@@ -411,7 +416,8 @@ impl TemplateManager {
             Ok(rendered) => rendered,
             Err(err) => {
                 if !self.warned_lines[index].swap(true, Ordering::Relaxed) {
-                    warn!("Failed to render template '{template_name}': {err}");
+                    warn!("Failed to render template '{template_name}'");
+                    debug!("Failed to render template '{template_name}': {err}");
                 }
                 String::new()
             }

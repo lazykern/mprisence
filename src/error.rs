@@ -71,6 +71,33 @@ pub enum DiscordError {
     Template(#[from] TemplateError),
 }
 
+impl MprisenceError {
+    pub fn safe_reason(&self) -> String {
+        match self {
+            Self::Template(_) => "template initialization failed".to_string(),
+            Self::Config(_) => "configuration error".to_string(),
+            Self::CoverArt(error) => error.safe_reason(),
+            Self::MprisClient(error) => error.safe_reason(),
+            Self::Discovery(_) => "player discovery failed".to_string(),
+            Self::Discord(error) => error.safe_reason().to_string(),
+        }
+    }
+}
+
+impl DiscordError {
+    pub fn safe_reason(&self) -> &'static str {
+        match self {
+            Self::ConnectionError(_) => "could not connect to Discord",
+            Self::CloseError(_) => "could not close Discord",
+            Self::ActivityError(_) => "Discord rejected the activity",
+            Self::TaskJoin(_) => "background task failed",
+            Self::ReconnectionError(_) => "could not reconnect to Discord",
+            Self::InvalidPlayer(_) => "invalid player",
+            Self::Template(_) => "template rendering failed",
+        }
+    }
+}
+
 #[derive(Error, Debug)]
 pub enum TemplateError {
     #[error("Template render error: {0}")]

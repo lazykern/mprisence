@@ -38,6 +38,20 @@ pub enum CoverArtError {
 }
 
 impl CoverArtError {
+    pub fn safe_reason(&self) -> String {
+        match self {
+            Self::IO(error) | Self::Cache(error) => format!("I/O error ({:?})", error.kind()),
+            Self::InvalidUrl(error) => format!("invalid URL: {error}"),
+            Self::NetworkError(_) => "network error".to_string(),
+            Self::Config(_) => "configuration error".to_string(),
+            Self::ImgBB(_) => "ImgBB upload failed".to_string(),
+            Self::Provider(_) => "cover provider rejected the request".to_string(),
+            Self::Json(_) => "invalid cover provider response".to_string(),
+            Self::FileProcessing(_) => "cover file processing failed".to_string(),
+            Self::Other(_) => "cover art processing failed".to_string(),
+        }
+    }
+
     pub fn from_cache_io(err: std::io::Error) -> Self {
         Self::Cache(err)
     }

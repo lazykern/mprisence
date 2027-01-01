@@ -104,7 +104,8 @@ fn run_listener(
                 debug!("listener for {} cancelled during setup", norm_id);
                 return;
             }
-            warn!("event listener error for {}: {}", norm_id, err);
+            warn!("event listener error for {norm_id}");
+            debug!("event listener error for {norm_id}: {err}");
             send_event(
                 &tx,
                 &norm_id,

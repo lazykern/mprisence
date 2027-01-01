@@ -100,10 +100,8 @@ impl CoverCache {
             if !parent.exists() {
                 debug!("Creating missing cache parent directory: {:?}", parent);
                 fs::create_dir_all(parent).map_err(|e| {
-                    error!(
-                        "Failed to create cache parent directory {:?}: {}",
-                        parent, e
-                    );
+                    error!("Failed to create cache parent directory");
+                    debug!("Failed to create cache parent directory {parent:?}: {e}");
                     e
                 })?;
             }
@@ -136,7 +134,8 @@ impl CoverCache {
                     }
                 }
                 Err(e) => {
-                    warn!("Failed to remove cached data file {:?}: {}", path, e);
+                    warn!("Failed to remove cached data file");
+                    debug!("Failed to remove cached data file {path:?}: {e}");
                 }
             }
         }
@@ -199,13 +198,15 @@ impl CoverCache {
         if !dir.exists() {
             debug!("Creating cache directory: {:?}", dir);
             fs::create_dir_all(dir).map_err(|e| {
-                error!("Failed to create cache directory: {:?} - {}", dir, e);
+                error!("Failed to create cache directory");
+                debug!("Failed to create cache directory {dir:?}: {e}");
                 e
             })?;
         }
 
         if !dir.is_dir() {
-            error!("Cache path exists but is not a directory: {:?}", dir);
+            error!("Cache path exists but is not a directory");
+            debug!("Cache path {dir:?} exists but is not a directory");
             return Err(CoverArtError::from(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!("Cache path exists but is not a directory: {:?}", dir),
@@ -227,7 +228,8 @@ impl CoverCache {
                 Ok(())
             }
             Err(e) => {
-                error!("Cache directory is not writable: {:?} - {}", dir, e);
+                error!("Cache directory is not writable");
+                debug!("Cache directory {dir:?} is not writable: {e}");
                 Err(CoverArtError::from(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     format!("Cache directory is not writable: {:?}", dir),
@@ -252,7 +254,8 @@ impl CoverCache {
                     if entry.is_hosted_expired(SystemTime::now()) {
                         debug!("Hosted cover art expired, removing cache entry");
                         if let Err(err) = self.remove_entry_at_path(&path) {
-                            warn!("Failed to remove expired cache entry {:?}: {}", path, err);
+                            warn!("Failed to remove expired cache entry");
+                            debug!("Failed to remove expired cache entry {path:?}: {err}");
                         }
                         return Ok(None);
                     }
@@ -266,18 +269,18 @@ impl CoverCache {
                     Ok(Some(entry))
                 }
                 Err(e) => {
-                    warn!(
-                        "Failed to deserialize cache entry, removing corrupt file: {}",
-                        e
-                    );
+                    warn!("Failed to deserialize cache entry, removing corrupt file");
+                    debug!("Failed to deserialize cache entry: {e}");
                     if let Err(err) = self.remove_entry_at_path(&path) {
-                        warn!("Failed to remove corrupt cache entry {:?}: {}", path, err);
+                        warn!("Failed to remove corrupt cache entry");
+                        debug!("Failed to remove corrupt cache entry {path:?}: {err}");
                     }
                     Ok(None)
                 }
             },
             Err(e) => {
-                warn!("Failed to read cache file: {}", e);
+                warn!("Failed to read cache file");
+                debug!("Failed to read cache file {path:?}: {e}");
                 Ok(None)
             }
         }
@@ -459,7 +462,8 @@ impl CoverCache {
             }
             trace!("Removing cache file {:?}", path);
             fs::remove_file(path).map_err(|e| {
-                error!("Failed to remove cache entry {:?}: {}", path, e);
+                error!("Failed to remove cache entry");
+                debug!("Failed to remove cache entry {path:?}: {e}");
                 e
             })?;
             self.adjust_usage(-1, -(metadata_len as i64));
@@ -497,7 +501,8 @@ impl CoverCache {
                         } else {
                             let len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                             if let Err(e) = fs::remove_file(&path) {
-                                warn!("Failed to remove orphaned cache data {:?}: {}", path, e);
+                                warn!("Failed to remove orphaned cache data");
+                                debug!("Failed to remove orphaned cache data {path:?}: {e}");
                             } else if len > 0 {
                                 self.adjust_usage(0, -(len as i64));
                             }
@@ -515,15 +520,20 @@ impl CoverCache {
                         match self.remove_entry_at_path(&path) {
                             Ok(_) => cleaned += 1,
                             Err(_) => {
-                                warn!("Failed to remove expired cache entry: {:?}", path);
+                                warn!("Failed to remove expired cache entry");
+                                debug!("Failed to remove expired cache entry {path:?}");
                             }
                         }
                     }
                 } else {
-                    warn!("Removing invalid cache entry: {:?}", path);
+                    warn!("Removing invalid cache entry");
+                    debug!("Removing invalid cache entry {path:?}");
                     match self.remove_entry_at_path(&path) {
                         Ok(_) => cleaned += 1,
-                        Err(_) => warn!("Failed to cleanup invalid cache entry: {:?}", path),
+                        Err(_) => {
+                            warn!("Failed to cleanup invalid cache entry");
+                            debug!("Failed to cleanup invalid cache entry {path:?}");
+                        }
                     }
                 }
             }
@@ -536,14 +546,16 @@ impl CoverCache {
 
     fn persist_entry(&self, path: &Path, entry: &CacheEntry) -> Result<u64, CoverArtError> {
         let data = serde_json::to_vec(entry).map_err(|e| {
-            error!("Failed to serialize cache entry: {}", e);
+            error!("Failed to serialize cache entry");
+            debug!("Failed to serialize cache entry: {e}");
             CoverArtError::json_error(e)
         })?;
 
         Self::ensure_parent_dir(path)?;
 
         fs::write(path, &data).map_err(|e| {
-            error!("Failed to write cache entry to disk: {}", e);
+            error!("Failed to write cache entry to disk");
+            debug!("Failed to write cache entry to disk {path:?}: {e}");
             e
         })?;
 
@@ -602,12 +614,13 @@ impl CoverCache {
             }
             match self.remove_entry_at_path(&path) {
                 Ok(_) => {
-                    warn!("Evicted cache entry {:?}", path);
+                    debug!("Evicted cache entry {path:?}");
                     total_size = total_size.saturating_sub(len);
                     remaining -= 1;
                 }
                 Err(_) => {
-                    warn!("Failed to evict cache entry {:?}", path);
+                    warn!("Failed to evict cache entry");
+                    debug!("Failed to evict cache entry {path:?}");
                 }
             }
         }

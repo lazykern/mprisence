@@ -119,7 +119,8 @@ pub fn select_active_players(config: &Config) -> Result<SelectionResult, String>
                 continue;
             }
             Err(err) => {
-                warnings.push(err.to_string());
+                log::debug!("Skipping MPRIS player after discovery failure: {err}");
+                warnings.push(err.safe_reason());
                 continue;
             }
         };

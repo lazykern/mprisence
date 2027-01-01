@@ -14,6 +14,9 @@ use std::os::unix::io::AsRawFd;
 
 pub const MAX_BYTES: u64 = 512 * 1024;
 const LEGACY_BRIDGE_LOG: &str = "/tmp/bridge-stderr.log";
+/// Browser hosts pass the bridge's stderr on, often into the system journal,
+/// so the default stays at warn: debug records can name songs and page URLs.
+const BRIDGE_DEFAULT_FILTER: &str = "warn";
 
 #[derive(Clone)]
 pub struct LogFile {
@@ -37,10 +40,6 @@ impl LogFile {
         Self::new(state_dir().join("bridge.log"))
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
     pub fn append(&self, level: Level, message: &str) {
         if !is_file_level(level) {
             return;
@@ -55,16 +54,25 @@ impl LogFile {
         if self.ensure_parent().is_err() {
             return;
         }
-        for attempt in 0..2 {
+        for _ in 0..2 {
             let Ok(mut file) = self.open() else {
                 return;
             };
             lock_file(&file);
-            let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-            if attempt == 0 && len > 0 && len.saturating_add(line.len() as u64) > MAX_BYTES {
+            if !same_file(&file, &self.path) {
+                // Another writer rotated the log between our open() and the
+                // lock, so this descriptor points at the previous inode.
+                // Reopen to append to the current log instead.
                 unlock_file(&file);
-                drop(file);
-                self.rotate();
+                continue;
+            }
+            let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+            if len > 0 && len.saturating_add(line.len() as u64) > MAX_BYTES {
+                // Rename while still holding the lock. Writers that already
+                // hold the old inode open notice the mismatch above and
+                // reopen, so the fresh .old file is never rotated away.
+                let _ = fs::rename(&self.path, old_path(&self.path));
+                unlock_file(&file);
                 continue;
             }
             let _ = file.write_all(line);
@@ -91,17 +99,32 @@ impl LogFile {
         options.mode(0o600);
         let file = options.open(&self.path)?;
         #[cfg(unix)]
-        fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600))?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
         Ok(file)
     }
+}
 
-    fn rotate(&self) {
-        let mut old = self.path.as_os_str().to_os_string();
-        old.push(".old");
-        let old = PathBuf::from(old);
-        let _ = fs::remove_file(&old);
-        let _ = fs::rename(&self.path, old);
-    }
+fn old_path(path: &Path) -> PathBuf {
+    let mut old = path.as_os_str().to_os_string();
+    old.push(".old");
+    PathBuf::from(old)
+}
+
+/// Whether the open descriptor still points at the file currently at `path`.
+#[cfg(unix)]
+fn same_file(file: &File, path: &Path) -> bool {
+    let Ok(on_disk) = fs::metadata(path) else {
+        return false;
+    };
+    let Ok(open) = file.metadata() else {
+        return false;
+    };
+    open.dev() == on_disk.dev() && open.ino() == on_disk.ino()
+}
+
+#[cfg(not(unix))]
+fn same_file(_file: &File, _path: &Path) -> bool {
+    true
 }
 
 pub fn state_dir() -> PathBuf {
@@ -124,10 +147,13 @@ pub fn init_daemon() {
 
 pub fn init_bridge() {
     remove_legacy_bridge_log();
-    let mut builder =
-        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("debug"));
+    let mut builder = env_logger::Builder::from_env(bridge_env());
     builder.target(env_logger::Target::Stderr);
     init(&mut builder, LogFile::bridge());
+}
+
+fn bridge_env() -> env_logger::Env<'static> {
+    env_logger::Env::default().default_filter_or(BRIDGE_DEFAULT_FILTER)
 }
 
 fn init(builder: &mut env_logger::Builder, file: LogFile) {
@@ -187,7 +213,7 @@ fn install_panic_hook(file: LogFile) {
     }));
 }
 
-pub fn remove_legacy_bridge_log() {
+fn remove_legacy_bridge_log() {
     remove_legacy_file(Path::new(LEGACY_BRIDGE_LOG));
 }
 
@@ -257,6 +283,50 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = mp + if mp < 10 { 3 } else { -9 };
     (year + if month <= 2 { 1 } else { 0 }, month, day)
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    //! Process-wide logger that copies warnings and errors into one file,
+    //! the same sink the daemon uses, so tests can assert on log content.
+    use super::*;
+    use std::sync::OnceLock;
+
+    static FILE: OnceLock<LogFile> = OnceLock::new();
+
+    struct FileLogger;
+
+    impl Log for FileLogger {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            is_file_level(metadata.level())
+        }
+
+        fn log(&self, record: &Record<'_>) {
+            if is_file_level(record.level()) {
+                if let Some(file) = FILE.get() {
+                    file.append(record.level(), &record.args().to_string());
+                }
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    /// Installs the process-wide test logger on first call and returns the
+    /// file it writes warnings and errors to.
+    pub(crate) fn install_file_logger() -> PathBuf {
+        FILE.get_or_init(|| {
+            let dir =
+                std::env::temp_dir().join(format!("mprisence-test-log-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("service.log");
+            let _ = log::set_boxed_logger(Box::new(FileLogger));
+            log::set_max_level(LevelFilter::Trace);
+            LogFile::new(path)
+        });
+        FILE.get().unwrap().path.clone()
+    }
 }
 
 #[cfg(test)]
@@ -373,6 +443,53 @@ mod tests {
         remove_legacy_file(&link);
         assert_eq!(fs::read(&target).unwrap(), b"keep");
         assert!(link.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bridge_default_filter_is_warn_and_the_env_can_raise_it() {
+        assert_eq!(BRIDGE_DEFAULT_FILTER, "warn");
+        let env =
+            env_logger::Env::new().filter_or("MPRISENCE_TEST_UNSET_FILTER", BRIDGE_DEFAULT_FILTER);
+        assert_eq!(
+            env_logger::Builder::from_env(env).build().filter(),
+            LevelFilter::Warn
+        );
+        std::env::set_var("MPRISENCE_TEST_FILTER", "debug");
+        let env = env_logger::Env::new().filter_or("MPRISENCE_TEST_FILTER", BRIDGE_DEFAULT_FILTER);
+        assert_eq!(
+            env_logger::Builder::from_env(env).build().filter(),
+            LevelFilter::Debug
+        );
+        std::env::remove_var("MPRISENCE_TEST_FILTER");
+    }
+
+    #[test]
+    fn concurrent_writers_keep_the_rotated_old_file() {
+        let dir = temp_dir("concurrent-rotation");
+        let path = dir.join("bridge.log");
+        let filler = vec![b'y'; (MAX_BYTES - 100) as usize];
+        fs::write(&path, &filler).unwrap();
+
+        let mut workers = Vec::new();
+        for _ in 0..4 {
+            let path = path.clone();
+            workers.push(std::thread::spawn(move || {
+                let file = LogFile::new(path);
+                for _ in 0..10 {
+                    file.append(Level::Warn, &"x".repeat(1000));
+                }
+            }));
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+
+        let old = old_path(&path);
+        assert_eq!(fs::metadata(&old).unwrap().len(), filler.len() as u64);
+        let current = fs::read_to_string(&path).unwrap();
+        assert_eq!(current.matches(" WARN ").count(), 40);
+        assert!(fs::metadata(&path).unwrap().len() <= MAX_BYTES);
         fs::remove_dir_all(dir).unwrap();
     }
 

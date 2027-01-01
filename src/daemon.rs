@@ -226,7 +226,8 @@ impl Mprisence {
     fn destroy_discord_clients(&mut self) {
         for presence in self.media_players.values_mut() {
             if let Err(e) = presence.destroy_discord_client() {
-                warn!("Failed to destroy Discord client: {}", e);
+                warn!("Failed to destroy Discord client: {}", e.safe_reason());
+                debug!("Failed to destroy Discord client: {e}");
             }
         }
     }
@@ -381,7 +382,12 @@ impl Mprisence {
                         d.key, d.superseded_by
                     );
                     if let Err(e) = p.destroy_discord_client() {
-                        warn!("Failed to destroy Discord client for {}: {}", d.key, e);
+                        warn!(
+                            "Failed to destroy Discord client for {}: {}",
+                            d.key,
+                            e.safe_reason()
+                        );
+                        debug!("Failed to destroy Discord client for {}: {e}", d.key);
                     }
                     p.stop_listener();
                 }
@@ -473,7 +479,12 @@ impl Mprisence {
                 if let Err(e) = presence.initialize_discord_client() {
                     warn!(
                         "Failed to initialize Discord client for {}: {}",
-                        winner_id.identity, e
+                        winner_id.identity,
+                        e.safe_reason()
+                    );
+                    debug!(
+                        "Failed to initialize Discord client for {}: {e}",
+                        winner_id.identity
                     );
                 }
                 // In event-driven mode, signals drive most Discord updates. The discovery
@@ -484,8 +495,10 @@ impl Mprisence {
                 if let Err(e) = presence.update(winner_player).await {
                     warn!(
                         "Failed to update presence for {}: {}",
-                        winner_id.identity, e
+                        winner_id.identity,
+                        e.safe_reason()
                     );
+                    debug!("Failed to update presence for {}: {e}", winner_id.identity);
                 }
             } else {
                 debug!("New media player detected: {}", winner_id.identity);
@@ -500,7 +513,12 @@ impl Mprisence {
                 if let Err(e) = presence.initialize_discord_client() {
                     warn!(
                         "Failed to initialize Discord client for new player {}: {}",
-                        winner_id.identity, e
+                        winner_id.identity,
+                        e.safe_reason()
+                    );
+                    debug!(
+                        "Failed to initialize Discord client for new player {}: {e}",
+                        winner_id.identity
                     );
                 }
                 // Always do the initial Discord push when a new player is discovered,
@@ -509,7 +527,12 @@ impl Mprisence {
                 if let Err(e) = presence.update_from_current_state().await {
                     warn!(
                         "Failed to set initial presence for {}: {}",
-                        winner_id.identity, e
+                        winner_id.identity,
+                        e.safe_reason()
+                    );
+                    debug!(
+                        "Failed to set initial presence for {}: {e}",
+                        winner_id.identity
                     );
                 }
                 self.media_players.insert(norm_id, presence);
@@ -555,7 +578,12 @@ impl Mprisence {
                     identity, reason
                 );
                 if let Err(e) = presence.destroy_discord_client() {
-                    warn!("Failed to destroy Discord client for {}: {}", identity, e);
+                    warn!(
+                        "Failed to destroy Discord client for {}: {}",
+                        identity,
+                        e.safe_reason()
+                    );
+                    debug!("Failed to destroy Discord client for {identity}: {e}");
                 }
             }
             keep
@@ -586,7 +614,8 @@ impl Mprisence {
     async fn publish_ready_artwork(&mut self) {
         for presence in self.media_players.values_mut() {
             if let Err(err) = presence.publish_ready_artwork().await {
-                warn!("Failed to publish resolved activity: {}", err);
+                warn!("Failed to publish resolved activity: {}", err.safe_reason());
+                debug!("Failed to publish resolved activity: {err}");
             }
         }
         self.sync_dbus_state(discord::is_discord_running());
@@ -613,7 +642,8 @@ impl Mprisence {
             tokio::select! {
                 _ = wake_at(wake) => {
                     if let Err(e) = self.update().await {
-                        error!("Failed to update presence: {}", e);
+                        error!("Failed to update presence: {}", e.safe_reason());
+                        debug!("Failed to update presence: {e}");
                     }
                 }
                 _ = &mut shutdown => {
@@ -627,14 +657,18 @@ impl Mprisence {
                 _ = interval.tick() => {
                     trace!("Running periodic presence update");
                     if let Err(e) = self.update().await {
-                        error!("Failed to update presence: {}", e);
+                        error!("Failed to update presence: {}", e.safe_reason());
+                        debug!("Failed to update presence: {e}");
                     }
                 },
                 _ = cache_cleanup_interval.tick() => {
                     debug!("Starting periodic cache cleanup");
                     match cover::clean_cache().await {
                         Ok(_) => debug!("Cache cleanup completed successfully"),
-                        Err(e) => error!("Cache cleanup failed: {}", e)
+                        Err(e) => {
+                            error!("Cache cleanup failed: {}", e.safe_reason());
+                            debug!("Cache cleanup failed: {e}");
+                        }
                     }
                 },
                 Ok(change) = self.config_rx.recv() => {
@@ -648,10 +682,18 @@ impl Mprisence {
 
                             let mut failed = None;
                             if let Err(e) = self.handle_config_change().await {
-                                error!("Failed to handle configuration change: {}", e);
+                                error!(
+                                    "Failed to handle configuration change: {}",
+                                    e.safe_reason()
+                                );
+                                debug!("Failed to handle configuration change: {e}");
                                 failed = Some(self.config.apply_error(&e.to_string()));
                             } else if let Err(e) = self.update().await {
-                                error!("Failed to refresh players after config reload: {}", e);
+                                error!(
+                                    "Failed to refresh players after config reload: {}",
+                                    e.safe_reason()
+                                );
+                                debug!("Failed to refresh players after config reload: {e}");
                             }
                             if let Some(dbus) = &self.dbus {
                                 dbus.update_config_error(failed);
@@ -690,7 +732,8 @@ impl Mprisence {
         // Prime once so listeners attach to whatever is already running.
         debug!("fallback poll (initial)");
         if let Err(e) = self.update().await {
-            error!("Initial discovery failed: {}", e);
+            error!("Initial discovery failed: {}", e.safe_reason());
+            debug!("Initial discovery failed: {e}");
         }
         self.ensure_listeners(&event_tx);
 
@@ -702,7 +745,8 @@ impl Mprisence {
             tokio::select! {
                 _ = wake_at(wake) => {
                     if let Err(e) = self.update().await {
-                        error!("Failed to update presence: {}", e);
+                        error!("Failed to update presence: {}", e.safe_reason());
+                        debug!("Failed to update presence: {e}");
                     }
                 }
                 _ = &mut shutdown => {
@@ -733,7 +777,8 @@ impl Mprisence {
                 _ = fallback_poll_interval.tick() => {
                     trace!("fallback poll tick");
                     if let Err(e) = self.update().await {
-                        error!("Failed to refresh players: {}", e);
+                        error!("Failed to refresh players: {}", e.safe_reason());
+                        debug!("Failed to refresh players: {e}");
                     }
                     self.ensure_listeners(&event_tx);
                 },
@@ -741,7 +786,10 @@ impl Mprisence {
                     debug!("Starting periodic cache cleanup");
                     match cover::clean_cache().await {
                         Ok(_) => debug!("Cache cleanup completed successfully"),
-                        Err(e) => error!("Cache cleanup failed: {}", e)
+                        Err(e) => {
+                            error!("Cache cleanup failed: {}", e.safe_reason());
+                            debug!("Cache cleanup failed: {e}");
+                        }
                     }
                 },
                 Ok(change) = self.config_rx.recv() => {
@@ -756,10 +804,18 @@ impl Mprisence {
                             );
                             let mut failed = None;
                             if let Err(e) = self.handle_config_change().await {
-                                error!("Failed to handle configuration change: {}", e);
+                                error!(
+                                    "Failed to handle configuration change: {}",
+                                    e.safe_reason()
+                                );
+                                debug!("Failed to handle configuration change: {e}");
                                 failed = Some(self.config.apply_error(&e.to_string()));
                             } else if let Err(e) = self.update().await {
-                                error!("Failed to refresh players after config reload: {}", e);
+                                error!(
+                                    "Failed to refresh players after config reload: {}",
+                                    e.safe_reason()
+                                );
+                                debug!("Failed to refresh players after config reload: {e}");
                             }
                             self.ensure_listeners(&event_tx);
                             if let Some(dbus) = &self.dbus {
@@ -814,7 +870,8 @@ impl Mprisence {
                 match handled {
                     Ok(outcome) => outcome,
                     Err(e) => {
-                        warn!("handle_event failed for {}: {}", norm_id, e);
+                        warn!("handle_event failed for {}: {}", norm_id, e.safe_reason());
+                        debug!("handle_event failed for {norm_id}: {e}");
                         EventOutcome::Continue
                     }
                 }
@@ -833,7 +890,12 @@ impl Mprisence {
             if let Some(mut presence) = self.media_players.remove(&norm_id) {
                 presence.stop_listener();
                 if let Err(e) = presence.destroy_discord_client() {
-                    warn!("Failed to destroy Discord client for {}: {}", norm_id, e);
+                    warn!(
+                        "Failed to destroy Discord client for {}: {}",
+                        norm_id,
+                        e.safe_reason()
+                    );
+                    debug!("Failed to destroy Discord client for {norm_id}: {e}");
                 }
             }
             // Do NOT trigger immediate rediscovery here. The D-Bus name may

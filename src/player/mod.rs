@@ -38,6 +38,15 @@ impl PlayerDiscoveryError {
     pub fn client_error(&self) -> &ClientError {
         &self.source
     }
+
+    pub fn safe_reason(&self) -> String {
+        format!(
+            "failed to initialize MPRIS player '{}' while {}: {}",
+            self.bus_name,
+            self.operation,
+            self.source.safe_reason()
+        )
+    }
 }
 
 const MPRIS_BUS_PREFIX: &str = "org.mpris.MediaPlayer2.";

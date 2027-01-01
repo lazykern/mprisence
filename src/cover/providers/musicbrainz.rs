@@ -76,6 +76,8 @@ struct ReleaseGroup {
 pub struct MusicbrainzProvider {
     client: Client,
     config: MusicbrainzConfig,
+    api_base: String,
+    coverart_base: String,
 }
 
 impl MusicbrainzProvider {
@@ -83,6 +85,14 @@ impl MusicbrainzProvider {
     const THUMBNAIL_SIZES: [u16; 3] = [500, 250, 1200];
 
     pub fn with_config(config: MusicbrainzConfig) -> Self {
+        Self::with_bases(config, MUSICBRAINZ_API, COVERART_API)
+    }
+
+    pub(crate) fn with_bases(
+        config: MusicbrainzConfig,
+        api_base: &str,
+        coverart_base: &str,
+    ) -> Self {
         info!(
             "Initializing MusicBrainz provider with min_score: {}",
             config.min_score
@@ -90,6 +100,8 @@ impl MusicbrainzProvider {
         Self {
             client: create_shared_client(),
             config,
+            api_base: api_base.to_string(),
+            coverart_base: coverart_base.to_string(),
         }
     }
 
@@ -110,7 +122,10 @@ impl MusicbrainzProvider {
                 debug!("MusicBrainz cover art fetch cancelled for {}", mbid);
                 return Ok(None);
             }
-            let url = format!("{}/{}/{}/front-{}", COVERART_API, entity_type, mbid, size);
+            let url = format!(
+                "{}/{}/{}/front-{}",
+                self.coverart_base, entity_type, mbid, size
+            );
             debug!("Requesting cover art from: {} ({}px)", url, size);
 
             match self.client.get(&url).send().await {
@@ -127,7 +142,9 @@ impl MusicbrainzProvider {
                     }
                     warn!(
                         "Network error fetching cover art for {} ({}): {}",
-                        entity_type, mbid, e
+                        entity_type,
+                        mbid,
+                        e.without_url()
                     );
                     continue;
                 }
@@ -180,7 +197,12 @@ impl MusicbrainzProvider {
                         "Error fetching cover art from source {}/{}: {}",
                         idx + 1,
                         source_count,
-                        e
+                        e.safe_reason()
+                    );
+                    debug!(
+                        "Error fetching cover art from source {}/{}: {e}",
+                        idx + 1,
+                        source_count
                     );
                     continue;
                 }
@@ -212,11 +234,11 @@ impl MusicbrainzProvider {
 
         let release_group_url = format!(
             "{}/release-group?query={}&limit=5&fmt=json",
-            MUSICBRAINZ_API, encoded_query
+            self.api_base, encoded_query
         );
         let release_url = format!(
             "{}/release?query={}&limit=5&fmt=json",
-            MUSICBRAINZ_API, encoded_query
+            self.api_base, encoded_query
         );
         debug!(
             "Searching MusicBrainz Release Groups: {}",
@@ -233,10 +255,29 @@ impl MusicbrainzProvider {
             self.client.get(&release_group_url).send(),
             self.client.get(&release_url).send()
         );
+        let release_groups = match release_groups {
+            Ok(response) => Some(response),
+            Err(error) => {
+                debug!("MusicBrainz release group search failed: {error}");
+                warn!(
+                    "MusicBrainz release group search failed: {}",
+                    error.without_url()
+                );
+                None
+            }
+        };
+        let releases = match releases {
+            Ok(response) => Some(response),
+            Err(error) => {
+                debug!("MusicBrainz release search failed: {error}");
+                warn!("MusicBrainz release search failed: {}", error.without_url());
+                None
+            }
+        };
 
         let mut cover_sources = Vec::new();
 
-        if let Ok(response) = release_groups {
+        if let Some(response) = release_groups {
             if let Ok(data) = response.json::<MusicBrainzResponse<ReleaseGroup>>().await {
                 debug!(
                     "Found {} release groups (filtering by score >= {})",
@@ -272,7 +313,7 @@ impl MusicbrainzProvider {
             }
         }
 
-        if let Ok(response) = releases {
+        if let Some(response) = releases {
             if let Ok(data) = response.json::<MusicBrainzResponse<Release>>().await {
                 debug!(
                     "Found {} releases (filtering by score >= {})",
@@ -380,7 +421,7 @@ impl MusicbrainzProvider {
 
             let url = format!(
                 "{}/recording?query={}&limit=5&fmt=json",
-                MUSICBRAINZ_API, encoded_query
+                self.api_base, encoded_query
             );
             debug!("Searching MusicBrainz Recordings: {}", url);
 
@@ -393,7 +434,15 @@ impl MusicbrainzProvider {
             }
 
             let mut cover_sources = Vec::new();
-            if let Ok(response) = self.client.get(&url).send().await {
+            let response = match self.client.get(&url).send().await {
+                Ok(response) => Some(response),
+                Err(error) => {
+                    debug!("MusicBrainz track search failed: {error}");
+                    warn!("MusicBrainz track search failed: {}", error.without_url());
+                    None
+                }
+            };
+            if let Some(response) = response {
                 if let Ok(data) = response.json::<MusicBrainzResponse<Recording>>().await {
                     debug!(
                         "Found {} recordings (filtering by score >= {})",
@@ -644,5 +693,38 @@ impl CoverArtProvider for MusicbrainzProvider {
     ) -> Result<Option<CoverResult>, CoverArtError> {
         self.process(ArtSource::Url(String::new()), metadata_source, cancel)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::logfile::test_support::install_file_logger;
+
+    #[tokio::test]
+    async fn search_warnings_never_contain_the_query() {
+        const TITLE: &str = "PLANTED SECRET TRACK TITLE 7c1d44";
+        let log_path = install_file_logger();
+
+        // A closed port refuses the connection, so the request error carries
+        // the full search URL with the title in its query.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let provider = MusicbrainzProvider::with_bases(
+            MusicbrainzConfig::default(),
+            &format!("http://127.0.0.1:{port}"),
+            &format!("http://127.0.0.1:{port}"),
+        );
+        let found = provider
+            .search_album(TITLE, &[TITLE], &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(found.is_none());
+
+        let text = std::fs::read_to_string(&log_path).unwrap();
+        assert!(text.contains("MusicBrainz release group search failed"));
+        assert!(!text.contains(TITLE), "log file leaked the title: {text}");
     }
 }
