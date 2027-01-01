@@ -119,23 +119,25 @@ chmod +x mprisence-*.AppImage
 ./mprisence-*.AppImage
 ```
 
-Without FUSE, you can start the AppImage with `--appimage-extract-and-run`. Login start and the browser connection need FUSE, so use the prebuilt archive instead.
+The AppImage needs FUSE. If your system does not have it, use the [prebuilt archive](#other-linux-prebuilt).
 
 ##### Use the `mprisence` command with the AppImage
 
-If `mprisence` is already installed another way, remove that copy first or skip this step. Put the AppImage at `~/.local/bin/mprisence` to use it as the `mprisence` command:
+To use the `mprisence` command, move the AppImage to `~/.local/bin`:
 
 ```bash
-chmod +x mprisence-v1.12.2-x86_64.AppImage
 mkdir -p ~/.local/bin
-mv -i mprisence-v1.12.2-x86_64.AppImage ~/.local/bin/mprisence
+mv -i mprisence-*.AppImage ~/.local/bin/mprisence
 ```
 
-`mprisence` opens the app. `mprisence web install` runs a command. Make sure `~/.local/bin` is in your `PATH`.
+If Gear Lever or AppImageLauncher already moved the file, link to it instead. Use the path where your tool put it:
 
-Moving a new version to `~/.local/bin/mprisence` keeps autostart, the tray icon and the browser bridge working. If you already turned those on, turn them on again once after this first move.
+```bash
+mkdir -p ~/.local/bin
+ln -s ~/AppImages/mprisence.appimage ~/.local/bin/mprisence
+```
 
-To set up the browser bridge from a terminal, run `mprisence web install`. You can also open Settings and use **Set up** in **Browser extension**. The **App menu** row in Settings adds or removes the AppImage from your app menu.
+If you move the file later, turn autostart, the tray icon and the browser extension on again in Settings.
 
 #### Other Linux (prebuilt)
 
@@ -162,19 +164,15 @@ cargo install --path desktop   # the desktop app, optional
 
 ### Uninstall
 
-For an AppImage, open **Settings**, go to **Help**, and press **Uninstall** beside **Uninstall mprisence**. Confirm the dialog. The app stops mprisence, removes its login, app menu and browser entries, and moves the AppImage to the trash. Your settings stay on disk.
+AppImage: open **Settings > Help** and press **Uninstall**. Your settings are kept. Delete `~/.local/bin/mprisence` if you made a link.
 
-For every other install, turn off the tray icon in the app, then run:
+Other installs: turn off the tray icon in the app and run these commands. Then remove the package.
 
 ```bash
 mprisence autostart disable
 mprisence stop
 mprisence web uninstall
 ```
-
-`mprisence web uninstall` removes the browser connection for every copy, so if another copy stays, run `mprisence web install` from that copy afterwards.
-
-Remove the package with your package manager:
 
 ```bash
 # Debian / Ubuntu
@@ -192,16 +190,11 @@ cargo uninstall mprisence-desktop
 
 For the prebuilt archive, delete the files you copied from it.
 
-If you want your settings gone too, delete these folders after uninstalling:
+To delete your settings and saved data too:
 
-- `~/.config/mprisence`
-- `~/.cache/mprisence/cover_art`
-- `~/.cache/mprisence-desktop/icons`
-- `~/.local/share/mprisence`
-- `~/.local/state/mprisence`
-- `~/.local/state/mprisence-desktop`
-
-These are the default paths. `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME` and `XDG_STATE_HOME` change their parent folders.
+```bash
+rm -r ~/.config/mprisence ~/.cache/mprisence* ~/.local/share/mprisence ~/.local/state/mprisence*
+```
 
 ### 2. Start it
 
@@ -474,14 +467,12 @@ Bundled site support includes:
 
 #### Install native host
 
-For a regular installation:
+In the desktop app, open **Settings > Browser extension** and press **Set up**. You can also use the terminal:
 
 ```bash
 mprisence web install
 mprisence web doctor
 ```
-
-For an AppImage, run `./mprisence-*.AppImage web install`. The desktop app also has a **Set up** button under **Settings**, **Browser extension**.
 
 Open a supported site (e.g. music.youtube.com) and play a track. Check with `playerctl -l | grep mprisence_web`.
 
@@ -599,7 +590,7 @@ journalctl --user -u mprisence -f
 tail -f ~/.local/state/mprisence/service.log
 ```
 
-Without the desktop app, warnings and errors are saved in `~/.local/state/mprisence/service.log` (or `$XDG_STATE_HOME/mprisence/service.log`). With the desktop app, open **Settings**, **Help**, **Logs** and press **Show logs**, then **Open folder** to open the log folder.
+In the desktop app, open **Settings > Help** and press **Show logs**. Without the app, read `~/.local/state/mprisence/service.log`.
 
 ### Player detected, but presence still hidden
 
@@ -648,7 +639,7 @@ Snap Discord needs no setup.
 If you use Vesktop Flatpak, native IPC may need extra setup. See Vesktop guide for native applications:
 <https://github.com/flathub/dev.vencord.Vesktop?tab=readme-ov-file#native-applications>
 
-If problem persists, open an issue with the output of **Show logs** from **Settings**, **Help**, or include:
+If problem persists, open an issue with the text from **Settings > Help > Show logs**. Without the desktop app, include:
 
 - player name and `mprisence players list --detailed` output
 - relevant config snippet
