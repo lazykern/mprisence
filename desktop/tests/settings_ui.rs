@@ -1030,7 +1030,7 @@ fn the_uninstall_row_is_only_present_for_an_appimage() {
     let (harness, _) = page(snapshot(""), Tab::Settings);
     assert!(harness.query_by_label("Uninstall mprisence").is_none());
     let (mut harness, actions) = page(appimage_snapshot(), Tab::Settings);
-    harness.get_by_label("Uninstall mprisence");
+    harness.get_by_role_and_label(Role::Label, "Uninstall mprisence");
     click(&mut harness, Role::Button, "Uninstall mprisence");
     assert!(actions.borrow().contains(&UiAction::OpenUninstall));
 }
