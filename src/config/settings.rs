@@ -65,6 +65,79 @@ pub fn is_secret_path(path: &[String]) -> bool {
     })
 }
 
+/// Reads secret values directly from `config.toml` for local redaction.
+/// When the file cannot be parsed as TOML, falls back to scanning quoted
+/// assignments for the known secret keys.
+pub fn read_secret_values(path: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut secrets = Vec::new();
+    if let Ok(root) = toml::from_str::<toml::Value>(&text) {
+        for secret_path in SECRET_PATHS {
+            let value = secret_path
+                .iter()
+                .try_fold(&root, |cur, key| cur.get(*key))
+                .and_then(toml::Value::as_str)
+                .filter(|value| !value.is_empty());
+            if let Some(value) = value {
+                secrets.push(value.to_string());
+            }
+        }
+    } else {
+        for line in text.lines() {
+            for key in ["api_key", "user_hash"] {
+                if let Some(value) = scan_quoted_assignment(line, key) {
+                    if !value.is_empty() {
+                        secrets.push(value);
+                    }
+                }
+            }
+        }
+    }
+    secrets.sort();
+    secrets.dedup();
+    secrets
+}
+
+fn scan_quoted_assignment(line: &str, key: &str) -> Option<String> {
+    let mut rest = line;
+    while let Some(at) = rest.find(key) {
+        let before = rest[..at].chars().next_back();
+        let after = &rest[at + key.len()..];
+        if before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+            rest = after;
+            continue;
+        }
+        let after = after.trim_start();
+        let Some(after) = after.strip_prefix('=') else {
+            rest = after;
+            continue;
+        };
+        let after = after.trim_start();
+        let Some(quote) = after.chars().next().filter(|c| *c == '"' || *c == '\'') else {
+            rest = after;
+            continue;
+        };
+        let inner = &after[1..];
+        let mut value = String::new();
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' && quote == '"' {
+                if let Some(escaped) = chars.next() {
+                    value.push(escaped);
+                }
+            } else if ch == quote {
+                return Some(value);
+            } else {
+                value.push(ch);
+            }
+        }
+        return None;
+    }
+    None
+}
+
 fn read_user_toml(path: &Path) -> Result<toml::Value, String> {
     if !path.exists() {
         return Ok(toml::Value::Table(toml::map::Map::new()));

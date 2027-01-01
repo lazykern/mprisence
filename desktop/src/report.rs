@@ -31,7 +31,6 @@ pub struct ReportSnapshot {
     pub players: Vec<ReportPlayer>,
     pub config_error: Option<String>,
     pub sensitive_values: Vec<String>,
-    pub imgbb_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -56,7 +55,7 @@ pub struct ReportData {
     pub bridge_log: String,
     pub home: Option<String>,
     pub usernames: Vec<String>,
-    pub imgbb_key: Option<String>,
+    pub secrets: Vec<String>,
     pub sensitive_values: Vec<String>,
 }
 
@@ -91,18 +90,6 @@ fn visibility(player: &PlayerRow) -> String {
     }
 }
 
-fn imgbb_key(snapshot: &AppSnapshot) -> Option<String> {
-    let settings = snapshot.settings.as_ref()?;
-    let path = ["cover", "provider", "imgbb", "api_key"].map(str::to_string);
-    let entry = settings.entry(&path)?;
-    let value = entry
-        .effective
-        .as_ref()
-        .filter(|value| !value.is_null())
-        .unwrap_or(&entry.value);
-    value.as_str().map(str::to_string)
-}
-
 impl From<&AppSnapshot> for ReportSnapshot {
     fn from(snapshot: &AppSnapshot) -> Self {
         let service_off = snapshot.connection == ServiceConnection::Stopped;
@@ -126,18 +113,15 @@ impl From<&AppSnapshot> for ReportSnapshot {
         if let Some(state) = &snapshot.state {
             for activity in &state.activities {
                 push_sensitive(&mut sensitive_values, Some(&activity.details));
+                push_sensitive(&mut sensitive_values, Some(&activity.state));
                 push_sensitive(&mut sensitive_values, Some(&activity.large_text));
-                push_sensitive(&mut sensitive_values, Some(&activity.small_text));
                 push_sensitive(&mut sensitive_values, activity.cover_url.as_deref());
-                push_sensitive(&mut sensitive_values, activity.discord_error.as_deref());
             }
             if let Some(user) = &state.discord_user {
                 push_sensitive(&mut sensitive_values, Some(&user.name));
                 push_sensitive(&mut sensitive_values, user.avatar_url.as_deref());
             }
         }
-        let imgbb_key = imgbb_key(snapshot);
-        push_sensitive(&mut sensitive_values, imgbb_key.as_deref());
         sensitive_values.sort();
         sensitive_values.dedup();
         let config_error = snapshot
@@ -168,7 +152,6 @@ impl From<&AppSnapshot> for ReportSnapshot {
                 .collect(),
             config_error,
             sensitive_values,
-            imgbb_key,
         }
     }
 }
@@ -200,11 +183,15 @@ fn os_release_pretty_name(text: &str) -> Option<String> {
 }
 
 fn read_last_lines(path: &Path, count: usize) -> String {
-    let Ok(bytes) = fs::read(path) else {
-        return String::new();
-    };
-    let text = String::from_utf8_lossy(&bytes);
-    let lines: Vec<&str> = text.lines().collect();
+    let mut old = path.as_os_str().to_os_string();
+    old.push(".old");
+    let mut lines = Vec::new();
+    for file in [std::path::PathBuf::from(old), path.to_path_buf()] {
+        if let Ok(bytes) = fs::read(file) {
+            let text = String::from_utf8_lossy(&bytes);
+            lines.extend(text.lines().map(str::to_string));
+        }
+    }
     lines
         .get(lines.len().saturating_sub(count)..)
         .unwrap_or_default()
@@ -236,11 +223,12 @@ pub fn collect(snapshot: ReportSnapshot) -> ReportData {
         players,
         config_error,
         sensitive_values,
-        imgbb_key,
     } = snapshot;
     let startup = autostart::status();
     let bridge = web_bridge::status();
     let (home, usernames) = home_and_usernames();
+    let secrets =
+        mprisence::config::settings::read_secret_values(&mprisence::config::edit::config_path());
     let install = appimage::path()
         .map(|path| format!("AppImage at {}", path.display()))
         .or_else(|| {
@@ -287,7 +275,7 @@ pub fn collect(snapshot: ReportSnapshot) -> ReportData {
         bridge_log: read_last_lines(&logfile::state_dir().join("bridge.log"), 50),
         home,
         usernames,
-        imgbb_key,
+        secrets,
         sensitive_values,
     }
 }
@@ -349,12 +337,13 @@ fn path_continues(c: char) -> bool {
 
 fn replace_home(text: &str, home: &str) -> String {
     let home = percent_decode(home);
-    if home.is_empty() || home == "/" {
+    let home = home.trim_end_matches('/');
+    if home.is_empty() {
         return text.to_string();
     }
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(at) = rest.find(&home) {
+    while let Some(at) = rest.find(home) {
         let end = at + home.len();
         let boundary = rest[end..]
             .chars()
@@ -364,7 +353,7 @@ fn replace_home(text: &str, home: &str) -> String {
         if boundary {
             out.push('~');
         } else {
-            out.push_str(&home);
+            out.push_str(home);
         }
         rest = &rest[end..];
     }
@@ -383,7 +372,7 @@ fn replace_username(text: &str, username: &str) -> String {
         let before = rest[..at].chars().next_back();
         let after = rest[end..].chars().next();
         let path_part = before.is_none_or(|c| c == '/')
-            && after.is_none_or(|c| c == '/')
+            && after.is_none_or(|c| !path_continues(c))
             && !rest[..at].ends_with("://");
         out.push_str(&rest[..at]);
         if path_part {
@@ -433,16 +422,31 @@ fn redact_query_keys(text: &str) -> String {
     out
 }
 
-pub fn redact(text: &str, data: &ReportData) -> String {
-    let mut text = percent_decode(text);
-    let mut secrets = data.sensitive_values.clone();
-    push_sensitive(&mut secrets, data.imgbb_key.as_deref());
-    secrets.sort();
-    secrets.dedup();
-    secrets.sort_by_key(|value| std::cmp::Reverse(value.len()));
-    for secret in secrets.iter().filter(|value| !value.is_empty()) {
-        text = text.replace(secret, "[removed]");
+fn redact_values(mut text: String, values: &[String], min_chars: usize) -> String {
+    let mut values: Vec<&str> = values
+        .iter()
+        .map(String::as_str)
+        .filter(|value| value.chars().count() >= min_chars)
+        .collect();
+    values.sort();
+    values.dedup();
+    values.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    for value in values {
+        text = text.replace(value, "[removed]");
     }
+    text
+}
+
+fn redact_log_text(text: &str, data: &ReportData) -> String {
+    let text = redact_query_keys(text);
+    let text = redact_values(text, &data.sensitive_values, 4);
+    let text = percent_decode(&text);
+    let text = redact_query_keys(&text);
+    redact_values(text, &data.sensitive_values, 4)
+}
+
+fn redact_always(text: &str, data: &ReportData) -> String {
+    let mut text = redact_values(text.to_string(), &data.secrets, 1);
     if let Some(home) = &data.home {
         text = replace_home(&text, home);
     }
@@ -506,13 +510,16 @@ pub fn render(data: &ReportData) -> String {
         }
     }
     if let Some(error) = &data.config_error {
+        let error = redact_values(error.clone(), &data.sensitive_values, 4);
         let _ = writeln!(out, "\nConfig error: {error}");
     }
+    let service_log = redact_log_text(&data.service_log, data);
+    let bridge_log = redact_log_text(&data.bridge_log, data);
     out.push_str("\nService log (last 100 lines):\n");
-    push_log(&mut out, &data.service_log, 100);
+    push_log(&mut out, &service_log, 100);
     out.push_str("\nBridge log (last 50 lines):\n");
-    push_log(&mut out, &data.bridge_log, 50);
-    let body = redact(&out, data).replace('`', "'");
+    push_log(&mut out, &bridge_log, 50);
+    let body = redact_always(&out, data).replace('`', "'");
     format!("```\n{body}```")
 }
 
@@ -525,19 +532,21 @@ mod tests {
     fn redaction_covers_paths_identities_keys_and_fences() {
         let data = ReportData {
             app_version: "1.12.2".into(),
-            home: Some("/home/alice".into()),
+            home: Some("/home/alice/".into()),
             usernames: vec!["alice".into()],
-            imgbb_key: Some("imgbb-secret".into()),
+            secrets: vec!["imgbb-secret".into(), "catbox-hash".into()],
             sensitive_values: vec!["Song title".into(), "Discord User".into()],
             service_log: concat!(
                 "Song title /home/alice/Music/song.ogg ",
+                "\"/var/tmp/alice\": denied ",
+                "\"/home/alice\" ",
                 "file:///home/alice/Music/song.ogg ",
                 "%2Fhome%2Falice%2FMusic%2Fsong.ogg ",
                 "https://imgbb.test/upload?key=imgbb-secret ",
-                "Discord User ```"
+                "catbox-hash Discord User ```"
             )
             .into(),
-            bridge_log: "https://example.test/?a=1&key=another-secret".into(),
+            bridge_log: "https://example.test/?a=1&key=another%26SECRET_TAIL".into(),
             ..Default::default()
         };
         let report = render(&data);
@@ -545,15 +554,83 @@ mod tests {
             "Song title",
             "Discord User",
             "/home/alice",
+            "/var/tmp/alice",
             "%2Fhome%2Falice",
             "imgbb-secret",
-            "another-secret",
+            "catbox-hash",
+            "another",
+            "SECRET_TAIL",
         ] {
             assert!(!report.contains(private), "{private} remained in {report}");
         }
         assert!(report.contains('~'));
         assert!(report.contains("[removed]"));
         assert_eq!(report.matches("```").count(), 2);
+    }
+
+    #[test]
+    fn short_titles_and_player_names_do_not_corrupt_fixed_fields() {
+        let mut snapshot = AppSnapshot {
+            connection: ServiceConnection::Running,
+            state: Some(ServiceState {
+                version: "1.12.1".into(),
+                discord_connected: true,
+                activities: vec![ActivityInfo {
+                    details: "1".into(),
+                    state: "Artist Name".into(),
+                    small_text: "VLC".into(),
+                    discord_error: Some("socket closed".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        snapshot.players.push(PlayerRow {
+            name: "VLC".into(),
+            id: "player:vlc".into(),
+            title: Some("yes".into()),
+            running: true,
+            shown: true,
+            ..Default::default()
+        });
+        let report_snapshot = ReportSnapshot::from(&snapshot);
+        assert!(report_snapshot
+            .sensitive_values
+            .contains(&"Artist Name".into()));
+        assert!(!report_snapshot.sensitive_values.contains(&"VLC".into()));
+        assert!(!report_snapshot
+            .sensitive_values
+            .contains(&"socket closed".into()));
+
+        let report = render(&ReportData {
+            app_version: "1.12.2".into(),
+            service_version: Some("1.12.1".into()),
+            discord_connected: true,
+            players: report_snapshot.players,
+            sensitive_values: report_snapshot.sensitive_values,
+            service_log: "failed for Artist Name with socket closed\n".into(),
+            ..Default::default()
+        });
+        assert!(report.contains("App version: 1.12.2"));
+        assert!(report.contains("Service version: 1.12.1"));
+        assert!(report.contains("Discord connected: yes"));
+        assert!(report.contains("Player: VLC"));
+        assert!(!report.contains("Artist Name"));
+        assert!(report.contains("socket closed"));
+    }
+
+    #[test]
+    fn read_last_lines_includes_the_rotated_old_file() {
+        let root =
+            std::env::temp_dir().join(format!("mprisence-report-old-log-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("service.log");
+        fs::write(root.join("service.log.old"), "old-1\nold-2\n").unwrap();
+        fs::write(&path, "new-1\n").unwrap();
+        assert_eq!(read_last_lines(&path, 2), "old-2\nnew-1");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
