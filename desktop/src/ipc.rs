@@ -13,6 +13,7 @@ use dbus::blocking::Connection;
 use dbus::message::{MatchRule, MessageType};
 use dbus::Path as DbusPath;
 use mprisence::config::{config_error_with_line, edit::config_path, load_config_from_file};
+use mprisence::web_bridge::{self, BridgeStatus, InstallReport};
 use mprisence::{dbus_api, service};
 use serde::de::DeserializeOwned;
 
@@ -471,6 +472,11 @@ pub enum BackendEvent {
         tray: bool,
         error: Option<(&'static str, String)>,
     },
+    BridgeStatus(BridgeStatus),
+    BridgeInstalled {
+        report: InstallReport,
+        status: BridgeStatus,
+    },
     Card(card::Reply),
     Error(String),
     Players(PageReply),
@@ -499,6 +505,9 @@ pub enum BackendCommand {
     RestoreDefaults,
     UndoRestore,
     ReadStartup,
+    ReadBrowserStatus,
+    SetUpBrowser,
+    RepairBrowserBridge,
     SetLogin(bool),
     SetTray(bool),
     Card(card::Action),
@@ -513,9 +522,12 @@ fn merge_refreshes(queued: Vec<BackendCommand>) -> (Vec<BackendCommand>, bool) {
         .collect();
     let refresh = rest.len() < total
         || rest.iter().any(|c| match c {
-            BackendCommand::OpenPath(_) | BackendCommand::ReadStartup | BackendCommand::Card(_) => {
-                false
-            }
+            BackendCommand::OpenPath(_)
+            | BackendCommand::ReadStartup
+            | BackendCommand::ReadBrowserStatus
+            | BackendCommand::SetUpBrowser
+            | BackendCommand::RepairBrowserBridge
+            | BackendCommand::Card(_) => false,
             BackendCommand::Players(request) => request.writes(),
             _ => true,
         });
@@ -711,6 +723,17 @@ impl Worker {
                 self.send(BackendEvent::RestoreUndone(result));
             }
             BackendCommand::ReadStartup => self.send_startup(None),
+            BackendCommand::ReadBrowserStatus => {
+                self.send(BackendEvent::BridgeStatus(web_bridge::status()));
+            }
+            BackendCommand::SetUpBrowser => {
+                let report = web_bridge::install_blocking(&[]);
+                let status = web_bridge::status();
+                self.send(BackendEvent::BridgeInstalled { report, status });
+            }
+            BackendCommand::RepairBrowserBridge => {
+                let _ = web_bridge::repair_appimage_wrapper();
+            }
             BackendCommand::Card(action) => {
                 self.send(BackendEvent::Card(card::run(self.conn.as_ref(), action)));
             }

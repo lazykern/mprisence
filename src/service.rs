@@ -50,28 +50,46 @@ fn is_valid_daemon_candidate(candidate: &Path, real_current: &Path) -> bool {
     fs::canonicalize(candidate).ok().as_deref() != Some(real_current)
 }
 
-pub fn find_daemon_exe() -> Result<PathBuf, String> {
+fn find_executable(name: &str) -> Result<PathBuf, String> {
     let current =
         env::current_exe().map_err(|e| format!("Could not resolve current program path: {e}"))?;
-    let real_current = fs::canonicalize(&current).unwrap_or_else(|_| current.clone());
-    if real_current.file_name().and_then(|n| n.to_str()) == Some(DAEMON_NAME) {
+    find_executable_from(name, &current, env::var_os("PATH"))
+}
+
+fn find_executable_from(
+    name: &str,
+    current: &Path,
+    path: Option<OsString>,
+) -> Result<PathBuf, String> {
+    let real_current = fs::canonicalize(current).unwrap_or_else(|_| current.to_path_buf());
+    if real_current.file_name().and_then(|n| n.to_str()) == Some(name) {
         return Ok(real_current);
     }
     if let Some(dir) = real_current.parent() {
-        let candidate = dir.join(DAEMON_NAME);
+        let candidate = dir.join(name);
         if is_valid_daemon_candidate(&candidate, &real_current) {
             return Ok(candidate);
         }
     }
-    if let Some(path) = env::var_os("PATH") {
+    if let Some(path) = path {
         for dir in env::split_paths(&path) {
-            let candidate = dir.join(DAEMON_NAME);
+            let candidate = dir.join(name);
             if is_valid_daemon_candidate(&candidate, &real_current) {
                 return Ok(candidate);
             }
         }
     }
-    Err("Could not find mprisenced next to mprisence or in PATH.".to_string())
+    Err(format!(
+        "Could not find {name} next to the current program or in PATH."
+    ))
+}
+
+pub fn find_daemon_exe() -> Result<PathBuf, String> {
+    find_executable(DAEMON_NAME)
+}
+
+pub fn find_mprisence_exe() -> Result<PathBuf, String> {
+    find_executable("mprisence")
 }
 
 pub(crate) fn daemon_command() -> Result<(PathBuf, &'static [&'static str]), String> {
@@ -440,6 +458,76 @@ pub fn stop() -> Result<String, String> {
     } else {
         "mprisence stopped".to_string()
     })
+}
+
+#[cfg(test)]
+mod executable_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn temp_dir() -> PathBuf {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = env::temp_dir().join(format!(
+            "mprisence-executable-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn executable(path: &Path) {
+        fs::write(path, b"binary").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn mprisence_is_resolved_beside_the_desktop_program() {
+        let dir = temp_dir();
+        let current = dir.join("mprisence-desktop");
+        let expected = dir.join("mprisence");
+        executable(&current);
+        executable(&expected);
+        assert_eq!(
+            find_executable_from("mprisence", &current, None).unwrap(),
+            expected
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mprisence_can_be_the_current_program_or_come_from_path() {
+        let dir = temp_dir();
+        let current = dir.join("mprisence");
+        executable(&current);
+        assert_eq!(
+            find_executable_from("mprisence", &current, None).unwrap(),
+            current
+        );
+
+        let other = temp_dir();
+        let desktop = other.join("mprisence-desktop");
+        let on_path = dir.join("mprisence");
+        executable(&desktop);
+        assert_eq!(
+            find_executable_from("mprisence", &desktop, Some(dir.as_os_str().to_os_string()))
+                .unwrap(),
+            on_path
+        );
+        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(other).unwrap();
+    }
+
+    #[test]
+    fn a_missing_mprisence_is_an_error() {
+        let dir = temp_dir();
+        let current = dir.join("mprisence-desktop");
+        executable(&current);
+        assert!(find_executable_from("mprisence", &current, None).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[cfg(test)]

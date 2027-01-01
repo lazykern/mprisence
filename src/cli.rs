@@ -567,11 +567,23 @@ impl Command {
                 }
             },
             Command::Web { command } => match command {
-                WebCommand::Install { browser } => mprisence::web_bridge::install(browser).await,
-                WebCommand::Uninstall { browser } => {
-                    mprisence::web_bridge::uninstall(browser).await
+                WebCommand::Install { browser } => {
+                    let report = mprisence::web_bridge::install(browser).await;
+                    print_install_report(&report);
+                    if let Some(error) = report.error() {
+                        return Err(Error::Settings(error));
+                    }
                 }
-                WebCommand::Doctor => mprisence::web_bridge::doctor().await,
+                WebCommand::Uninstall { browser } => {
+                    let report = mprisence::web_bridge::uninstall(browser).await;
+                    print_uninstall_report(&report);
+                    if let Some(error) = report.error {
+                        return Err(Error::Settings(error));
+                    }
+                }
+                WebCommand::Doctor => {
+                    print_doctor_report(&mprisence::web_bridge::doctor().await);
+                }
                 WebCommand::Host => mprisence::web_bridge::run_host().await,
                 WebCommand::DebugFakePlayer { mpris_name } => {
                     mprisence::web_bridge::debug_fake_player(mpris_name).await
@@ -596,6 +608,99 @@ impl Command {
             },
         }
         Ok(())
+    }
+}
+
+fn print_install_report(report: &mprisence::web_bridge::InstallReport) {
+    if let Err(error) = &report.binary {
+        println!("✗ Binary: {error}");
+    }
+    if let Some(error) = &report.error {
+        println!("✗ {error}");
+    }
+    for result in &report.results {
+        match &result.result {
+            Ok(()) => println!("✓ {}: {}", result.browser, result.manifest_path.display()),
+            Err(error) => println!(
+                "✗ {}: {} ({error})",
+                result.browser,
+                result.manifest_path.display()
+            ),
+        }
+    }
+    if report.error().is_none() {
+        println!("Done. You may need to restart browser.");
+        println!();
+        println!("Install the extension if you haven't:");
+        println!("  Firefox:  {}", mprisence::web_bridge::FIREFOX_STORE_URL);
+        println!("  Chrome:   {}", mprisence::web_bridge::CHROME_STORE_URL);
+    }
+}
+
+fn print_uninstall_report(report: &mprisence::web_bridge::UninstallReport) {
+    for (browser, path) in &report.removed {
+        println!("✗ Removed {browser}: {}", path.display());
+    }
+    for (browser, path) in &report.missing {
+        println!("  {browser} manifest not found: {}", path.display());
+    }
+    if let Some(path) = &report.wrapper_removed {
+        println!("✗ Removed wrapper: {}", path.display());
+    }
+    if let Some(error) = &report.error {
+        println!("✗ {error}");
+    }
+}
+
+fn print_doctor_report(report: &mprisence::web_bridge::DoctorReport) {
+    use mprisence::web_bridge::BridgeState;
+
+    println!("🧑‍⚕️ mprisence web doctor\n");
+    match &report.binary {
+        Ok(path) => println!("✓ Binary: {}", path.display()),
+        Err(error) => println!("✗ Binary: {error}"),
+    }
+    if let Some(error) = &report.status.error {
+        println!("✗ Could not inspect browser manifests: {error}");
+    }
+    for browser in &report.status.browsers {
+        let path = browser.manifest_path.display();
+        match browser.state {
+            BridgeState::NotSetUp => {
+                println!("✗ {} manifest: not found at {path}", browser.browser)
+            }
+            BridgeState::Ready => println!("✓ {} manifest: {path} (binary OK)", browser.browser),
+            BridgeState::Stale => println!(
+                "⚠ {} manifest: {path} ({})",
+                browser.browser,
+                browser.reason.as_deref().unwrap_or("binary missing/stale")
+            ),
+            BridgeState::Unreadable => println!(
+                "✗ {} manifest: {path} ({})",
+                browser.browser,
+                browser.reason.as_deref().unwrap_or("read error")
+            ),
+        }
+    }
+    if report.dbus_available {
+        println!("✓ D-Bus session bus: available");
+    } else {
+        println!("✗ D-Bus session bus: DBUS_SESSION_BUS_ADDRESS not set");
+    }
+    match &report.competing_players {
+        Ok(names) if names.is_empty() => println!("✓ No competing browser MPRIS players detected"),
+        Ok(names) => {
+            println!(
+                "⚠ Competing MPRIS player(s) present alongside mprisence: {}",
+                names.join(", ")
+            );
+            println!("  These publish the SAME media as the bridge → duplicate players.");
+            println!("  Disable the browser's built-in integration to remove duplicates:");
+            println!("    Firefox:  set media.hardwaremediakeys.enabled = false in about:config");
+            println!("    Chromium: launch with --disable-features=HardwareMediaKeyHandling,MediaSessionService");
+            println!("    Plasma:   disable the 'Plasma Integration' browser extension");
+        }
+        Err(error) => println!("⚠ Could not scan D-Bus for competing players: {error}"),
     }
 }
 

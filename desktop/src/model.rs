@@ -1,4 +1,5 @@
 use mprisence::config::load_config_from_file;
+use mprisence::web_bridge::BridgeStatus;
 use std::path::Path;
 use std::time::Instant;
 
@@ -372,6 +373,8 @@ pub struct AppSnapshot {
     pub tray_note_closed: bool,
     pub theme: ColorScheme,
     pub busy_players: Vec<String>,
+    pub bridge: Option<BridgeStatus>,
+    pub bridge_setup_error: Option<String>,
 }
 
 impl Default for AppSnapshot {
@@ -398,6 +401,8 @@ impl Default for AppSnapshot {
             tray_note_closed: false,
             theme: ColorScheme::Light,
             busy_players: Vec::new(),
+            bridge: None,
+            bridge_setup_error: None,
         }
     }
 }
@@ -548,6 +553,7 @@ pub enum UiAction {
     SetTray(bool),
     ReadStartup,
     OpenBrowserHelp,
+    SetUpBrowser,
     Players(crate::app::players::Action),
     Card(crate::app::card::Action),
 }

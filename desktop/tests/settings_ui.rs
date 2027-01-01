@@ -8,6 +8,7 @@ use egui::accesskit::Role;
 use egui::{Key, Modifiers};
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::Harness;
+use mprisence::web_bridge::{BridgeState, BridgeStatus, BrowserStatus};
 use mprisence_desktop::app::{Tab, View};
 use mprisence_desktop::model::{
     AppSnapshot, BrokenConfig, ServiceConnection, ServiceState, UiAction,
@@ -42,6 +43,24 @@ fn snapshot(text: &str) -> AppSnapshot {
         ..Default::default()
     };
     snap.config.path = "/home/user/.config/mprisence/config.toml".into();
+    snap
+}
+
+fn browser(name: &str, state: BridgeState) -> BrowserStatus {
+    BrowserStatus {
+        browser: name.into(),
+        state,
+        manifest_path: format!("/tmp/{name}.json").into(),
+        reason: None,
+    }
+}
+
+fn bridge_snapshot(browsers: Vec<BrowserStatus>) -> AppSnapshot {
+    let mut snap = snapshot("");
+    snap.bridge = Some(BridgeStatus {
+        browsers,
+        error: None,
+    });
     snap
 }
 
@@ -147,7 +166,8 @@ fn the_page_has_every_setting_it_is_the_home_of() {
     for name in [
         "Open the settings file",
         "Restore defaults",
-        "Set up the browser extension",
+        "Set up",
+        "Get the extension",
         "Cover sources",
         "Every player",
         "Allow only some",
@@ -840,4 +860,55 @@ fn a_typed_hidden_value_stays_over_a_mended_file_until_saved() {
             vec![Change::set(&key(setting), "fake123")]
         );
     }
+}
+
+#[test]
+fn browser_setup_and_extension_help_are_separate_actions() {
+    let (mut harness, actions) = page(snapshot(""), Tab::Settings);
+    harness.get_by_label("Helps when a website is missing or shows the wrong title.");
+    click(&mut harness, Role::Button, "Set up");
+    click(&mut harness, Role::Button, "Get the extension");
+    assert!(actions.borrow().contains(&UiAction::SetUpBrowser));
+    assert!(actions.borrow().contains(&UiAction::OpenBrowserHelp));
+}
+
+#[test]
+fn a_ready_browser_has_the_ready_text_and_setup_button() {
+    let snap = bridge_snapshot(vec![browser("Firefox", BridgeState::Ready)]);
+    let (harness, _) = page(snap, Tab::Settings);
+    harness
+        .get_by_label("Ready. Restart your browser, then add the extension if you do not have it.");
+    harness.get_by_role_and_label(Role::Button, "Set up");
+}
+
+#[test]
+fn stale_then_unreadable_then_ready_is_the_status_priority() {
+    let snap = bridge_snapshot(vec![
+        browser("Firefox", BridgeState::Ready),
+        browser("Chromium", BridgeState::Unreadable),
+        browser("Google Chrome", BridgeState::Stale),
+    ]);
+    let (harness, _) = page(snap, Tab::Settings);
+    harness.get_by_label("The browser connection points to a missing file. Set it up again.");
+    harness.get_by_role_and_label(Role::Button, "Set up again");
+
+    let snap = bridge_snapshot(vec![
+        browser("Firefox", BridgeState::Ready),
+        browser("Chromium", BridgeState::Unreadable),
+        browser("Google Chrome", BridgeState::Unreadable),
+    ]);
+    let (harness, _) = page(snap, Tab::Settings);
+    harness.get_by_label("Could not read the browser connection for Chromium. Set it up again.");
+    assert!(harness
+        .query_by_label("Could not read the browser connection for Google Chrome. Set it up again.")
+        .is_none());
+}
+
+#[test]
+fn a_setup_failure_wins_over_every_browser_state() {
+    let mut snap = bridge_snapshot(vec![browser("Firefox", BridgeState::Ready)]);
+    snap.bridge_setup_error = Some("permission denied".into());
+    let (harness, _) = page(snap, Tab::Settings);
+    harness.get_by_label("Could not set up the browser connection: permission denied");
+    harness.get_by_role_and_label(Role::Button, "Set up again");
 }

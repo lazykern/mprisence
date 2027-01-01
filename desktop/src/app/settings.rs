@@ -1,12 +1,13 @@
 //! The Settings page.
 
-use egui::{RichText, Ui};
+use egui::Ui;
+use mprisence::web_bridge::BridgeState;
 
 use super::card::Part;
 use super::rows::{label_width, Rows};
 use crate::catalog::{Home, Kind, SETTINGS};
 use crate::controls;
-use crate::model::UiAction;
+use crate::model::{AppSnapshot, UiAction};
 use crate::store::key;
 use crate::theme::{self, SPACE_12, SPACE_4, SPACE_8};
 
@@ -50,6 +51,70 @@ pub enum Leads {
     Every {
         website: bool,
     },
+}
+
+struct BrowserPresentation {
+    text: String,
+    error: bool,
+    again: bool,
+}
+
+fn browser_presentation(snapshot: &AppSnapshot) -> BrowserPresentation {
+    if let Some(reason) = &snapshot.bridge_setup_error {
+        return BrowserPresentation {
+            text: format!("Could not set up the browser connection: {reason}"),
+            error: true,
+            again: true,
+        };
+    }
+    let status = snapshot.bridge.as_ref();
+    if let Some(reason) = status.and_then(|status| status.error.as_ref()) {
+        return BrowserPresentation {
+            text: format!("Could not read the browser connection: {reason}"),
+            error: true,
+            again: true,
+        };
+    }
+    let browsers = status.map_or(&[][..], |status| status.browsers.as_slice());
+    if browsers
+        .iter()
+        .any(|browser| browser.state == BridgeState::Stale)
+    {
+        return BrowserPresentation {
+            text: "The browser connection points to a missing file. Set it up again.".into(),
+            error: true,
+            again: true,
+        };
+    }
+    if let Some(browser) = browsers
+        .iter()
+        .find(|browser| browser.state == BridgeState::Unreadable)
+    {
+        return BrowserPresentation {
+            text: format!(
+                "Could not read the browser connection for {}. Set it up again.",
+                browser.browser
+            ),
+            error: true,
+            again: true,
+        };
+    }
+    if browsers
+        .iter()
+        .any(|browser| browser.state == BridgeState::Ready)
+    {
+        return BrowserPresentation {
+            text: "Ready. Restart your browser, then add the extension if you do not have it."
+                .into(),
+            error: false,
+            again: false,
+        };
+    }
+    BrowserPresentation {
+        text: "Helps when a website is missing or shows the wrong title.".into(),
+        error: false,
+        again: false,
+    }
 }
 
 pub fn show(ui: &mut Ui, rows: &mut Rows) -> Option<Leads> {
@@ -105,19 +170,27 @@ pub fn show(ui: &mut Ui, rows: &mut Rows) -> Option<Leads> {
             }
         }
     });
+    let browser = browser_presentation(rows.snapshot);
     labelled(ui, "Browser extension", |ui| {
         ui.vertical(|ui| {
-            if controls::button(ui, "Set up", "Set up the browser extension", true, &p) {
-                rows.actions.push(UiAction::OpenBrowserHelp);
+            ui.horizontal_wrapped(|ui| {
+                let setup_label = if browser.again {
+                    "Set up again"
+                } else {
+                    "Set up"
+                };
+                if controls::button(ui, setup_label, setup_label, true, &p) {
+                    rows.actions.push(UiAction::SetUpBrowser);
+                }
+                if controls::button(ui, "Get the extension", "Get the extension", true, &p) {
+                    rows.actions.push(UiAction::OpenBrowserHelp);
+                }
+            });
+            if browser.error {
+                controls::error_line(ui, &browser.text, &p);
+            } else {
+                controls::hint(ui, &browser.text, &p);
             }
-            ui.add(
-                egui::Label::new(
-                    RichText::new("Helps when a website is missing or shows the wrong title.")
-                        .font(theme::font_regular(13.0))
-                        .color(p.dim),
-                )
-                .wrap(),
-            );
         });
     });
 

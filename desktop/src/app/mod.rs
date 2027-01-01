@@ -68,6 +68,7 @@ impl DesktopApp {
             Arc::new(move || c.request_repaint())
         };
         let backend = BackendClient::spawn(backend_tx, wake_b);
+        backend.send(BackendCommand::RepairBrowserBridge);
         backend.send(BackendCommand::ReadStartup);
 
         let (portal_tx, portal_rx) = mpsc::channel();
@@ -222,6 +223,13 @@ impl DesktopApp {
                         self.view.forms.errors.insert(store::key(setting), reason);
                     }
                 }
+                BackendEvent::BridgeStatus(status) => {
+                    self.view.snapshot.bridge = Some(status);
+                }
+                BackendEvent::BridgeInstalled { report, status } => {
+                    self.view.snapshot.bridge_setup_error = report.error();
+                    self.view.snapshot.bridge = Some(status);
+                }
                 BackendEvent::Card(reply) => self.view.card.reply(reply),
                 BackendEvent::Players(reply) => {
                     if let players::Reply::Picture { url, result } = &reply {
@@ -309,10 +317,16 @@ impl DesktopApp {
                 UiAction::UndoRestore => self.backend.send(BackendCommand::UndoRestore),
                 UiAction::SetLogin(on) => self.backend.send(BackendCommand::SetLogin(on)),
                 UiAction::SetTray(on) => self.backend.send(BackendCommand::SetTray(on)),
-                UiAction::ReadStartup => self.backend.send(BackendCommand::ReadStartup),
+                UiAction::ReadStartup => {
+                    self.backend.send(BackendCommand::ReadStartup);
+                    self.backend.send(BackendCommand::ReadBrowserStatus);
+                }
                 UiAction::OpenBrowserHelp => {
                     self.backend
                         .send(BackendCommand::OpenPath(BROWSER_HELP_URL.to_string()));
+                }
+                UiAction::SetUpBrowser => {
+                    self.backend.send(BackendCommand::SetUpBrowser);
                 }
                 UiAction::Players(request) => {
                     self.backend.send(BackendCommand::Players(request));

@@ -116,7 +116,7 @@ fn notes(ui: &mut Ui, page: &mut PlayersPage, rows: &mut Rows, source: &Source) 
         None => {}
     }
     if source.unseen && source.website {
-        let button = ("Set up", "Set up the browser extension", true);
+        let button = ("Get the extension", "Get the extension", true);
         let text = "Not seen yet. Turn on Other websites in the browser extension, then play something there.";
         if widgets::note(ui, text, Some(button), &p) {
             rows.actions.push(UiAction::OpenBrowserHelp);

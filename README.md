@@ -119,6 +119,8 @@ chmod +x mprisence-*.AppImage
 ./mprisence-*.AppImage
 ```
 
+To set up the browser bridge from a terminal, run `./mprisence-*.AppImage mprisence web install`. You can also open Settings and use **Set up** in **Browser extension**.
+
 After you move the file or download a new version, turn autostart, the tray icon and the browser bridge on again.
 
 #### Other Linux (prebuilt)
@@ -415,10 +417,14 @@ Bundled site support includes:
 
 #### Install native host
 
+For a regular installation:
+
 ```bash
 mprisence web install
 mprisence web doctor
 ```
+
+For an AppImage, run `./mprisence-*.AppImage mprisence web install`. The desktop app also has a **Set up** button under **Settings**, **Browser extension**.
 
 Open a supported site (e.g. music.youtube.com) and play a track. Check with `playerctl -l | grep mprisence_web`.
 

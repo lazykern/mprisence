@@ -642,7 +642,7 @@ fn a_new_player_is_turned_on_and_an_unseen_website_says_so() {
     page.button("Back to Players");
     page.button("NTS Radio เพลง 🎧 settings");
     page.harness.get_by_label_contains("Not seen yet.");
-    page.button("Set up the browser extension");
+    page.button("Get the extension");
     assert!(page.actions.borrow().contains(&UiAction::OpenBrowserHelp));
 }
 
