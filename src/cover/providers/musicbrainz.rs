@@ -137,13 +137,13 @@ impl MusicbrainzProvider {
                 }
                 Err(e) => {
                     if e.is_timeout() {
-                        warn!("Cover art request timed out for {} ({})", entity_type, mbid);
+                        warn!("Cover art request timed out for {entity_type}");
+                        debug!("Cover art request timed out for {entity_type} ({mbid})");
                         return Ok(None);
                     }
+                    debug!("Network error fetching cover art for {entity_type} ({mbid}): {e}");
                     warn!(
-                        "Network error fetching cover art for {} ({}): {}",
-                        entity_type,
-                        mbid,
+                        "Network error fetching cover art for {entity_type}: {}",
                         e.without_url()
                     );
                     continue;
