@@ -106,9 +106,11 @@ fn collection_uses_isolated_local_data_without_a_service() {
     ] {
         assert!(!report.contains(private), "{private} remained in {report}");
     }
-    assert!(report.contains("mprisence is off, so some details are missing."));
-    assert!(report.contains("Firefox: not set up"));
-    assert!(!report.contains("No warnings or errors were saved."));
+    assert!(report.contains("Service: off,"));
+    assert!(report.contains("Browser setup: none"));
+    assert!(!report.contains("Discord:"));
+    assert!(!report.contains("Players:"));
+    assert!(!report.contains("No warnings or errors."));
 
     fs::write(
         &cfg_path,
@@ -146,11 +148,11 @@ fn collection_uses_isolated_local_data_without_a_service() {
     );
 
     let older = render(&collect(ReportSnapshot {
-        service_running: true,
+        service_version: Some("1.11.1".into()),
         ..Default::default()
     }));
-    assert!(older.contains("Service version: unavailable"));
-    assert!(!older.contains("mprisence is off, so some details are missing."));
+    assert!(older.contains(", service 1.11.1,"));
+    assert!(older.contains("Service: running,"));
     drop(environment);
     fs::remove_dir_all(root).unwrap();
 }

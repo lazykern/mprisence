@@ -599,7 +599,7 @@ journalctl --user -u mprisence -f
 tail -f ~/.local/state/mprisence/service.log
 ```
 
-Without the desktop app, warnings and errors are saved in `~/.local/state/mprisence/service.log` (or `$XDG_STATE_HOME/mprisence/service.log`). With the desktop app, open **Settings**, **Help**, **Report a problem** and press **Make a report**.
+Without the desktop app, warnings and errors are saved in `~/.local/state/mprisence/service.log` (or `$XDG_STATE_HOME/mprisence/service.log`). With the desktop app, open **Settings**, **Help**, **Logs** and press **Show logs**.
 
 ### Player detected, but presence still hidden
 
@@ -648,7 +648,7 @@ Snap Discord needs no setup.
 If you use Vesktop Flatpak, native IPC may need extra setup. See Vesktop guide for native applications:
 <https://github.com/flathub/dev.vencord.Vesktop?tab=readme-ov-file#native-applications>
 
-If problem persists, open an issue with the output of **Make a report** from **Settings**, **Help**, or include:
+If problem persists, open an issue with the output of **Show logs** from **Settings**, **Help**, or include:
 
 - player name and `mprisence players list --detailed` output
 - relevant config snippet

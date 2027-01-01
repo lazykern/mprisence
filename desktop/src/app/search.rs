@@ -248,7 +248,7 @@ pub fn find(text: &str, all: &[Source]) -> Found {
 
     if tokens
         .iter()
-        .all(|token| starts("report a problem make a report help", token))
+        .all(|token| starts("logs show logs report problem bug help", token))
     {
         found.help.push(HelpAction::MakeProblemReport);
     }
@@ -532,7 +532,7 @@ pub fn show(ui: &mut Ui, rows: &mut Rows, search: &mut Search) -> Option<Vec<Str
         for action in &found.help {
             match action {
                 HelpAction::MakeProblemReport => {
-                    if controls::button(ui, "Make a report", "Make a report", true, &rows.p) {
+                    if controls::button(ui, "Show logs", "Show logs", true, &rows.p) {
                         rows.actions.push(UiAction::MakeProblemReport);
                     }
                 }

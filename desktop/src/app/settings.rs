@@ -249,8 +249,8 @@ pub fn show(ui: &mut Ui, rows: &mut Rows) -> Option<Leads> {
     row(ui, rows, used);
 
     section(ui, rows, "Help", false);
-    labelled(ui, "Report a problem", |ui| {
-        if controls::button(ui, "Make a report", "Make a report", true, &p) {
+    labelled(ui, "Logs", |ui| {
+        if controls::button(ui, "Show logs", "Show logs", true, &p) {
             rows.actions.push(UiAction::MakeProblemReport);
         }
     });

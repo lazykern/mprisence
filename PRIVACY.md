@@ -93,7 +93,7 @@ Data is processed in real-time and is not persistently stored by the Extension o
 
 Warnings and errors are written to a local log file in `~/.local/state/mprisence` (or `$XDG_STATE_HOME/mprisence`). The file has a size limit and is never sent anywhere.
 
-Problem reports are assembled locally and are not uploaded. You choose what to paste into GitHub.
+Logs shown in the app are assembled locally and are not uploaded. You choose what to paste into GitHub.
 
 ## Data sharing
 

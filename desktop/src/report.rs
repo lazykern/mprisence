@@ -5,15 +5,14 @@ use mprisence::{
     web_bridge::{self, BridgeState},
 };
 
-use crate::model::{AppSnapshot, PlayerRow, ServiceConnection};
+use crate::model::{AppSnapshot, ServiceConnection};
 
 pub const ISSUES_URL: &str = "https://github.com/lazykern/mprisence/issues/new";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReportPlayer {
     pub name: String,
-    pub id: String,
-    pub visibility: String,
+    pub shown: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,7 +24,6 @@ pub struct ReportBrowser {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReportSnapshot {
     pub service_version: Option<String>,
-    pub service_running: bool,
     pub service_off: bool,
     pub discord_connected: bool,
     pub players: Vec<ReportPlayer>,
@@ -43,8 +41,6 @@ pub struct ReportData {
     pub desktop: String,
     pub session_type: String,
     pub systemd_available: bool,
-    pub systemd_installed: bool,
-    pub service_active: Option<bool>,
     pub start_at_login: bool,
     pub discord_connected: bool,
     pub browsers: Vec<ReportBrowser>,
@@ -62,31 +58,6 @@ pub struct ReportData {
 fn push_sensitive(values: &mut Vec<String>, value: Option<&str>) {
     if let Some(value) = value.filter(|value| !value.is_empty()) {
         values.push(value.to_string());
-    }
-}
-
-fn safe_reason(reason: &str) -> &str {
-    match reason {
-        "discord_connection" | "unreadable_player" | "waiting_for_cover" | "stalled"
-        | "allow_streaming" | "allowed_players" | "web_player_enabled" => reason,
-        "Blocked by allowed_players in config.toml." => "allowed_players",
-        "Turned off by web_player_enabled = false in config.toml." => "web_player_enabled",
-        _ => "unknown",
-    }
-}
-
-fn visibility(player: &PlayerRow) -> String {
-    let reason = player
-        .not_shown_reason
-        .as_deref()
-        .or(player.blocked_option.as_deref())
-        .or(player.blocked_reason.as_deref())
-        .map(safe_reason);
-    match (player.shown, reason) {
-        (true, None) => "shown".to_string(),
-        (true, Some(reason)) => format!("shown, not on Discord: {reason}"),
-        (false, Some(reason)) => format!("hidden: {reason}"),
-        (false, None) => "hidden".to_string(),
     }
 }
 
@@ -137,7 +108,6 @@ impl From<&AppSnapshot> for ReportSnapshot {
             });
         Self {
             service_version,
-            service_running,
             service_off,
             discord_connected: service_running && snapshot.discord_connected(),
             players: snapshot
@@ -146,8 +116,7 @@ impl From<&AppSnapshot> for ReportSnapshot {
                 .filter(|player| player.running)
                 .map(|player| ReportPlayer {
                     name: player.name.clone(),
-                    id: player.id.clone(),
-                    visibility: visibility(player),
+                    shown: player.shown,
                 })
                 .collect(),
             config_error,
@@ -217,7 +186,6 @@ fn home_and_usernames() -> (Option<String>, Vec<String>) {
 pub fn collect(snapshot: ReportSnapshot) -> ReportData {
     let ReportSnapshot {
         service_version,
-        service_running,
         service_off,
         discord_connected,
         players,
@@ -234,19 +202,14 @@ pub fn collect(snapshot: ReportSnapshot) -> ReportData {
         .or_else(|| {
             env::current_exe()
                 .ok()
-                .map(|path| format!("Program at {}", path.display()))
+                .map(|path| path.display().to_string())
         })
-        .unwrap_or_else(|| "Program path unavailable".to_string());
+        .unwrap_or_else(|| "unknown path".to_string());
     let distro = fs::read_to_string("/etc/os-release")
         .ok()
         .as_deref()
         .and_then(os_release_pretty_name)
         .unwrap_or_else(|| "Unknown".to_string());
-    let service_active = if service_running {
-        Some(true)
-    } else {
-        startup.systemd.active
-    };
     ReportData {
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         service_version,
@@ -256,8 +219,6 @@ pub fn collect(snapshot: ReportSnapshot) -> ReportData {
         desktop: env_text("XDG_CURRENT_DESKTOP"),
         session_type: env_text("XDG_SESSION_TYPE"),
         systemd_available: startup.systemd.available,
-        systemd_installed: startup.systemd.installed,
-        service_active,
         start_at_login: startup.enabled(),
         discord_connected,
         browsers: bridge
@@ -271,8 +232,8 @@ pub fn collect(snapshot: ReportSnapshot) -> ReportData {
         bridge_error: bridge.error,
         players,
         config_error,
-        service_log: read_last_lines(&logfile::state_dir().join("service.log"), 100),
-        bridge_log: read_last_lines(&logfile::state_dir().join("bridge.log"), 50),
+        service_log: read_last_lines(&logfile::state_dir().join("service.log"), 50),
+        bridge_log: read_last_lines(&logfile::state_dir().join("bridge.log"), 20),
         home,
         usernames,
         secrets,
@@ -280,35 +241,14 @@ pub fn collect(snapshot: ReportSnapshot) -> ReportData {
     }
 }
 
-fn state_name(state: BridgeState) -> &'static str {
-    match state {
-        BridgeState::NotSetUp => "not set up",
-        BridgeState::Ready => "set up",
-        BridgeState::Stale => "stale",
-        BridgeState::Unreadable => "unreadable",
-    }
-}
-
-fn yes_no(value: bool) -> &'static str {
-    if value {
-        "yes"
-    } else {
-        "no"
-    }
-}
-
-fn push_log(out: &mut String, text: &str, count: usize) {
+fn tail_lines(text: &str, count: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
-    let text = lines
+    lines
         .get(lines.len().saturating_sub(count)..)
         .unwrap_or_default()
-        .join("\n");
-    if text.trim().is_empty() {
-        out.push_str("No warnings or errors were saved.\n");
-    } else {
-        out.push_str(text.trim_end_matches(['\r', '\n']));
-        out.push('\n');
-    }
+        .join("\n")
+        .trim_end_matches(['\r', '\n'])
+        .to_string()
 }
 
 fn percent_decode(text: &str) -> String {
@@ -471,67 +411,99 @@ fn redact_always(text: &str, data: &ReportData) -> String {
 
 pub fn render(data: &ReportData) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "App version: {}", data.app_version);
+    let _ = write!(out, "mprisence {}", data.app_version);
     if let Some(version) = &data.service_version {
-        let _ = writeln!(out, "Service version: {version}");
-    } else if data.service_off {
-        out.push_str("mprisence is off, so some details are missing.\n");
-    } else {
-        out.push_str("Service version: unavailable\n");
+        if version != &data.app_version {
+            let _ = write!(out, ", service {version}");
+        }
     }
-    let _ = writeln!(out, "Install: {}", data.install);
-    let _ = writeln!(out, "Distro: {}", data.distro);
-    let _ = writeln!(out, "Desktop: {}", data.desktop);
-    let _ = writeln!(out, "Session type: {}", data.session_type);
+    let _ = writeln!(out, ", {}", data.install);
     let _ = writeln!(
         out,
-        "Systemd user unit available: {}",
-        yes_no(data.systemd_available)
+        "{}, {}, {}",
+        data.distro, data.desktop, data.session_type
     );
-    let _ = writeln!(
-        out,
-        "Systemd user unit installed: {}",
-        yes_no(data.systemd_installed)
-    );
-    let _ = writeln!(
-        out,
-        "Service active: {}",
-        data.service_active.map_or("unknown", yes_no)
-    );
-    let _ = writeln!(out, "Start at login: {}", yes_no(data.start_at_login));
-    let _ = writeln!(out, "Discord connected: {}", yes_no(data.discord_connected));
-    out.push_str("\nBrowser connections:\n");
-    if data.browsers.is_empty() {
-        if let Some(error) = &data.bridge_error {
-            let _ = writeln!(out, "Could not read browser connections: {error}");
+
+    let service_state = if data.service_off { "off" } else { "running" };
+    let login = if data.start_at_login {
+        "starts at login"
+    } else {
+        "does not start at login"
+    };
+    let no_systemd = if data.systemd_available {
+        ""
+    } else {
+        ", no systemd"
+    };
+    let _ = writeln!(out, "Service: {service_state}, {login}{no_systemd}");
+
+    if !data.service_off {
+        let discord = if data.discord_connected {
+            "connected"
         } else {
-            out.push_str("No browser connections were found.\n");
-        }
+            "not connected"
+        };
+        let _ = writeln!(out, "Discord: {discord}");
+    }
+
+    let browser_list: Vec<String> = data
+        .browsers
+        .iter()
+        .filter_map(|browser| match browser.state {
+            BridgeState::NotSetUp => None,
+            BridgeState::Ready => Some(browser.name.clone()),
+            BridgeState::Stale => Some(format!("{} (stale)", browser.name)),
+            BridgeState::Unreadable => Some(format!("{} (unreadable)", browser.name)),
+        })
+        .collect();
+    if !browser_list.is_empty() {
+        let _ = writeln!(out, "Browser setup: {}", browser_list.join(", "));
+    } else if let Some(error) = &data.bridge_error {
+        let _ = writeln!(out, "Browser setup: could not read ({error})");
     } else {
-        for browser in &data.browsers {
-            let _ = writeln!(out, "{}: {}", browser.name, state_name(browser.state));
+        out.push_str("Browser setup: none\n");
+    }
+
+    if !data.service_off {
+        if data.players.is_empty() {
+            out.push_str("Players: none\n");
+        } else {
+            let players: Vec<String> = data
+                .players
+                .iter()
+                .map(|player| {
+                    let state = if player.shown { "shown" } else { "hidden" };
+                    format!("{} ({state})", player.name)
+                })
+                .collect();
+            let _ = writeln!(out, "Players: {}", players.join(", "));
         }
     }
-    out.push_str("\nOpen players:\n");
-    if data.players.is_empty() {
-        out.push_str("No open players.\n");
-    } else {
-        for player in &data.players {
-            let _ = writeln!(out, "Player: {}", player.name);
-            let _ = writeln!(out, "ID: {}", player.id);
-            let _ = writeln!(out, "Status: {}", player.visibility);
-        }
-    }
+
     if let Some(error) = &data.config_error {
         let error = redact_values(error.clone(), &data.sensitive_values, 4);
-        let _ = writeln!(out, "\nConfig error: {error}");
+        let _ = writeln!(out, "Config error: {error}");
     }
-    let service_log = redact_log_text(&data.service_log, data);
-    let bridge_log = redact_log_text(&data.bridge_log, data);
-    out.push_str("\nService log (last 100 lines):\n");
-    push_log(&mut out, &service_log, 100);
-    out.push_str("\nBridge log (last 50 lines):\n");
-    push_log(&mut out, &bridge_log, 50);
+
+    let service_log = tail_lines(&redact_log_text(&data.service_log, data), 50);
+    let bridge_log = tail_lines(&redact_log_text(&data.bridge_log, data), 20);
+    out.push('\n');
+    if service_log.trim().is_empty() && bridge_log.trim().is_empty() {
+        out.push_str("No warnings or errors.\n");
+    } else {
+        if !service_log.trim().is_empty() {
+            out.push_str(&service_log);
+            out.push('\n');
+        }
+        if !bridge_log.trim().is_empty() {
+            if !service_log.trim().is_empty() {
+                out.push('\n');
+            }
+            out.push_str("Browser bridge:\n");
+            out.push_str(&bridge_log);
+            out.push('\n');
+        }
+    }
     let body = redact_always(&out, data).replace('`', "'");
     format!("```\n{body}```")
 }
@@ -539,7 +511,7 @@ pub fn render(data: &ReportData) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{ActivityInfo, DiscordUser, ServiceState};
+    use crate::model::{ActivityInfo, DiscordUser, PlayerRow, ServiceState};
 
     #[test]
     fn redaction_covers_paths_identities_keys_and_fences() {
@@ -623,16 +595,22 @@ mod tests {
         let report = render(&ReportData {
             app_version: "1.12.2".into(),
             service_version: Some("1.12.1".into()),
+            install: "AppImage at ~/mprisence.AppImage".into(),
+            distro: "Example Linux".into(),
+            desktop: "GNOME".into(),
+            session_type: "wayland".into(),
+            systemd_available: true,
             discord_connected: true,
             players: report_snapshot.players,
             sensitive_values: report_snapshot.sensitive_values,
             service_log: "failed for Artist Name with socket closed\n".into(),
             ..Default::default()
         });
-        assert!(report.contains("App version: 1.12.2"));
-        assert!(report.contains("Service version: 1.12.1"));
-        assert!(report.contains("Discord connected: yes"));
-        assert!(report.contains("Player: VLC"));
+        assert!(
+            report.contains("mprisence 1.12.2, service 1.12.1, AppImage at ~/mprisence.AppImage")
+        );
+        assert!(report.contains("Discord: connected"));
+        assert!(report.contains("Players: VLC (shown)"));
         assert!(!report.contains("Artist Name"));
         assert!(report.contains("socket closed"));
     }
@@ -672,37 +650,100 @@ mod tests {
     }
 
     #[test]
+    fn compact_format_omits_default_and_offline_noise() {
+        let report = render(&ReportData {
+            app_version: "1.12.2".into(),
+            service_version: Some("1.12.2".into()),
+            install: "AppImage at /home/alice/Downloads/mprisence.AppImage".into(),
+            distro: "Ubuntu 22.04.5 LTS".into(),
+            desktop: "GNOME".into(),
+            session_type: "x11".into(),
+            systemd_available: true,
+            start_at_login: true,
+            discord_connected: true,
+            browsers: vec![
+                ReportBrowser {
+                    name: "Firefox".into(),
+                    state: BridgeState::Ready,
+                },
+                ReportBrowser {
+                    name: "Chromium".into(),
+                    state: BridgeState::NotSetUp,
+                },
+                ReportBrowser {
+                    name: "Google Chrome".into(),
+                    state: BridgeState::Stale,
+                },
+            ],
+            players: vec![
+                ReportPlayer {
+                    name: "VLC Media Player".into(),
+                    shown: true,
+                },
+                ReportPlayer {
+                    name: "Spotify".into(),
+                    shown: false,
+                },
+            ],
+            home: Some("/home/alice".into()),
+            usernames: vec!["alice".into()],
+            ..Default::default()
+        });
+        assert_eq!(
+            report,
+            concat!(
+                "```\n",
+                "mprisence 1.12.2, AppImage at ~/Downloads/mprisence.AppImage\n",
+                "Ubuntu 22.04.5 LTS, GNOME, x11\n",
+                "Service: running, starts at login\n",
+                "Discord: connected\n",
+                "Browser setup: Firefox, Google Chrome (stale)\n",
+                "Players: VLC Media Player (shown), Spotify (hidden)\n",
+                "\n",
+                "No warnings or errors.\n",
+                "```"
+            )
+        );
+    }
+
+    #[test]
     fn a_report_without_a_service_still_has_bounded_logs() {
-        let service_log = (0..105)
+        let service_log = (0..55)
             .map(|line| format!("line {line}"))
             .collect::<Vec<_>>()
             .join("\n");
-        let bridge_log = (0..55)
+        let bridge_log = (0..25)
             .map(|line| format!("bridge {line}"))
             .collect::<Vec<_>>()
             .join("\n");
         let report = render(&ReportData {
+            app_version: "1.12.2".into(),
+            install: "/usr/bin/mprisence-desktop".into(),
+            distro: "Arch Linux".into(),
+            desktop: "KDE".into(),
+            session_type: "wayland".into(),
             service_off: true,
             service_log,
             bridge_log,
             ..Default::default()
         });
-        assert!(report.contains("mprisence is off, so some details are missing."));
+        assert!(report.contains("Service: off, does not start at login, no systemd"));
+        assert!(!report.contains("Discord:"));
+        assert!(!report.contains("Players:"));
+        assert!(report.contains("Browser setup: none"));
         assert!(report.contains("line 5"));
         assert!(!report.contains("line 4\n"));
+        assert!(report.contains("Browser bridge:\n"));
         assert!(report.contains("bridge 5"));
         assert!(!report.contains("bridge 4\n"));
-        assert!(report.contains("Service log (last 100 lines):"));
-        assert!(report.contains("Bridge log (last 50 lines):"));
+        assert!(!report.contains("Service log"));
     }
 
     #[test]
     fn empty_logs_have_the_required_sentence() {
         let report = render(&ReportData::default());
-        assert_eq!(
-            report.matches("No warnings or errors were saved.").count(),
-            2
-        );
+        assert_eq!(report.matches("No warnings or errors.").count(), 1);
+        assert!(!report.contains("Browser bridge:"));
     }
 
     #[test]
@@ -742,7 +783,7 @@ mod tests {
         });
         let snapshot = ReportSnapshot::from(&snapshot);
         assert_eq!(snapshot.players[0].name, "VLC");
-        assert!(!snapshot.players[0].visibility.contains("Song title"));
+        assert!(snapshot.players[0].shown);
         assert!(snapshot.sensitive_values.contains(&"Song title".into()));
         assert!(snapshot.sensitive_values.contains(&"Discord User".into()));
         assert!(!format!("{:?}", snapshot.players).contains("Discord User"));

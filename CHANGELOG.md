@@ -6,7 +6,7 @@
 
 - Add bounded local log files for service and browser bridge warnings and errors.
 - Add browser bridge setup and status controls to Settings.
-- Add a local problem report with private values removed.
+- Add **Show logs** in Settings to read and copy the logs for a bug report, with private values removed.
 - Allow the AppImage to run the `mprisence` command with arguments.
 - Add an AppImage app-menu button in Settings.
 - Add an AppImage uninstall button in Settings.
@@ -15,6 +15,7 @@
 
 - Stop the browser bridge from writing song titles and page URLs to `/tmp/bridge-stderr.log`, delete the old file on start, and default bridge stderr logging to warnings and errors.
 - Fix the **Set up** button under **Settings**, **Browser extension**, which previously only opened the README instead of setting up the bridge.
+- Fix an AppImage renamed to `mprisence` being shown as an older version that is still running.
 
 ## [1.12.1] - 2026-12-31
 
