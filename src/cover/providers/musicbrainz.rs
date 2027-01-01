@@ -85,18 +85,24 @@ impl MusicbrainzProvider {
     const THUMBNAIL_SIZES: [u16; 3] = [500, 250, 1200];
 
     pub fn with_config(config: MusicbrainzConfig) -> Self {
-        Self::with_bases(config, MUSICBRAINZ_API, COVERART_API)
+        info!(
+            "Initializing MusicBrainz provider with min_score: {}",
+            config.min_score
+        );
+        Self {
+            client: create_shared_client(),
+            config,
+            api_base: MUSICBRAINZ_API.to_string(),
+            coverart_base: COVERART_API.to_string(),
+        }
     }
 
+    #[cfg(test)]
     pub(crate) fn with_bases(
         config: MusicbrainzConfig,
         api_base: &str,
         coverart_base: &str,
     ) -> Self {
-        info!(
-            "Initializing MusicBrainz provider with min_score: {}",
-            config.min_score
-        );
         Self {
             client: create_shared_client(),
             config,
