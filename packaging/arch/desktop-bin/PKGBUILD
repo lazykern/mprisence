@@ -2,7 +2,7 @@
 
 pkgname=mprisence-desktop-bin
 _pkgname=${pkgname%-bin}
-pkgver=v1.12.1
+pkgver=v1.12.2
 pkgrel=1
 pkgdesc="Desktop window and system tray for mprisence"
 arch=("x86_64")

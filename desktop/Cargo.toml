@@ -1,6 +1,6 @@
 [package]
 name = "mprisence-desktop"
-version = "1.12.1"
+version = "1.12.2"
 edition = "2021"
 license = "MIT"
 description = "Desktop window and system tray for mprisence"
@@ -10,7 +10,7 @@ name = "mprisence-desktop"
 path = "src/main.rs"
 
 [dependencies]
-mprisence = { version = "1.12.1", path = "..", default-features = false }
+mprisence = { version = "1.12.2", path = "..", default-features = false }
 libc = "0.2"
 resvg = { version = "0.51.0", default-features = false }
 eframe = { version = "0.38.1", default-features = false, features = [

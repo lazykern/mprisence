@@ -2776,7 +2776,7 @@ dependencies = [
 
 [[package]]
 name = "mprisence"
-version = "1.12.1"
+version = "1.12.2"
 dependencies = [
  "anitomy-ng",
  "async-trait",
@@ -2821,7 +2821,7 @@ dependencies = [
 
 [[package]]
 name = "mprisence-desktop"
-version = "1.12.1"
+version = "1.12.2"
 dependencies = [
  "base64 0.23.1",
  "dbus",

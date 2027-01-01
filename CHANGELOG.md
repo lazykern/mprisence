@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.12.2] - 2027-01-01
+
 ### Added
 
 - Add bounded local log files for service and browser bridge warnings and errors.
