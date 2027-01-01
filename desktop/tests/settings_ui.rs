@@ -8,6 +8,7 @@ use egui::accesskit::Role;
 use egui::{Key, Modifiers};
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::Harness;
+use mprisence::appmenu::Status as AppMenuStatus;
 use mprisence::web_bridge::{BridgeState, BridgeStatus, BrowserStatus};
 use mprisence_desktop::app::{Tab, View};
 use mprisence_desktop::model::{
@@ -950,4 +951,47 @@ fn settings_search_finds_the_problem_report_button() {
     search(&mut harness, "report a problem");
     click(&mut harness, Role::Button, "Make a report");
     assert!(actions.borrow().contains(&UiAction::MakeProblemReport));
+}
+
+#[test]
+fn the_app_menu_row_is_absent_outside_an_appimage() {
+    let (harness, _) = page(snapshot(""), Tab::Settings);
+    assert!(harness.query_by_label("App menu").is_none());
+    assert!(harness
+        .query_by_role_and_label(Role::Button, "Add mprisence")
+        .is_none());
+}
+
+#[test]
+fn the_app_menu_row_adds_and_removes_the_entry() {
+    let mut snap = snapshot("");
+    snap.app_menu = Some(AppMenuStatus::default());
+    let (mut harness, actions) = page(snap, Tab::Settings);
+    harness.get_by_label("App menu");
+    harness.get_by_label("Lets you open mprisence from your app menu.");
+    click(&mut harness, Role::Button, "Add mprisence");
+    assert!(actions.borrow().contains(&UiAction::SetAppMenu(true)));
+
+    let mut snap = snapshot("");
+    snap.app_menu = Some(AppMenuStatus {
+        installed: true,
+        error: None,
+    });
+    let (mut harness, actions) = page(snap, Tab::Settings);
+    harness.get_by_label("mprisence is in your app menu.");
+    click(&mut harness, Role::Button, "Remove from app menu");
+    assert!(actions.borrow().contains(&UiAction::SetAppMenu(false)));
+}
+
+#[test]
+fn the_app_menu_row_shows_the_failure_reason() {
+    let mut snap = snapshot("");
+    snap.app_menu = Some(AppMenuStatus {
+        installed: false,
+        error: Some("another menu entry with this name already exists".into()),
+    });
+    let (harness, _) = page(snap, Tab::Settings);
+    harness.get_by_label(
+        "Could not change the app menu: another menu entry with this name already exists",
+    );
 }

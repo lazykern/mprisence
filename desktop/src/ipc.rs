@@ -14,7 +14,7 @@ use dbus::message::{MatchRule, MessageType};
 use dbus::Path as DbusPath;
 use mprisence::config::{config_error_with_line, edit::config_path, load_config_from_file};
 use mprisence::web_bridge::{self, BridgeStatus, InstallReport};
-use mprisence::{dbus_api, service};
+use mprisence::{appmenu, dbus_api, service};
 use serde::de::DeserializeOwned;
 
 use crate::app::card::preview as card;
@@ -478,6 +478,11 @@ pub enum BackendEvent {
         report: InstallReport,
         status: BridgeStatus,
     },
+    AppMenuStatus(Option<appmenu::Status>),
+    AppMenuChanged {
+        result: Result<(), String>,
+        status: Option<appmenu::Status>,
+    },
     ProblemReport(String),
     Card(card::Reply),
     Error(String),
@@ -510,6 +515,8 @@ pub enum BackendCommand {
     ReadBrowserStatus,
     SetUpBrowser,
     RepairBrowserBridge,
+    RepairAppMenu,
+    SetAppMenu(bool),
     MakeProblemReport(ReportSnapshot),
     SetLogin(bool),
     SetTray(bool),
@@ -530,6 +537,8 @@ fn merge_refreshes(queued: Vec<BackendCommand>) -> (Vec<BackendCommand>, bool) {
             | BackendCommand::ReadBrowserStatus
             | BackendCommand::SetUpBrowser
             | BackendCommand::RepairBrowserBridge
+            | BackendCommand::RepairAppMenu
+            | BackendCommand::SetAppMenu(_)
             | BackendCommand::MakeProblemReport(_)
             | BackendCommand::Card(_) => false,
             BackendCommand::Players(request) => request.writes(),
@@ -726,7 +735,10 @@ impl Worker {
                 };
                 self.send(BackendEvent::RestoreUndone(result));
             }
-            BackendCommand::ReadStartup => self.send_startup(None),
+            BackendCommand::ReadStartup => {
+                self.send_startup(None);
+                self.send(BackendEvent::AppMenuStatus(appmenu::status()));
+            }
             BackendCommand::ReadBrowserStatus => {
                 self.send(BackendEvent::BridgeStatus(web_bridge::status()));
             }
@@ -737,6 +749,20 @@ impl Worker {
             }
             BackendCommand::RepairBrowserBridge => {
                 let _ = web_bridge::repair_appimage_wrapper();
+            }
+            BackendCommand::RepairAppMenu => {
+                if let Err(error) = appmenu::repair() {
+                    log::warn!("Could not repair the app menu entry: {error}");
+                }
+            }
+            BackendCommand::SetAppMenu(on) => {
+                let result = if on {
+                    appmenu::add()
+                } else {
+                    appmenu::remove()
+                };
+                let status = appmenu::status();
+                self.send(BackendEvent::AppMenuChanged { result, status });
             }
             BackendCommand::MakeProblemReport(snapshot) => {
                 let data = crate::report::collect(snapshot);

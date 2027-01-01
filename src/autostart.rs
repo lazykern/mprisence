@@ -9,7 +9,7 @@ use crate::error::Error;
 
 const SERVICE_NAME: &str = "mprisence.service";
 const DESKTOP_FILE_NAME: &str = "mprisence.desktop";
-const MANAGED_MARKER: &str = "Managed by `mprisence autostart`";
+pub const MANAGED_MARKER: &str = "Managed by `mprisence autostart`";
 const GRAPHICAL_SESSION_VARS: [&str; 4] = [
     "XDG_CURRENT_DESKTOP",
     "DESKTOP_SESSION",

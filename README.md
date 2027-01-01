@@ -133,7 +133,7 @@ mv mprisence-*.AppImage ~/.local/bin/mprisence
 
 Moving a new version to `~/.local/bin/mprisence` keeps autostart, the tray icon and the browser bridge working. If you already turned those on, turn them on again once after this first move.
 
-To set up the browser bridge from a terminal, run `mprisence web install`. You can also open Settings and use **Set up** in **Browser extension**.
+To set up the browser bridge from a terminal, run `mprisence web install`. You can also open Settings and use **Set up** in **Browser extension**. The **App menu** row in Settings adds or removes the AppImage from your app menu.
 
 #### Other Linux (prebuilt)
 

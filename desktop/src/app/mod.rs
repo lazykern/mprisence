@@ -69,6 +69,7 @@ impl DesktopApp {
         };
         let backend = BackendClient::spawn(backend_tx, wake_b);
         backend.send(BackendCommand::RepairBrowserBridge);
+        backend.send(BackendCommand::RepairAppMenu);
         backend.send(BackendCommand::ReadStartup);
 
         let (portal_tx, portal_rx) = mpsc::channel();
@@ -230,6 +231,17 @@ impl DesktopApp {
                     self.view.snapshot.bridge_setup_error = report.error();
                     self.view.snapshot.bridge = Some(status);
                 }
+                BackendEvent::AppMenuStatus(status) => {
+                    self.view.snapshot.app_menu = status;
+                }
+                BackendEvent::AppMenuChanged { result, status } => {
+                    self.view.snapshot.app_menu = status;
+                    if let Err(error) = result {
+                        if let Some(menu) = self.view.snapshot.app_menu.as_mut() {
+                            menu.error = Some(error);
+                        }
+                    }
+                }
                 BackendEvent::ProblemReport(text) => {
                     self.view.problem_report_ready(text);
                 }
@@ -330,6 +342,9 @@ impl DesktopApp {
                 }
                 UiAction::SetUpBrowser => {
                     self.backend.send(BackendCommand::SetUpBrowser);
+                }
+                UiAction::SetAppMenu(on) => {
+                    self.backend.send(BackendCommand::SetAppMenu(on));
                 }
                 UiAction::MakeProblemReport => {
                     let snapshot = self.view.open_problem_report();

@@ -1,3 +1,4 @@
+use mprisence::appmenu::Status as AppMenuStatus;
 use mprisence::config::load_config_from_file;
 use mprisence::web_bridge::BridgeStatus;
 use std::path::Path;
@@ -375,6 +376,7 @@ pub struct AppSnapshot {
     pub busy_players: Vec<String>,
     pub bridge: Option<BridgeStatus>,
     pub bridge_setup_error: Option<String>,
+    pub app_menu: Option<AppMenuStatus>,
 }
 
 impl Default for AppSnapshot {
@@ -403,6 +405,7 @@ impl Default for AppSnapshot {
             busy_players: Vec::new(),
             bridge: None,
             bridge_setup_error: None,
+            app_menu: None,
         }
     }
 }
@@ -554,6 +557,7 @@ pub enum UiAction {
     ReadStartup,
     OpenBrowserHelp,
     SetUpBrowser,
+    SetAppMenu(bool),
     MakeProblemReport,
     OpenGitHubIssue,
     Players(crate::app::players::Action),

@@ -126,6 +126,32 @@ pub fn show(ui: &mut Ui, rows: &mut Rows) -> Option<Leads> {
     section(ui, rows, "General", true);
     row(ui, rows, "app.login");
     row(ui, rows, "app.tray");
+    let app_menu = rows.snapshot.app_menu.clone();
+    if let Some(app_menu) = app_menu {
+        labelled(ui, "App menu", |ui| {
+            ui.vertical(|ui| {
+                let label = if app_menu.installed {
+                    "Remove from app menu"
+                } else {
+                    "Add mprisence"
+                };
+                if controls::button(ui, label, label, true, &p) {
+                    rows.actions.push(UiAction::SetAppMenu(!app_menu.installed));
+                }
+                if let Some(error) = &app_menu.error {
+                    controls::error_line(
+                        ui,
+                        &format!("Could not change the app menu: {error}"),
+                        &p,
+                    );
+                } else if app_menu.installed {
+                    controls::hint(ui, "mprisence is in your app menu.", &p);
+                } else {
+                    controls::hint(ui, "Lets you open mprisence from your app menu.", &p);
+                }
+            });
+        });
+    }
     rows.file_row(ui);
     if let Some(restore) = SETTINGS.iter().find(|s| s.kind == Kind::Restore) {
         let path = key(restore.key);
