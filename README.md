@@ -119,14 +119,16 @@ chmod +x mprisence-*.AppImage
 ./mprisence-*.AppImage
 ```
 
+Without FUSE, you can start the AppImage with `--appimage-extract-and-run`. Login start and the browser connection need FUSE, so use the prebuilt archive instead.
+
 ##### Use the `mprisence` command with the AppImage
 
-Put the AppImage at `~/.local/bin/mprisence` to use it as the `mprisence` command:
+If `mprisence` is already installed another way, remove that copy first or skip this step. Put the AppImage at `~/.local/bin/mprisence` to use it as the `mprisence` command:
 
 ```bash
-chmod +x mprisence-*.AppImage
+chmod +x mprisence-v1.12.2-x86_64.AppImage
 mkdir -p ~/.local/bin
-mv mprisence-*.AppImage ~/.local/bin/mprisence
+mv -i mprisence-v1.12.2-x86_64.AppImage ~/.local/bin/mprisence
 ```
 
 `mprisence` opens the app. `mprisence web install` runs a command. Make sure `~/.local/bin` is in your `PATH`.
@@ -166,8 +168,11 @@ For every other install, turn off the tray icon in the app, then run:
 
 ```bash
 mprisence autostart disable
+mprisence stop
 mprisence web uninstall
 ```
+
+`mprisence web uninstall` removes the browser connection for every copy, so if another copy stays, run `mprisence web install` from that copy afterwards.
 
 Remove the package with your package manager:
 
@@ -176,10 +181,8 @@ Remove the package with your package manager:
 sudo apt remove mprisence
 
 # Arch Linux / AUR
-yay -R mprisence
-# or: yay -R mprisence-bin
-yay -R mprisence-desktop
-# or: yay -R mprisence-desktop-bin
+yay -R mprisence mprisence-desktop
+# or: yay -R mprisence-bin mprisence-desktop-bin
 
 # crates.io
 cargo uninstall mprisence
@@ -618,7 +621,7 @@ Useful checks:
 ```bash
 playerctl -l
 playerctl -l | grep mprisence_web
-./target/release/mprisence web doctor
+mprisence web doctor
 tail -f ~/.local/state/mprisence/bridge.log
 ```
 
