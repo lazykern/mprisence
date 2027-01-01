@@ -119,9 +119,21 @@ chmod +x mprisence-*.AppImage
 ./mprisence-*.AppImage
 ```
 
-To set up the browser bridge from a terminal, run `./mprisence-*.AppImage mprisence web install`. You can also open Settings and use **Set up** in **Browser extension**.
+##### Use the `mprisence` command with the AppImage
 
-After you move the file or download a new version, turn autostart, the tray icon and the browser bridge on again.
+Put the AppImage at `~/.local/bin/mprisence` to use it as the `mprisence` command:
+
+```bash
+chmod +x mprisence-*.AppImage
+mkdir -p ~/.local/bin
+mv mprisence-*.AppImage ~/.local/bin/mprisence
+```
+
+`mprisence` opens the app. `mprisence web install` runs a command. Make sure `~/.local/bin` is in your `PATH`.
+
+Moving a new version to `~/.local/bin/mprisence` keeps autostart, the tray icon and the browser bridge working. If you already turned those on, turn them on again once after this first move.
+
+To set up the browser bridge from a terminal, run `mprisence web install`. You can also open Settings and use **Set up** in **Browser extension**.
 
 #### Other Linux (prebuilt)
 

@@ -3,7 +3,11 @@ set -eu
 
 appdir=$(dirname -- "$(readlink -f -- "$0")")
 
-case "${1-}" in
+if [ "$#" -eq 0 ]; then
+    exec "$appdir/usr/bin/mprisence-desktop"
+fi
+
+case "$1" in
     mprisence)
         shift
         exec "$appdir/usr/bin/mprisence" "$@"
@@ -12,7 +16,10 @@ case "${1-}" in
         shift
         exec "$appdir/usr/bin/mprisenced" "$@"
         ;;
-    *)
+    --tray|--message|--size)
         exec "$appdir/usr/bin/mprisence-desktop" "$@"
+        ;;
+    *)
+        exec "$appdir/usr/bin/mprisence" "$@"
         ;;
 esac

@@ -18,7 +18,9 @@ categories = ["multimedia", "command-line-utilities"]
 exclude = [
     ".github/",
     "assets/",
-    "packaging/",
+    "packaging/arch/",
+    "packaging/deb/",
+    "packaging/Dockerfile",
     "dist/",
     "*.sh",
 ]
