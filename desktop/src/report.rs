@@ -405,15 +405,26 @@ fn redact_query_keys(text: &str) -> String {
     let mut rest = text;
     while let Some(at) = query_key_at(rest) {
         let value = at + 4;
-        let end = rest[value..]
-            .find(|c: char| {
-                matches!(
-                    c,
-                    '&' | '#' | '\'' | '"' | '<' | '>' | ' ' | '\n' | '\r' | ')' | ']' | '}'
-                )
-            })
-            .map(|offset| value + offset)
-            .unwrap_or(rest.len());
+        let is_delim = |c: char| {
+            matches!(
+                c,
+                '&' | '#' | '\'' | '"' | '<' | '>' | ' ' | '\n' | '\r' | ')' | ']' | '}'
+            )
+        };
+        let end = if let Some(tail) = rest[value..].strip_prefix("[removed]") {
+            if tail.chars().next().is_none_or(is_delim) {
+                value + "[removed]".len()
+            } else {
+                tail.find(is_delim)
+                    .map(|offset| value + "[removed]".len() + offset)
+                    .unwrap_or(rest.len())
+            }
+        } else {
+            rest[value..]
+                .find(is_delim)
+                .map(|offset| value + offset)
+                .unwrap_or(rest.len())
+        };
         out.push_str(&rest[..value]);
         out.push_str("[removed]");
         rest = &rest[end..];
@@ -565,6 +576,10 @@ mod tests {
         }
         assert!(report.contains('~'));
         assert!(report.contains("[removed]"));
+        assert!(
+            report.contains("https://example.test/?a=1&key=[removed]\n"),
+            "query key redaction must not stack brackets: {report}"
+        );
         assert_eq!(report.matches("```").count(), 2);
     }
 
