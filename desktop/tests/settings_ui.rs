@@ -876,12 +876,12 @@ fn browser_setup_and_extension_help_are_separate_actions() {
 }
 
 #[test]
-fn a_ready_browser_has_the_ready_text_and_setup_button() {
+fn a_ready_browser_has_the_ready_text_and_setup_again_button() {
     let snap = bridge_snapshot(vec![browser("Firefox", BridgeState::Ready)]);
     let (harness, _) = page(snap, Tab::Settings);
     harness
         .get_by_label("Ready. Restart your browser, then add the extension if you do not have it.");
-    harness.get_by_role_and_label(Role::Button, "Set up");
+    harness.get_by_role_and_label(Role::Button, "Set up again");
 }
 
 #[test]
@@ -976,7 +976,7 @@ fn the_app_menu_row_adds_and_removes_the_entry() {
     let mut snap = snapshot("");
     snap.app_menu = Some(AppMenuStatus {
         installed: true,
-        error: None,
+        ..AppMenuStatus::default()
     });
     let (mut harness, actions) = page(snap, Tab::Settings);
     harness.get_by_label("mprisence is in your app menu.");
@@ -988,13 +988,30 @@ fn the_app_menu_row_adds_and_removes_the_entry() {
 fn the_app_menu_row_shows_the_failure_reason() {
     let mut snap = snapshot("");
     snap.app_menu = Some(AppMenuStatus {
-        installed: false,
         error: Some("another menu entry with this name already exists".into()),
+        ..AppMenuStatus::default()
     });
     let (harness, _) = page(snap, Tab::Settings);
     harness.get_by_label(
         "Could not change the app menu: another menu entry with this name already exists",
     );
+}
+
+#[test]
+fn a_foreign_app_menu_entry_shows_a_hint_and_no_button() {
+    let mut snap = snapshot("");
+    snap.app_menu = Some(AppMenuStatus {
+        foreign: true,
+        ..AppMenuStatus::default()
+    });
+    let (harness, _) = page(snap, Tab::Settings);
+    harness.get_by_label("Your app menu already has another mprisence entry.");
+    assert!(harness
+        .query_by_role_and_label(Role::Button, "Add mprisence")
+        .is_none());
+    assert!(harness
+        .query_by_role_and_label(Role::Button, "Remove from app menu")
+        .is_none());
 }
 
 fn appimage_snapshot() -> AppSnapshot {
@@ -1014,7 +1031,7 @@ fn the_uninstall_row_is_only_present_for_an_appimage() {
     assert!(harness.query_by_label("Uninstall mprisence").is_none());
     let (mut harness, actions) = page(appimage_snapshot(), Tab::Settings);
     harness.get_by_label("Uninstall mprisence");
-    click(&mut harness, Role::Button, "Uninstall");
+    click(&mut harness, Role::Button, "Uninstall mprisence");
     assert!(actions.borrow().contains(&UiAction::OpenUninstall));
 }
 

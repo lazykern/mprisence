@@ -375,7 +375,7 @@ impl View {
         let mut copy = false;
         let mut open = false;
         let mut close = false;
-        let width = (ctx.content_rect().width() - 32.0).max(240.0);
+        let width = (ctx.content_rect().width() - 32.0).clamp(240.0, 620.0);
         let height = (ctx.content_rect().height() - 220.0).max(80.0);
         let modal = egui::Modal::new(Id::unique("problem_report")).show(ctx, |ui| {
             ui.set_max_width(width);
@@ -440,7 +440,7 @@ impl View {
         let trash_reason = window.trash_reason.clone();
         let mut cancel = false;
         let mut confirm = false;
-        let width = (ctx.content_rect().width() - 32.0).max(240.0);
+        let width = (ctx.content_rect().width() - 32.0).clamp(240.0, 440.0);
         let modal = egui::Modal::new(Id::unique("uninstall")).show(ctx, |ui| {
             ui.set_max_width(width);
             ui.spacing_mut().item_spacing = Vec2::new(SPACE_8, SPACE_4);
@@ -869,7 +869,7 @@ impl View {
                             self.forms.hit = Some(path);
                         }
                     } else {
-                        match settings::show(ui, &mut rows, self.uninstall.is_some()) {
+                        match settings::show(ui, &mut rows) {
                             Some(settings::Leads::Card(part)) => self.open_card(part, actions),
                             Some(settings::Leads::Every { website }) => {
                                 self.open_tab(Tab::Players, actions);

@@ -107,7 +107,7 @@ fn browser_presentation(snapshot: &AppSnapshot) -> BrowserPresentation {
             text: "Ready. Restart your browser, then add the extension if you do not have it."
                 .into(),
             error: false,
-            again: false,
+            again: true,
         };
     }
     BrowserPresentation {
@@ -117,7 +117,7 @@ fn browser_presentation(snapshot: &AppSnapshot) -> BrowserPresentation {
     }
 }
 
-pub fn show(ui: &mut Ui, rows: &mut Rows, uninstall_open: bool) -> Option<Leads> {
+pub fn show(ui: &mut Ui, rows: &mut Rows) -> Option<Leads> {
     let mut leads = None;
     ui.set_max_width(ui.available_width().min(WIDTH));
     ui.spacing_mut().item_spacing = egui::Vec2::new(SPACE_8, SPACE_4);
@@ -130,6 +130,10 @@ pub fn show(ui: &mut Ui, rows: &mut Rows, uninstall_open: bool) -> Option<Leads>
     if let Some(app_menu) = app_menu {
         labelled(ui, "App menu", |ui| {
             ui.vertical(|ui| {
+                if app_menu.foreign && app_menu.error.is_none() {
+                    controls::hint(ui, "Your app menu already has another mprisence entry.", &p);
+                    return;
+                }
                 let label = if app_menu.installed {
                     "Remove from app menu"
                 } else {
@@ -250,9 +254,9 @@ pub fn show(ui: &mut Ui, rows: &mut Rows, uninstall_open: bool) -> Option<Leads>
             rows.actions.push(UiAction::MakeProblemReport);
         }
     });
-    if rows.snapshot.appimage.is_some() && !uninstall_open {
+    if rows.snapshot.appimage.is_some() {
         labelled(ui, "Uninstall mprisence", |ui| {
-            if controls::button(ui, "Uninstall", "Uninstall", true, &p) {
+            if controls::button(ui, "Uninstall", "Uninstall mprisence", true, &p) {
                 rows.actions.push(UiAction::OpenUninstall);
             }
         });
