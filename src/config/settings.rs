@@ -86,6 +86,9 @@ pub fn read_secret_values(path: &Path) -> Vec<String> {
         }
     } else {
         for line in text.lines() {
+            if line.trim_start().starts_with('#') {
+                continue;
+            }
             for key in ["api_key", "user_hash"] {
                 if let Some(value) = scan_quoted_assignment(line, key) {
                     if !value.is_empty() {

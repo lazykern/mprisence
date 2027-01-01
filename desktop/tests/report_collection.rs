@@ -114,6 +114,7 @@ fn collection_uses_isolated_local_data_without_a_service() {
         &cfg_path,
         concat!(
             "[cover.provider.imgbb]\n",
+            "# api_key = \"COMMENTED_WORD\"\n",
             "api_key = \"BROKEN_IMGBB_KEY_777\"\n",
             "[cover.provider.catbox]\n",
             "user_hash = \"BROKEN_CATBOX_HASH_666\"\n",
@@ -123,7 +124,7 @@ fn collection_uses_isolated_local_data_without_a_service() {
     .unwrap();
     fs::write(
         log_dir.join("service.log"),
-        "BROKEN_IMGBB_KEY_777 BROKEN_CATBOX_HASH_666\n",
+        "BROKEN_IMGBB_KEY_777 BROKEN_CATBOX_HASH_666 COMMENTED_WORD\n",
     )
     .unwrap();
     let broken_settings = store::read_file(&cfg_path).unwrap();
@@ -139,6 +140,10 @@ fn collection_uses_isolated_local_data_without_a_service() {
             "{private} remained in {broken_report}"
         );
     }
+    assert!(
+        broken_report.contains("COMMENTED_WORD"),
+        "commented key line must be skipped: {broken_report}"
+    );
 
     let older = render(&collect(ReportSnapshot {
         service_running: true,
