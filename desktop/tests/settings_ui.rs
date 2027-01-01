@@ -879,8 +879,9 @@ fn browser_setup_and_extension_help_are_separate_actions() {
 fn a_ready_browser_has_the_ready_text_and_setup_again_button() {
     let snap = bridge_snapshot(vec![browser("Firefox", BridgeState::Ready)]);
     let (harness, _) = page(snap, Tab::Settings);
-    harness
-        .get_by_label("Ready. Restart your browser, then add the extension if you do not have it.");
+    harness.get_by_label(
+        "Set up for Firefox, Chromium and Chrome. Restart your browser, then add the extension if you do not have it.",
+    );
     harness.get_by_role_and_label(Role::Button, "Set up again");
 }
 
@@ -1091,7 +1092,7 @@ fn uninstall_failures_are_visible_and_can_be_retried() {
     harness.run();
     harness.get_by_label("Could not finish: first failed");
     harness.get_by_label("second failed");
-    harness.get_by_label("Nothing was deleted.");
+    harness.get_by_label("The AppImage was not deleted.");
     assert!(harness.state_mut().begin_uninstall());
 
     harness
@@ -1101,9 +1102,15 @@ fn uninstall_failures_are_visible_and_can_be_retried() {
             path: std::path::PathBuf::from("/tmp/mprisence.AppImage"),
         });
     harness.run();
-    harness.get_by_label("mprisence is turned off. Delete this file yourself:");
+    harness.get_by_label(
+        "mprisence is turned off, but the file could not be moved to the trash. Delete it yourself:",
+    );
     harness.get_by_label("/tmp/mprisence.AppImage");
-    harness.get_by_label("gio refused");
+    assert!(harness.query_by_label("gio refused").is_none());
+    harness.get_by_role_and_label(Role::Button, "Close");
+    assert!(harness
+        .query_by_role_and_label(Role::Button, "Uninstall")
+        .is_none());
 }
 
 #[test]

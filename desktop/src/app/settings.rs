@@ -104,7 +104,7 @@ fn browser_presentation(snapshot: &AppSnapshot) -> BrowserPresentation {
         .any(|browser| browser.state == BridgeState::Ready)
     {
         return BrowserPresentation {
-            text: "Ready. Restart your browser, then add the extension if you do not have it."
+            text: "Set up for Firefox, Chromium and Chrome. Restart your browser, then add the extension if you do not have it."
                 .into(),
             error: false,
             again: true,

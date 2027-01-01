@@ -195,6 +195,7 @@ impl View {
                 }
             }
             UninstallOutcome::TrashFailed { reason, path } => {
+                log::warn!("Could not move {} to the trash: {reason}", path.display());
                 if let Some(window) = self.uninstall.as_mut() {
                     window.running = false;
                     window.focus_cancel = true;
@@ -436,8 +437,7 @@ impl View {
         let running = window.running;
         let focus_cancel = window.focus_cancel;
         let reasons = window.reasons.clone();
-        let nothing_deleted = window.nothing_deleted;
-        let trash_reason = window.trash_reason.clone();
+        let trash_failed = window.trash_reason.is_some();
         let mut cancel = false;
         let mut confirm = false;
         let width = (ctx.content_rect().width() - 32.0).clamp(240.0, 440.0);
@@ -445,8 +445,13 @@ impl View {
             ui.set_max_width(width);
             ui.spacing_mut().item_spacing = Vec2::new(SPACE_8, SPACE_4);
             theme::heading(ui, "Uninstall mprisence?", p);
-            if let Some(reason) = &trash_reason {
-                ui.add(egui::Label::new("mprisence is turned off. Delete this file yourself:").wrap());
+            if trash_failed {
+                ui.add(
+                    egui::Label::new(
+                        "mprisence is turned off, but the file could not be moved to the trash. Delete it yourself:",
+                    )
+                    .wrap(),
+                );
                 ui.add(
                     egui::Label::new(
                         RichText::new(&path)
@@ -455,7 +460,6 @@ impl View {
                     )
                     .wrap(),
                 );
-                controls::error_line(ui, reason, p);
             } else {
                 ui.add(
                     egui::Label::new(
@@ -477,9 +481,7 @@ impl View {
                     for reason in rest {
                         controls::error_line(ui, reason, p);
                     }
-                    if nothing_deleted {
-                        controls::hint(ui, "Nothing was deleted.", p);
-                    }
+                    controls::hint(ui, "The AppImage was not deleted.", p);
                 }
             }
             if running {
@@ -487,16 +489,26 @@ impl View {
             }
             ui.add_space(SPACE_8);
             ui.horizontal_wrapped(|ui| {
-                let cancel_button = theme::action_button(ui, "Cancel", false, false, !running, p);
-                controls::named(ui, &cancel_button, "Cancel");
-                let uninstall_button =
-                    theme::action_button(ui, "Uninstall", false, false, !running, p);
-                controls::named(ui, &uninstall_button, "Uninstall");
-                if focus_cancel && !running {
-                    cancel_button.request_focus();
+                if trash_failed {
+                    let close_button = theme::action_button(ui, "Close", false, false, true, p);
+                    controls::named(ui, &close_button, "Close");
+                    if focus_cancel {
+                        close_button.request_focus();
+                    }
+                    cancel = close_button.clicked();
+                } else {
+                    let cancel_button =
+                        theme::action_button(ui, "Cancel", false, false, !running, p);
+                    controls::named(ui, &cancel_button, "Cancel");
+                    let uninstall_button =
+                        theme::action_button(ui, "Uninstall", false, false, !running, p);
+                    controls::named(ui, &uninstall_button, "Uninstall");
+                    if focus_cancel && !running {
+                        cancel_button.request_focus();
+                    }
+                    cancel = cancel_button.clicked();
+                    confirm = uninstall_button.clicked();
                 }
-                cancel = cancel_button.clicked();
-                confirm = uninstall_button.clicked();
             });
         });
         if focus_cancel {

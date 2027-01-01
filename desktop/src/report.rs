@@ -283,7 +283,7 @@ pub fn collect(snapshot: ReportSnapshot) -> ReportData {
 fn state_name(state: BridgeState) -> &'static str {
     match state {
         BridgeState::NotSetUp => "not set up",
-        BridgeState::Ready => "ready",
+        BridgeState::Ready => "set up",
         BridgeState::Stale => "stale",
         BridgeState::Unreadable => "unreadable",
     }
@@ -366,23 +366,25 @@ fn replace_username(text: &str, username: &str) -> String {
         return text.to_string();
     }
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find(username) {
+    let mut cursor = 0;
+    while let Some(offset) = text[cursor..].find(username) {
+        let at = cursor + offset;
         let end = at + username.len();
-        let before = rest[..at].chars().next_back();
-        let after = rest[end..].chars().next();
-        let path_part = before.is_none_or(|c| c == '/')
+        let before = text[..at].chars().next_back();
+        let after = text[end..].chars().next();
+        let after_slash = before == Some('/')
             && after.is_none_or(|c| !path_continues(c))
-            && !rest[..at].ends_with("://");
-        out.push_str(&rest[..at]);
-        if path_part {
+            && !text[..at].ends_with("://");
+        let start_of_path = matches!(before, None | Some('\n')) && after == Some('/');
+        out.push_str(&text[cursor..at]);
+        if after_slash || start_of_path {
             out.push_str("[removed]");
         } else {
             out.push_str(username);
         }
-        rest = &rest[end..];
+        cursor = end;
     }
-    out.push_str(rest);
+    out.push_str(&text[cursor..]);
     out
 }
 
@@ -633,6 +635,27 @@ mod tests {
         assert!(report.contains("Player: VLC"));
         assert!(!report.contains("Artist Name"));
         assert!(report.contains("socket closed"));
+    }
+
+    #[test]
+    fn username_redaction_keeps_normal_words_intact() {
+        assert_eq!(
+            replace_username("App version: 1.12.2", "App"),
+            "App version: 1.12.2"
+        );
+        assert_eq!(replace_username("banana", "an"), "banana");
+        assert_eq!(
+            replace_username("an/Music/song.flac", "an"),
+            "[removed]/Music/song.flac"
+        );
+        assert_eq!(
+            replace_username("/var/tmp/an\": denied", "an"),
+            "/var/tmp/[removed]\": denied"
+        );
+        assert_eq!(
+            replace_username("/var/tmp/App/x", "App"),
+            "/var/tmp/[removed]/x"
+        );
     }
 
     #[test]
