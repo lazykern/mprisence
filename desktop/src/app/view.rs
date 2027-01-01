@@ -132,7 +132,7 @@ impl View {
 
     pub fn open_problem_report(&mut self) -> ReportSnapshot {
         self.problem_report = Some(ProblemReportWindow {
-            text: "Building the report...".to_string(),
+            text: "Loading logs...".to_string(),
             copied: false,
         });
         ReportSnapshot::from(&self.snapshot)

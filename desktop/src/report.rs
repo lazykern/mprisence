@@ -24,7 +24,7 @@ pub struct ReportBrowser {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReportSnapshot {
     pub service_version: Option<String>,
-    pub service_off: bool,
+    pub connection: ServiceConnection,
     pub discord_connected: bool,
     pub players: Vec<ReportPlayer>,
     pub config_error: Option<String>,
@@ -35,7 +35,7 @@ pub struct ReportSnapshot {
 pub struct ReportData {
     pub app_version: String,
     pub service_version: Option<String>,
-    pub service_off: bool,
+    pub connection: ServiceConnection,
     pub install: String,
     pub distro: String,
     pub desktop: String,
@@ -63,12 +63,12 @@ fn push_sensitive(values: &mut Vec<String>, value: Option<&str>) {
 
 impl From<&AppSnapshot> for ReportSnapshot {
     fn from(snapshot: &AppSnapshot) -> Self {
-        let service_off = snapshot.connection == ServiceConnection::Stopped;
+        let connection = snapshot.connection;
         let service_running = matches!(
-            snapshot.connection,
+            connection,
             ServiceConnection::Running | ServiceConnection::OlderRunning
         );
-        let service_version = if service_off {
+        let service_version = if connection == ServiceConnection::Stopped {
             None
         } else {
             snapshot
@@ -108,7 +108,7 @@ impl From<&AppSnapshot> for ReportSnapshot {
             });
         Self {
             service_version,
-            service_off,
+            connection,
             discord_connected: service_running && snapshot.discord_connected(),
             players: snapshot
                 .players
@@ -186,7 +186,7 @@ fn home_and_usernames() -> (Option<String>, Vec<String>) {
 pub fn collect(snapshot: ReportSnapshot) -> ReportData {
     let ReportSnapshot {
         service_version,
-        service_off,
+        connection,
         discord_connected,
         players,
         config_error,
@@ -213,7 +213,7 @@ pub fn collect(snapshot: ReportSnapshot) -> ReportData {
     ReportData {
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         service_version,
-        service_off,
+        connection,
         install,
         distro,
         desktop: env_text("XDG_CURRENT_DESKTOP"),
@@ -424,7 +424,14 @@ pub fn render(data: &ReportData) -> String {
         data.distro, data.desktop, data.session_type
     );
 
-    let service_state = if data.service_off { "off" } else { "running" };
+    let service_state = match data.connection {
+        ServiceConnection::Running => "running",
+        ServiceConnection::Stopped => "off",
+        ServiceConnection::OlderRunning => "older version running",
+        ServiceConnection::NoAnswer => "not answering",
+        ServiceConnection::Unreadable => "unreadable",
+        ServiceConnection::Connecting => "connecting",
+    };
     let login = if data.start_at_login {
         "starts at login"
     } else {
@@ -437,7 +444,7 @@ pub fn render(data: &ReportData) -> String {
     };
     let _ = writeln!(out, "Service: {service_state}, {login}{no_systemd}");
 
-    if !data.service_off {
+    if data.connection == ServiceConnection::Running {
         let discord = if data.discord_connected {
             "connected"
         } else {
@@ -464,7 +471,7 @@ pub fn render(data: &ReportData) -> String {
         out.push_str("Browser setup: none\n");
     }
 
-    if !data.service_off {
+    if data.connection == ServiceConnection::Running {
         if data.players.is_empty() {
             out.push_str("Players: none\n");
         } else {
@@ -595,6 +602,7 @@ mod tests {
         let report = render(&ReportData {
             app_version: "1.12.2".into(),
             service_version: Some("1.12.1".into()),
+            connection: ServiceConnection::Running,
             install: "AppImage at ~/mprisence.AppImage".into(),
             distro: "Example Linux".into(),
             desktop: "GNOME".into(),
@@ -654,6 +662,7 @@ mod tests {
         let report = render(&ReportData {
             app_version: "1.12.2".into(),
             service_version: Some("1.12.2".into()),
+            connection: ServiceConnection::Running,
             install: "AppImage at /home/alice/Downloads/mprisence.AppImage".into(),
             distro: "Ubuntu 22.04.5 LTS".into(),
             desktop: "GNOME".into(),
@@ -722,7 +731,7 @@ mod tests {
             distro: "Arch Linux".into(),
             desktop: "KDE".into(),
             session_type: "wayland".into(),
-            service_off: true,
+            connection: ServiceConnection::Stopped,
             service_log,
             bridge_log,
             ..Default::default()
@@ -737,6 +746,35 @@ mod tests {
         assert!(report.contains("bridge 5"));
         assert!(!report.contains("bridge 4\n"));
         assert!(!report.contains("Service log"));
+    }
+
+    #[test]
+    fn each_connection_state_renders_its_own_service_line() {
+        for (connection, label) in [
+            (ServiceConnection::Running, "running"),
+            (ServiceConnection::Stopped, "off"),
+            (ServiceConnection::OlderRunning, "older version running"),
+            (ServiceConnection::NoAnswer, "not answering"),
+            (ServiceConnection::Unreadable, "unreadable"),
+            (ServiceConnection::Connecting, "connecting"),
+        ] {
+            let report = render(&ReportData {
+                app_version: "1.12.2".into(),
+                connection,
+                ..Default::default()
+            });
+            assert!(
+                report.contains(&format!("Service: {label}, ")),
+                "{connection:?}: {report}"
+            );
+            if connection == ServiceConnection::Running {
+                assert!(report.contains("Discord: not connected"));
+                assert!(report.contains("Players: none"));
+            } else {
+                assert!(!report.contains("Discord: not connected"), "{report}");
+                assert!(!report.contains("Players: none"), "{report}");
+            }
+        }
     }
 
     #[test]

@@ -149,10 +149,11 @@ fn collection_uses_isolated_local_data_without_a_service() {
 
     let older = render(&collect(ReportSnapshot {
         service_version: Some("1.11.1".into()),
+        connection: ServiceConnection::OlderRunning,
         ..Default::default()
     }));
     assert!(older.contains(", service 1.11.1,"));
-    assert!(older.contains("Service: running,"));
+    assert!(older.contains("Service: older version running,"));
     drop(environment);
     fs::remove_dir_all(root).unwrap();
 }
