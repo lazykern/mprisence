@@ -31,6 +31,9 @@ const ROOT_VAR: &str = "MPRISENCE_UNINSTALL_TEST_ROOT";
 const REAL_BUS_VAR: &str = "MPRISENCE_UNINSTALL_TEST_REAL_BUS";
 const SCENARIO_VAR: &str = "MPRISENCE_UNINSTALL_TEST_SCENARIO";
 const BUS_NAME_DAEMON: &str = "io.github.lazykern.mprisence";
+const BUS_NAME_TRAY: &str = "io.github.lazykern.mprisence.Tray";
+const TRAY_OBJ_PATH: &str = "/io/github/lazykern/mprisence/Tray";
+const TRAY_IFACE: &str = "io.github.lazykern.mprisence.Tray1";
 const PORTAL_DEST: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 const PORTAL_IFACE: &str = "org.freedesktop.portal.Trash";
@@ -538,10 +541,16 @@ fn assert_private_env(root: &Path) {
     }
 }
 
-fn spawn_fake_daemon_child(exe: &Path, root: &Path, appimage: Option<&Path>) -> ChildGuard {
+fn spawn_helper_child(
+    exe: &Path,
+    root: &Path,
+    test_name: &str,
+    ready_marker: &str,
+    appimage: Option<&Path>,
+) -> ChildGuard {
     let mut command = Command::new(exe);
     command
-        .args(["--exact", "fake_daemon_helper", "--ignored", "--nocapture"])
+        .args(["--exact", test_name, "--ignored", "--nocapture"])
         .env(PRIVATE_FLAG, "1")
         .env(ROOT_VAR, root)
         .stdin(Stdio::null())
@@ -557,9 +566,29 @@ fn spawn_fake_daemon_child(exe: &Path, root: &Path, appimage: Option<&Path>) -> 
     let ready = stdout
         .lines()
         .map_while(Result::ok)
-        .any(|line| line.trim() == "MPRISENCE_DAEMON_READY");
-    assert!(ready, "fake daemon helper exited before becoming ready");
+        .any(|line| line.trim() == ready_marker);
+    assert!(ready, "{test_name} exited before becoming ready");
     ChildGuard(child)
+}
+
+fn spawn_fake_daemon_child(exe: &Path, root: &Path, appimage: Option<&Path>) -> ChildGuard {
+    spawn_helper_child(
+        exe,
+        root,
+        "fake_daemon_helper",
+        "MPRISENCE_DAEMON_READY",
+        appimage,
+    )
+}
+
+fn spawn_fake_tray_child(exe: &Path, root: &Path, appimage: Option<&Path>) -> ChildGuard {
+    spawn_helper_child(
+        exe,
+        root,
+        "fake_tray_helper",
+        "MPRISENCE_TRAY_READY",
+        appimage,
+    )
 }
 
 #[test]
@@ -575,6 +604,42 @@ fn fake_daemon_helper() {
     let _ = std::io::stdout().flush();
     loop {
         let _ = conn.process(Duration::from_secs(1));
+    }
+}
+
+#[test]
+#[ignore]
+fn fake_tray_helper() {
+    let root = PathBuf::from(env::var_os(ROOT_VAR).unwrap());
+    assert_private_env(&root);
+    let conn = Connection::new_session().unwrap();
+    conn.request_name(BUS_NAME_TRAY, false, true, false)
+        .unwrap();
+    let quit = Arc::new(AtomicBool::new(false));
+    let mut cr = Crossroads::new();
+    let iface = cr.register(TRAY_IFACE, {
+        let quit = Arc::clone(&quit);
+        move |builder| {
+            let quit = Arc::clone(&quit);
+            builder.method("Quit", (), (), move |_, _, ()| {
+                quit.store(true, Ordering::Relaxed);
+                Ok(())
+            });
+        }
+    });
+    cr.insert(TRAY_OBJ_PATH, &[iface], ());
+    conn.start_receive(
+        dbus::message::MatchRule::new_method_call(),
+        Box::new(move |msg, conn| {
+            let _ = cr.handle_message(msg, conn);
+            true
+        }),
+    );
+    println!("MPRISENCE_TRAY_READY");
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    while !quit.load(Ordering::Relaxed) {
+        let _ = conn.process(Duration::from_millis(50));
     }
 }
 
@@ -598,6 +663,7 @@ fn private_bus_runner() {
             fixture.write_browser_bridge(&fixture.appimage);
             fixture.write_kept_user_files();
             let mut ours_daemon = spawn_fake_daemon_child(&exe, &root, Some(&fixture.appimage));
+            let mut ours_tray = spawn_fake_tray_child(&exe, &root, Some(&fixture.appimage));
 
             // Run the AppImage binary itself so O_RDWR hits ETXTBSY.
             let _running = ChildGuard(
@@ -644,6 +710,15 @@ fn private_bus_runner() {
                 ours_daemon.0.try_wait().unwrap().is_some(),
                 "daemon running from this AppImage must be stopped"
             );
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while ours_tray.0.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline
+            {
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert!(
+                ours_tray.0.try_wait().unwrap().is_some(),
+                "tray running from this AppImage must be told to quit"
+            );
         }
         "deb_beside_appimage" => {
             let deb_daemon = Path::new("/usr/bin/mprisenced");
@@ -656,6 +731,7 @@ fn private_bus_runner() {
             fixture.write_menu(deb_desktop, false);
             fixture.write_manifest_direct(deb_cli);
             let mut foreign_daemon = spawn_fake_daemon_child(&exe, &root, None);
+            let mut foreign_tray = spawn_fake_tray_child(&exe, &root, None);
 
             let (seen, stop, handle) = spawn_mock_portal(1);
             let outcome = uninstall::run(Some(&conn));
@@ -672,6 +748,10 @@ fn private_bus_runner() {
             assert!(!sc.contains("disable "), "{sc}");
             assert!(!sc.contains("stop "), "{sc}");
             assert!(foreign_daemon.0.try_wait().unwrap().is_none());
+            assert!(
+                foreign_tray.0.try_wait().unwrap().is_none(),
+                "foreign tray must keep running"
+            );
             assert_eq!(
                 seen.lock().unwrap().as_slice(),
                 std::slice::from_ref(&fixture.appimage)
@@ -807,6 +887,10 @@ fn private_bus_runner() {
                 other => panic!("expected Failed on first try, got {other:?}"),
             }
             assert!(fixture.appimage.exists());
+            assert!(
+                fixture.unit_path().exists(),
+                "unit file must stay when disable fails so retry can disable it"
+            );
             assert!(!fixture.menu_desktop_path().exists());
             assert!(!fixture.firefox_manifest_path().exists());
             assert!(seen.lock().unwrap().is_empty());
